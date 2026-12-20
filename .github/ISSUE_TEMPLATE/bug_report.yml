@@ -1,0 +1,57 @@
+name: "🐞 Сообщить о баге"
+description: "Отчёт об ошибке, вылете или проблеме с подключением в Vela Mirel"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за помощь в улучшении **Vela Mirel**!
+        Перед отправкой убедитесь, что из лога не попали личные ключи `.conf` (приложение автоматически маскирует их при экспорте).
+  - type: input
+    id: device
+    attributes:
+      label: "Устройство и версия Android"
+      placeholder: "Например: Xiaomi Poco F5, Android 15 (HyperOS)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "Версия Vela Mirel"
+      placeholder: "Из Настройки → О приложении (например, 1.0.0)"
+    validations:
+      required: true
+  - type: input
+    id: network
+    attributes:
+      label: "Сеть и оператор"
+      placeholder: "Например: Wi-Fi Ростелеком / LTE МТС / 4G T2"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: "Активный режим"
+      options:
+        - "DPI"
+        - "Гибрид (DPI + WARP AWG)"
+        - "WARP AWG"
+        - "WARP AWG (свой .conf)"
+        - "WARP MASQUE"
+        - "Только Telegram Прокси"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: "Что произошло и как воспроизвести"
+      placeholder: "Опишите проблему, шаги воспроизведения и ожидаемое поведение."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Логи (опционально)"
+      description: "Настройки → Диагностика → «Сохранить лог» (можно вставить фрагмент или прикрепить файл)."
+      render: text

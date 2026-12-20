@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="160"
+                android:endY="180"
+                android:startX="160"
+                android:startY="0"
+                android:type="linear">
+                <item android:color="#FF020816" android:offset="0.0" />
+                <item android:color="#FF071E3E" android:offset="0.65" />
+                <item android:color="#FF031126" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#261C63A8"
+        android:pathData="M0,128 Q80,116 160,128 T320,128 L320,180 L0,180 Z" />
+    <!-- Vela Ocean sailboat emblem -->
+    <path
+        android:fillColor="#E8F8FF"
+        android:pathData="M98,38 Q100,44 106,46 Q100,48 98,54 Q96,48 90,46 Q96,44 98,38 Z" />
+    <path
+        android:fillAlpha="0.88"
+        android:fillColor="#7CC6FF"
+        android:pathData="M96.8,57 L99.2,57 L99.2,107 L96.8,107 Z" />
+    <path android:pathData="M95,58 C71,70 63,86 68,103 Q82,99 95,103.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="80"
+                android:endY="104"
+                android:startX="80"
+                android:startY="58"
+                android:type="linear">
+                <item android:color="#FF7CF0FF" android:offset="0.0" />
+                <item android:color="#FF00C4FF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M102,65 C121,76 129,90 131,102.5 Q116,99.5 102,103 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="116"
+                android:endY="103"
+                android:startX="108"
+                android:startY="65"
+                android:type="linear">
+                <item android:color="#FF4AA8FF" android:offset="0.0" />
+                <item android:color="#FF1A6EE8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M65,109 Q98,113 135,104.5 Q129,116 119,119 L75,119 Q68,116 65,109 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="98"
+                android:endY="119"
+                android:startX="98"
+                android:startY="104"
+                android:type="linear">
+                <item android:color="#FFE4F6FF" android:offset="0.0" />
+                <item android:color="#FF68CCFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Clean accent bars on right (pure ocean blue palette, zero green) -->
+    <path
+        android:fillColor="#00D4FF"
+        android:pathData="M162,74h104v4h-104z" />
+    <path
+        android:fillColor="#58B4FF"
+        android:pathData="M162,90h84v4h-84z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M162,106h64v4h-64z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M162,121 Q186,115 210,121 T258,121"
+        android:strokeColor="#38C6FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.5" />
+</vector>

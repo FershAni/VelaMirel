@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vela-proto",
+    "crates/vela-dpi",
+    "crates/vela-dns",
+    "crates/vela-awg",
+    "crates/vela-tun",
+    "crates/vela-autopilot",
+    "crates/velacore-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+libc = "0.2"
+parking_lot = "0.12"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.15"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "iface-max-addr-count-4"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", default-features = false, features = ["std"] }
+
+[profile.android-jni]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "none"
+debug = "line-tables-only"
+
+[profile.android-jni-dev]
+inherits = "dev"
+opt-level = 1
+panic = "unwind"
+debug = "line-tables-only"

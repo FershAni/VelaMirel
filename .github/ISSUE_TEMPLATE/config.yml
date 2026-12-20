@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "💬 Чат сообщества (@velamirel)"
+    url: "https://t.me/velamirel"
+    about: "Вопросы по настройке, подбор стратегий и обсуждение работы на разных операторах."
+  - name: "📣 Канал новостей и релизов (@velamirel_news)"
+    url: "https://t.me/velamirel_news"
+    about: "Анонсы, обновления и тестовые сборки."

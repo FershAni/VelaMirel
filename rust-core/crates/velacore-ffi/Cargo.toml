@@ -1,0 +1,17 @@
+[package]
+name = "velacore-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "velacore"
+crate-type = ["lib"]
+
+[dependencies]
+vela-proto = { path = "../vela-proto" }
+vela-dpi = { path = "../vela-dpi" }
+vela-dns = { path = "../vela-dns" }
+vela-awg = { path = "../vela-awg" }
+vela-tun = { path = "../vela-tun" }
+vela-autopilot = { path = "../vela-autopilot" }

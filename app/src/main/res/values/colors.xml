@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vela_bg">#0E131A</color>
+    <color name="vela_surface">#161E29</color>
+    <color name="vela_surface_elevated">#1E2938</color>
+    <color name="vela_primary">#5CE1E6</color>
+    <color name="vela_on_primary">#062528</color>
+    <color name="vela_secondary">#8FA8C8</color>
+    <color name="vela_text_primary">#ECF2F8</color>
+    <color name="vela_text_secondary">#A4B4C6</color>
+    <color name="vela_stroke">#2B3A4E</color>
+    <color name="vela_active_green">#3DD68C</color>
+</resources>

@@ -1,0 +1,37 @@
+# Gradle & Android
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Rust build outputs (per-ABI target dirs)
+rust-core/target*/
+
+# Release outputs & signing secrets
+*.apk
+*.aab
+*.apks
+*.idsig
+*.jks
+*.keystore
+keystore.properties
+.env*
+
+# Generated tooling dirs
+graphify-out/
+.taste-skill/
+node_modules/
+.venv/
+.kotlin/
+
+# Internal engineering logs & session journals (kept local, excluded from public repo)
+docs/SESSION_STATE.md
+docs/CHANGE_LEDGER.md
+docs/LESSONS.md
+docs/LOCKED_WORKING.md
+docs/DPI_STRATEGY_RESEARCH_TODO.md

@@ -1,0 +1,22 @@
+[package]
+name = "vela-awg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vela-proto = { path = "../vela-proto" }
+base64.workspace = true
+parking_lot.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

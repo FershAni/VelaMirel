@@ -1,0 +1,19 @@
+name: "💡 Предложить идею"
+description: "Новая функция, улучшение интерфейса или поддержка провайдеров/протоколов"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: "Суть предложения"
+      placeholder: "Опишите идею или проблему, которую она решает."
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: "Сценарий использования"
+      placeholder: "Когда и как эта функция будет полезна? (Android / Android TV, Wi-Fi / мобильная сеть)"
+    validations:
+      required: false
