@@ -36,8 +36,7 @@ private data class WhatsNewEntry(
     @param:DrawableRes val iconRes: Int,
     @param:StringRes val titleRes: Int,
     @param:StringRes val descRes: Int,
-    @param:StringRes val linkLabelRes: Int,
-    val targetSection: SettingsSection?,
+    val section: SettingsSection? = null,
 )
 
 @Composable
@@ -46,59 +45,51 @@ internal fun WhatsNewSheet(
     showOnUpdate: Boolean,
     onToggleShowOnUpdate: (Boolean) -> Unit,
     onOpenSection: (SettingsSection) -> Unit,
-    onOpenAutoSetup: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalVelaPalette.current
     val items = listOf(
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_autopilot,
-            titleRes = R.string.whats_new_auto_setup_title,
-            descRes = R.string.whats_new_auto_setup_desc,
-            linkLabelRes = R.string.whats_new_link_auto_setup,
-            targetSection = null,
+            iconRes = R.drawable.ic_vela_notification,
+            titleRes = R.string.whats_new_updates_title,
+            descRes = R.string.whats_new_updates_desc,
         ),
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_warp,
-            titleRes = R.string.whats_new_awg2_title,
-            descRes = R.string.whats_new_awg2_desc,
-            linkLabelRes = R.string.whats_new_link_warp,
-            targetSection = SettingsSection.WARP_TUNNELS,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_dpi,
-            titleRes = R.string.whats_new_yt_title,
-            descRes = R.string.whats_new_yt_desc,
-            linkLabelRes = R.string.whats_new_link_dpi,
-            targetSection = SettingsSection.DPI_STRATEGIES,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_warp,
-            titleRes = R.string.whats_new_masque_title,
-            descRes = R.string.whats_new_masque_desc,
-            linkLabelRes = R.string.whats_new_link_warp,
-            targetSection = SettingsSection.WARP_TUNNELS,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_telegram,
-            titleRes = R.string.whats_new_tg_title,
-            descRes = R.string.whats_new_tg_desc,
-            linkLabelRes = R.string.whats_new_link_tg,
-            targetSection = SettingsSection.TELEGRAM_MIRRLY,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_theme,
-            titleRes = R.string.whats_new_updater_title,
-            descRes = R.string.whats_new_updater_desc,
-            linkLabelRes = R.string.whats_new_link_system,
-            targetSection = SettingsSection.SYSTEM_APPEARANCE,
+            iconRes = R.drawable.ic_vela_backup,
+            titleRes = R.string.whats_new_downloads_title,
+            descRes = R.string.whats_new_downloads_desc,
         ),
         WhatsNewEntry(
             iconRes = R.drawable.ic_vela_diagnostics,
-            titleRes = R.string.whats_new_analyzer_title,
-            descRes = R.string.whats_new_analyzer_desc,
-            linkLabelRes = R.string.whats_new_link_backup_logs,
-            targetSection = SettingsSection.BACKUP_LOGS,
+            titleRes = R.string.apk_check_title,
+            descRes = R.string.whats_new_apk_check_desc,
+            section = SettingsSection.ABOUT,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_servers,
+            titleRes = R.string.whats_new_xray_title,
+            descRes = R.string.whats_new_xray_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_theme,
+            titleRes = R.string.whats_new_appearance_title,
+            descRes = R.string.whats_new_appearance_desc,
+            section = SettingsSection.SYSTEM_APPEARANCE,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_home,
+            titleRes = R.string.whats_new_tablet_title,
+            descRes = R.string.whats_new_tablet_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_dpi,
+            titleRes = R.string.whats_new_discord_title,
+            descRes = R.string.whats_new_discord_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_settings,
+            titleRes = R.string.whats_new_interface_title,
+            descRes = R.string.whats_new_interface_desc,
         ),
     )
 
@@ -153,21 +144,13 @@ internal fun WhatsNewSheet(
                             fontSize = 12.sp,
                             lineHeight = 16.5.sp,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
+                        item.section?.let { section ->
                             MirrlyOutlinePill(
-                                label = "${stringResource(item.linkLabelRes)} ›",
+                                label = "${stringResource(section.titleRes)} ›",
                                 active = false,
-                                onClick = {
-                                    val target = item.targetSection
-                                    if (target != null) {
-                                        onOpenSection(target)
-                                    } else {
-                                        onOpenAutoSetup()
-                                    }
-                                },
+                                onClick = { onOpenSection(section) },
+                                modifier = Modifier.align(Alignment.End),
+                                maxLines = 3,
                             )
                         }
                     }

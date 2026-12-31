@@ -195,7 +195,7 @@ fun AutopilotScreen(
         (blockReason == null && snap.state == "warp_recommended" && snap.tspuProfile.isNotBlank())
 
     Column(
-        modifier = Modifier.adaptiveMaxWidth(540.dp).fillMaxSize()
+        modifier = Modifier.adaptiveMaxWidth(sectionWidthLimit()).fillMaxSize()
             .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {

@@ -29,22 +29,29 @@ import app.velamirel.client.R
 import app.velamirel.client.ui.mirrly.LocalVelaPalette
 
 @Composable
+internal fun sectionWidthLimit() =
+    if (tideOnPhone() && LocalConfiguration.current.screenWidthDp >= 600) 760.dp else 540.dp
+
+@Composable
 internal fun TideSectionHeader(
     title: String,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
 ) {
     val colors = LocalVelaPalette.current
-    val compact = LocalConfiguration.current.screenHeightDp < 540 || onBack != null
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy((-22).dp)) {
-        Image(
+    val classic = app.velamirel.client.ui.mirrly.LocalClassicAppearance.current
+    val config = LocalConfiguration.current
+    val compact = config.screenHeightDp < 540 || onBack != null || config.screenWidthDp >= 600
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (classic) 0.dp else (-22).dp)) {
+        if (!classic) Image(
             painterResource(if (colors.isLight) R.drawable.tide_header_day else R.drawable.tide_header_night),
             contentDescription = null,
             contentScale = ContentScale.FillBounds,
             modifier = Modifier.fillMaxWidth().aspectRatio(if (compact) 3.35f else 2.6f),
         )
         Row(
-            Modifier.fillMaxWidth().background(colors.bg, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+            Modifier.fillMaxWidth()
+                .then(if (classic) Modifier else Modifier.background(colors.bg, RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)))
                 .padding(start = if (onBack == null) 22.dp else 7.dp, end = 18.dp, top = 9.dp)
                 .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,

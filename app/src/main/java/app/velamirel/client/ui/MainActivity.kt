@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private val startupSheetState = MutableStateFlow<StartupSheet?>(null)
     private val autostartReviewedState = MutableStateFlow(false)
     private val showUpdateSheetState = MutableStateFlow(false)
+    private var installVerification: Job? = null
     private var releaseBaseline = 0
     private var inlineSetup by mutableStateOf(false)
     private var entryNotice by mutableStateOf<VpnEntryNotice?>(null)
@@ -844,6 +845,7 @@ class MainActivity : AppCompatActivity() {
                     showUpdateSheetState.value = true
                 },
                 onDismissUpdateSheet = {
+                    installVerification?.cancel()
                     showUpdateSheetState.value = false
                 },
                 onDismissUpdateBanner = {
@@ -853,12 +855,16 @@ class MainActivity : AppCompatActivity() {
                     VelaAppUpdater.downloadAndVerify(applicationContext, info)
                 },
                 onInstallUpdate = { apkFile ->
-                    when (VelaAppUpdater.launchApkInstall(this, apkFile)) {
-                        InstallLaunchOutcome.LAUNCHED -> Unit
-                        InstallLaunchOutcome.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
-                            Toast.makeText(this, R.string.update_install_perm_toast, Toast.LENGTH_LONG).show()
-                        InstallLaunchOutcome.FILE_MISSING ->
-                            Toast.makeText(this, R.string.update_err_download, Toast.LENGTH_LONG).show()
+                    if (installVerification?.isActive != true) {
+                        installVerification = lifecycleScope.launch {
+                            val message = when (VelaAppUpdater.launchApkInstall(this@MainActivity, apkFile)) {
+                                InstallLaunchOutcome.LAUNCHED -> return@launch
+                                InstallLaunchOutcome.NEEDS_UNKNOWN_SOURCES_PERMISSION -> R.string.update_install_perm_toast
+                                InstallLaunchOutcome.FILE_MISSING,
+                                InstallLaunchOutcome.BLOCKED -> R.string.update_err_install_blocked
+                            }
+                            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                        }
                     }
                 },
             )
@@ -904,6 +910,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        installVerification?.cancel()
         checkingInForeground = false
         batteryConfirmation?.cancel()
         batteryConfirmation = null

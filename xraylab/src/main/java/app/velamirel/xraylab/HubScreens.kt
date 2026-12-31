@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -256,13 +257,28 @@ fun XrayHub.Home(mixed: Boolean, servers: () -> Unit, subscriptions: () -> Unit,
 @Composable
 fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: () -> Unit, description: String) {
     val filters = rememberServerFilters(vm)
-    val servers = filters.visible(vm)
+    val catalog = vm.finderCatalog
+    val source = sourceFilter.value
+    DisposableEffect(sourceFilter) {
+        onDispose { sourceFilter.value = null }
+    }
+    val members = remember(catalog, source) { source?.let { catalog.profilesFor(it).toHashSet() } }
+    val visible = filters.visible(vm)
+    val servers = remember(visible, members) { if (members == null) visible else visible.filter { it in members } }
+    val last = catalog.successFor(source)
+    val confirmedIndex = remember(servers, last) { last?.let { servers.indexOf(it.profile) } ?: -1 }
     val rowKeys = vm.manualRowKeys
-    var manualPage by rememberSaveable(vm.filterId, vm.transport, vm.byAddress, filters.criteria) { mutableIntStateOf(0) }
+    var manualPage by rememberSaveable(source, vm.transport, vm.byAddress, filters.criteria) { mutableIntStateOf(0) }
     val window = remember(servers, manualPage) { manualServerPage(servers, manualPage) }
     val scroll = rememberLazyListState()
     var focusTarget by remember(servers) { mutableStateOf<Profile?>(null) }
     val selectedIndex = remember(servers, selected) { servers.indexOf(selected) }
+    fun showServer(index: Int) {
+        if (index !in servers.indices) return
+        focusTarget = servers[index]
+        manualPage = index / MANUAL_SERVER_PAGE_SIZE
+        scroll.requestScrollToItem(1 + index % MANUAL_SERVER_PAGE_SIZE)
+    }
     LaunchedEffect(window.pageIndex) {
         if (manualPage != window.pageIndex) manualPage = window.pageIndex
     }
@@ -277,19 +293,32 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
         CatalogDiagnosticPanel(vm, editable && !vm.quickRunning)
         ManualServerPager(window, selectedIndex,
             changePage = { focusTarget = null; manualPage = it; scroll.requestScrollToItem(1) },
-            showSelected = {
-                if (selectedIndex >= 0) {
-                    focusTarget = servers[selectedIndex]
-                    manualPage = selectedIndex / MANUAL_SERVER_PAGE_SIZE
-                    scroll.requestScrollToItem(1 + selectedIndex % MANUAL_SERVER_PAGE_SIZE)
-                }
-            },
+            showSelected = { showServer(selectedIndex) },
         )
         LazyColumn(Modifier.weight(1f), state = scroll, contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
                 HubCard { AutoSwitch(true) {} }
                 Notice()
+                if (source != null) {
+                    val index = catalog.sources.indexOfFirst { it.id == source }
+                    if (index >= 0) Hint(sourceTitle(index, catalog.sources[index]))
+                    TextButton({ sourceFilter.value = null }, Modifier.testTag("hub_source_reset")) {
+                        Text(stringResource(R.string.xr_all_profiles))
+                    }
+                }
                 if (vm.profiles.isNotEmpty()) QuickServerTools(filters, servers.size)
+                if (last != null && confirmedIndex >= 0) {
+                    Hint(stringResource(R.string.xr_last_success, shortDate(last.time)))
+                    Text(stringResource(R.string.xr_target, last.profile.host, last.profile.port), color = colors.onSurface)
+                    val chosen = selected == last.profile
+                    TextButton(onClick = {
+                        if (!chosen) vm.chooseHomeServer(last.profile)
+                        showServer(confirmedIndex)
+                    }, modifier = Modifier.testTag("hub_last_success"), enabled = editable) {
+                        val label = if (chosen) R.string.xr_show_confirmed else R.string.xr_select_confirmed
+                        Text(stringResource(label, confirmedIndex + 1))
+                    }
+                }
             }
             if (servers.isEmpty()) item {
                 Hint(stringResource(when {

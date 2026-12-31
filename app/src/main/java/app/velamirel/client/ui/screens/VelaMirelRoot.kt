@@ -279,14 +279,17 @@ fun VelaMirelRoot(
     backupReview: BackupImportSummary? = null,
     onResolveBackup: (throughWarp: Boolean?) -> Unit = {},
 ) {
+    val appContext = LocalContext.current.applicationContext
+    val appearance = remember(appContext) { app.velamirel.client.ui.VelaAppearance(appContext) }
+    val classic = appearance.classic
     app.velamirel.xraylab.VelaInterfaceScale(tuning.interfaceScale, tuning.largeFont) {
     VelaMirelTheme(
         surfaceTheme = tuning.surfaceTheme,
         accentPreset = tuning.accentPreset,
+        classic = classic,
     ) {
         val palette = LocalVelaPalette.current
         val scope = rememberCoroutineScope()
-        val appContext = LocalContext.current.applicationContext
         val batteryExemption = batteryUnrestricted.takeUnless { backgroundAccess.batteryUnavailable || backgroundAccess.confirmingBattery }
         fun saveDiagnostics(copyPreview: Boolean = false) {
             scope.launch {
@@ -410,7 +413,8 @@ fun VelaMirelRoot(
         val subscriptions: () -> Unit = { currentTab = VelaTab.SUBSCRIPTIONS }
         val diagnostics: () -> Unit = { showDiagnosticsSheet = true }
         val diagnosticsTitle = stringResource(R.string.diagnostics_title)
-        val manageXray = xrayLauncher(tuning.largeFont)
+        // Only an unreadable catalog needs the separate recovery screen.
+        val recoverCatalog = xrayLauncher(tuning.largeFont)
         val openImport = xrayLauncher(tuning.largeFont, importOnly = true)
         val addSource: () -> Unit = {
             hub?.beforeImport()
@@ -519,9 +523,9 @@ fun VelaMirelRoot(
         }
 
         val phone = tideOnPhone()
-        val tide = phone && !(currentTab == VelaTab.HOME && primaryControl.socks)
+        val tide = tideEnabled() && !(currentTab == VelaTab.HOME && primaryControl.socks)
         val motion = rememberTideMotionChoice(
-            reduced = phone && scope.coroutineContext[MotionDurationScale]?.scaleFactor == 0f,
+            reduced = phone && !classic && scope.coroutineContext[MotionDurationScale]?.scaleFactor == 0f,
             enabled = tuning.animationsEnabled,
             onChange = onToggleAnimations,
         )
@@ -562,7 +566,7 @@ fun VelaMirelRoot(
                     ) { tab ->
                         when (tab) {
                             VelaTab.SERVERS -> hub?.Servers(home, subscriptions, diagnostics, diagnosticsTitle)
-                            VelaTab.SUBSCRIPTIONS -> hub?.Subscriptions(home, servers, addSource, manageXray, diagnostics, diagnosticsTitle)
+                            VelaTab.SUBSCRIPTIONS -> hub?.Subscriptions(home, servers, addSource, recoverCatalog, diagnostics, diagnosticsTitle)
                             VelaTab.ROUTES -> hub?.Routes(mixed, home, diagnostics, diagnosticsTitle) {
                                 requestedHybrid = if (it) HybridTarget.MIXED else HybridTarget.XRAY
                                 HybridTargetPreference.save(appContext, requestedHybrid)
@@ -616,7 +620,7 @@ fun VelaMirelRoot(
                                 batteryBannerDismissed = batteryBannerDismissed || showBackgroundSetup,
                                 onToggleVpn = {
                                     if (hub == null || primaryControl.active) onToggleVpn()
-                                    else hub.power(mixed, addSource, subscriptions, servers, routes, manageXray)
+                                    else hub.power(mixed, addSource, subscriptions, servers, routes, recoverCatalog)
                                 },
                                 onSelectMode = { mode ->
                                     if (mode != TunnelRoutingMode.HYBRID_WARP_SPLIT || hub == null) {
@@ -670,6 +674,7 @@ fun VelaMirelRoot(
                             )
                             VelaTab.SETTINGS -> SettingsScreen(
                                 tuning = tuning,
+                                onClassicAppearanceChange = appearance::setClassic,
                                 xrayActive = primaryControl.xray,
                                 socksActive = dpiState.running,
                                 warpState = warpState,
@@ -682,7 +687,7 @@ fun VelaMirelRoot(
                                 onSelectTheme = onSelectTheme,
                                 onSelectAccent = onSelectAccent,
                                 onToggleAnimations = onToggleAnimations,
-                                tideMotion = motion,
+                                tideMotion = motion.takeUnless { classic },
                                 onRefreshWarpKey = onRefreshWarpKey,
                                 onBindWarpLicense = onBindWarpLicense,
                                 onUnbindWarpLicense = onUnbindWarpLicense,
@@ -727,7 +732,6 @@ fun VelaMirelRoot(
                     currentTab = if (currentTab == VelaTab.SUBSCRIPTIONS) VelaTab.SERVERS else currentTab,
                     tabs = if (hub == null) mainTabs else xrayTabs,
                     onSelectTab = { currentTab = it },
-                    onProfiles = manageXray,
                 )
             }
 
@@ -1230,10 +1234,6 @@ fun VelaMirelRoot(
                     requestedSettingsSection = section
                     currentTab = VelaTab.SETTINGS
                 },
-                onOpenAutoSetup = {
-                    onDismissWhatsNew()
-                    openAutoSetup()
-                },
                 onDismiss = onDismissWhatsNew,
             )
 
@@ -1257,7 +1257,6 @@ private fun FloatingOutlineNavDock(
     currentTab: VelaTab,
     tabs: List<VelaTab>,
     onSelectTab: (VelaTab) -> Unit,
-    onProfiles: () -> Unit,
 ) {
     val palette = LocalVelaPalette.current
     val dockShape = RoundedCornerShape(20.dp)
@@ -1267,16 +1266,12 @@ private fun FloatingOutlineNavDock(
         color = palette.sheetSurface,
         border = BorderStroke(1.dp, palette.border),
         modifier = Modifier
-            .adaptiveMaxWidth()
+            .adaptiveMaxWidth(if (tideOnPhone() && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600) 760.dp else 480.dp)
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-            // Outside Xray the catalog is a shortcut. Inside Xray it belongs to Servers.
-            val items = remember(tabs) {
-                if (VelaTab.SERVERS in tabs) tabs else tabs.dropLast(1) + listOf(null, tabs.last())
-            }
-            val titles = items.map { stringResource(it?.labelRes ?: R.string.nav_profiles) }
+            val titles = tabs.map { stringResource(it.labelRes) }
             val density = LocalDensity.current
             val measurer = androidx.compose.ui.text.rememberTextMeasurer(cacheSize = 24)
             val style = androidx.compose.material3.LocalTextStyle.current.copy(
@@ -1287,7 +1282,7 @@ private fun FloatingOutlineNavDock(
             val (labelSize, widths) = remember(width, density, titles, style, measurer) {
                 with(density) {
                     // Measure all translations in the heavier, selected weight before distributing space.
-                    val available = width - 6.dp.roundToPx() * 2 - 4.dp.roundToPx() * (items.size - 1)
+                    val available = width - 6.dp.roundToPx() * 2 - 4.dp.roundToPx() * (tabs.size - 1)
                     val target = 12.sp.toPx().coerceIn(11.dp.toPx(), 18.dp.toPx())
                     val minimum = 11.dp.roundToPx()
                     var size = maxOf(target.toInt(), minimum)
@@ -1309,7 +1304,7 @@ private fun FloatingOutlineNavDock(
                 }
             }
             LaunchedEffect(currentTab, widths, width) {
-                val index = items.indexOf(currentTab).coerceAtLeast(0)
+                val index = tabs.indexOf(currentTab).coerceAtLeast(0)
                 with(density) {
                     val left = widths.take(index).sumOf { it.roundToPx() + 4.dp.roundToPx() }
                     val right = left + widths[index].roundToPx() + 12.dp.roundToPx() - width
@@ -1323,7 +1318,7 @@ private fun FloatingOutlineNavDock(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                for ((index, tab) in items.withIndex()) {
+                for ((index, tab) in tabs.withIndex()) {
                     val selected = tab == currentTab
                     val pillShape = RoundedCornerShape(14.dp)
                     Surface(
@@ -1336,12 +1331,12 @@ private fun FloatingOutlineNavDock(
                                 idleBorderColor = Color.Transparent,
                                 idleWidth = 0.dp,
                             )
-                            .testTag(if (tab == null) "tide_profiles" else "dock_${tab.name}")
+                            .testTag("dock_${tab.name}")
                             .semantics {
-                                if (tab == null) role = Role.Button
-                                else { this.selected = selected; role = Role.Tab }
+                                this.selected = selected
+                                role = Role.Tab
                             }
-                            .springPress { if (tab == null) onProfiles() else onSelectTab(tab) },
+                            .springPress { onSelectTab(tab) },
                     ) {
                         androidx.compose.foundation.layout.BoxWithConstraints(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -1350,7 +1345,7 @@ private fun FloatingOutlineNavDock(
                             val stacked = maxWidth < 64.dp + with(LocalDensity.current) { 74.sp.toDp() }
                             val tint = if (selected) palette.primary else palette.textMuted
                             val icon: @Composable () -> Unit = {
-                                Icon(painterResource(tab?.iconRes ?: R.drawable.ic_tide_profiles), null, Modifier.size(20.dp), tint)
+                                Icon(painterResource(tab.iconRes), null, Modifier.size(20.dp), tint)
                             }
                             val label: @Composable () -> Unit = {
                                 Text(

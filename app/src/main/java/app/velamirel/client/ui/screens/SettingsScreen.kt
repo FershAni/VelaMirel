@@ -70,6 +70,7 @@ import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.VelaAccentPreset
 import app.velamirel.client.ui.mirrly.LocalVelaPalette
+import app.velamirel.client.ui.mirrly.LocalClassicAppearance
 import app.velamirel.client.ui.mirrly.MirrlyActionRow
 import app.velamirel.client.ui.mirrly.MirrlyBottomSheet
 import app.velamirel.client.ui.mirrly.MirrlyExpandableEditorRow
@@ -167,6 +168,7 @@ internal fun SettingsScreen(
     xrayActive: Boolean = false,
     socksActive: Boolean = false,
     backgroundAccess: BackgroundAccess = BackgroundAccess(),
+    onClassicAppearanceChange: (Boolean) -> Unit = {},
 ) {
     val palette = LocalVelaPalette.current
     val modeNotice = settingsModeNotice(tuning.vpnMode, vpnActive, xrayActive, socksActive)
@@ -195,7 +197,7 @@ internal fun SettingsScreen(
     val sectionScroll = key(activeSection) { rememberScrollState() }
     val currentSec = activeSection
     Column(
-        Modifier.adaptiveMaxWidth(540.dp).fillMaxSize()
+        Modifier.adaptiveMaxWidth(sectionWidthLimit()).fillMaxSize()
             .verticalScroll(if (currentSec == null) menuScroll else sectionScroll),
     ) {
         TideSectionHeader(
@@ -293,6 +295,7 @@ internal fun SettingsScreen(
                     )
                     SettingsSection.SYSTEM_APPEARANCE -> SectionSystemAppearance(
                         tuning = tuning,
+                        onClassicAppearanceChange = onClassicAppearanceChange,
                         batteryUnrestricted = batteryUnrestricted,
                         backgroundAccess = backgroundAccess,
                         notificationsGranted = notificationsGranted,
@@ -472,6 +475,24 @@ private val settingsGroups = listOf(
     R.string.tide_settings_app to listOf(SettingsSection.BACKUP_LOGS, SettingsSection.ABOUT),
 )
 
+private val dnsProviders = listOf(
+    "auto" to R.string.value_auto,
+    "adguard" to R.string.dns_provider_adguard,
+    "yandex" to R.string.dns_provider_yandex,
+    "comss" to R.string.dns_provider_comss,
+    "cloudflare" to R.string.dns_provider_cloudflare,
+    "quad9" to R.string.dns_provider_quad9,
+    "google" to R.string.dns_provider_google,
+    "malw" to R.string.dns_provider_malw,
+    "xbox" to R.string.dns_provider_xbox,
+    "astracat" to R.string.dns_provider_astracat,
+    "custom" to R.string.dns_provider_custom,
+)
+
+@Composable
+private fun dnsProviderLabel(key: String) =
+    stringResource(dnsProviders.firstOrNull { it.first == key }?.second ?: R.string.value_auto)
+
 @Composable
 private fun sectionSummary(
     sec: SettingsSection,
@@ -496,7 +517,7 @@ private fun sectionSummary(
         else -> stringResource(R.string.value_auto)
     }
     SettingsSection.TELEGRAM_MIRRLY -> if (tuning.tgHttp80Enabled) "HTTP 80" else "TLS 443"
-    SettingsSection.DNS_APPS -> if (tuning.dohEnabled) tuning.dnsProvider.uppercase() else stringResource(R.string.dns_provider_off)
+    SettingsSection.DNS_APPS -> if (tuning.dohEnabled) dnsProviderLabel(tuning.dnsProvider) else stringResource(R.string.dns_provider_off)
     SettingsSection.APP_SITE_FILTERS -> null
     SettingsSection.SYSTEM_APPEARANCE -> localizedThemeName(tuning.surfaceTheme)
     SettingsSection.BACKUP_LOGS -> "JSON · .TXT"
@@ -1298,8 +1319,8 @@ private fun SectionDnsApps(
             val urls = app.velamirel.client.core.MasqueConfigBuilder.resolveDnsUrls(tuning)
             val tunnelDns = when {
                 !tuning.dohEnabled -> stringResource(R.string.dns_tunnel_default)
-                urls.warpOverrideUrl != null -> stringResource(R.string.dns_tunnel_legacy, tuning.warpDnsPreset)
-                urls.providerUrl != null -> stringResource(R.string.dns_tunnel_selected, tuning.dnsProvider)
+                urls.warpOverrideUrl != null -> stringResource(R.string.dns_tunnel_legacy, dnsProviderLabel(tuning.warpDnsPreset))
+                urls.providerUrl != null -> stringResource(R.string.dns_tunnel_selected, dnsProviderLabel(tuning.dnsProvider))
                 else -> stringResource(R.string.dns_tunnel_default)
             }
             Text(
@@ -1311,19 +1332,7 @@ private fun SectionDnsApps(
                 iconRes = R.drawable.ic_vela_dns,
                 title = stringResource(R.string.title_dns_provider),
                 selectedKey = tuning.dnsProvider,
-                options = listOf(
-                    "auto" to R.string.value_auto,
-                    "adguard" to R.string.dns_provider_adguard,
-                    "yandex" to R.string.dns_provider_yandex,
-                    "comss" to R.string.dns_provider_comss,
-                    "cloudflare" to R.string.dns_provider_cloudflare,
-                    "quad9" to R.string.dns_provider_quad9,
-                    "google" to R.string.dns_provider_google,
-                    "malw" to R.string.dns_provider_malw,
-                    "xbox" to R.string.dns_provider_xbox,
-                    "astracat" to R.string.dns_provider_astracat,
-                    "custom" to R.string.dns_provider_custom,
-                ),
+                options = dnsProviders,
                 onSelect = { onSaveTuning(tuning.copy(dnsProvider = it, warpDnsPreset = "auto")) },
             )
             AnimatedVisibility(
@@ -1521,6 +1530,7 @@ private fun SectionAppSiteFilters(
 @Composable
 private fun SectionSystemAppearance(
     tuning: VelaTuningSettings,
+    onClassicAppearanceChange: (Boolean) -> Unit,
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
     onSaveTuning: (VelaTuningSettings) -> Unit,
@@ -1543,15 +1553,28 @@ private fun SectionSystemAppearance(
         MirrlyGroupHeader(title = stringResource(R.string.section_appearance))
         MirrlyGroupCard {
             MirrlySwitchRow(
+                iconRes = R.drawable.ic_vela_theme,
+                title = stringResource(R.string.classic_appearance),
+                subtitle = stringResource(R.string.classic_appearance_hint),
+                checked = LocalClassicAppearance.current,
+                onCheckedChange = onClassicAppearanceChange,
+            )
+            MirrlyHairlineDivider()
+            LauncherAppearanceRow()
+        }
+        Spacer(Modifier.height(18.dp))
+        MirrlyGroupHeader(title = stringResource(R.string.appearance_colors_motion))
+        MirrlyGroupCard {
+            MirrlySwitchRow(
                 iconRes = R.drawable.ic_tide_sail,
-                title = stringResource(R.string.title_animations_particles),
+                title = stringResource(if (LocalClassicAppearance.current) R.string.classic_animation else R.string.title_animations_particles),
                 checked = tideMotion?.enabled ?: tuning.animationsEnabled,
                 onCheckedChange = tideMotion?.onChange ?: onToggleAnimations,
                 subtitle = if (tideMotion?.reduced == true) stringResource(R.string.tide_still_system) else null,
                 infoKey = "s_anim",
                 expandedInfoKey = expandedInfoKey,
                 onToggleInfo = onToggleInfo,
-                helpText = stringResource(R.string.help_animations),
+                helpText = stringResource(if (LocalClassicAppearance.current) R.string.classic_animation_hint else R.string.help_animations),
             )
             MirrlyHairlineDivider()
             PillSelectorBlock(
@@ -1587,7 +1610,7 @@ private fun SectionSystemAppearance(
                     for (preset in VelaAccentPreset.entries) {
                         val active = tuning.accentPreset == preset
                         val chipShape = RoundedCornerShape(12.dp)
-                        val dotColor = buildPalette(tuning.surfaceTheme, preset).primary
+                        val dotColor = buildPalette(tuning.surfaceTheme, preset, LocalClassicAppearance.current).primary
                         Surface(
                             shape = chipShape,
                             color = if (active) dotColor.copy(alpha = 0.14f) else Color.Transparent,
@@ -1846,12 +1869,6 @@ private fun SectionAbout(
     Column(modifier = Modifier.fillMaxWidth()) {
         MirrlyGroupCard {
             MirrlyInfoRow(
-                iconRes = R.drawable.ic_vela_settings,
-                title = stringResource(R.string.title_app_version),
-                valueText = BuildConfig.VERSION_NAME,
-            )
-            MirrlyHairlineDivider()
-            MirrlyInfoRow(
                 iconRes = R.drawable.ic_vela_dpi,
                 title = stringResource(R.string.title_core_version),
                 valueText = stringResource(R.string.value_core_engines),
@@ -1861,6 +1878,19 @@ private fun SectionAbout(
                 iconRes = R.drawable.ic_vela_home,
                 title = stringResource(R.string.title_about_stack),
                 valueText = stringResource(R.string.value_about_stack),
+            )
+            MirrlyHairlineDivider()
+            MirrlyInfoRow(
+                iconRes = R.drawable.ic_vela_settings,
+                title = stringResource(R.string.title_app_version),
+                valueText = BuildConfig.VERSION_NAME,
+            )
+            MirrlyHairlineDivider()
+            MirrlyActionRow(
+                iconRes = R.drawable.ic_vela_notification,
+                title = stringResource(R.string.action_open_whats_new, BuildConfig.VERSION_NAME),
+                trailingChevron = true,
+                onClick = onOpenWhatsNew,
             )
             MirrlyHairlineDivider()
             val updateValueText = when (updateState) {
@@ -1882,14 +1912,7 @@ private fun SectionAbout(
                 onClick = onCheckUpdates,
             )
             MirrlyHairlineDivider()
-            MirrlyActionRow(
-                iconRes = R.drawable.ic_vela_notification,
-                title = stringResource(R.string.action_open_whats_new, BuildConfig.VERSION_NAME),
-                trailingChevron = true,
-                onClick = onOpenWhatsNew,
-            )
-            MirrlyHairlineDivider()
-            OpenSourceLicenses()
+            ApkAuthenticity()
         }
     }
 
@@ -1919,6 +1942,8 @@ private fun SectionAbout(
                 trailingChevron = true,
                 onClick = { activeLinkCard = githubCard },
             )
+            MirrlyHairlineDivider()
+            OpenSourceLicenses()
         }
     }
 

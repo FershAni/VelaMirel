@@ -29,7 +29,7 @@ class SettingsInputUiTest {
 
     private fun text(id: Int) = RuntimeEnvironment.getApplication().getString(id)
 
-    private fun launch(section: SettingsSection) {
+    private fun launch(section: SettingsSection?) {
         rule.setContent {
             VelaMirelTheme(tuning.surfaceTheme, tuning.accentPreset) {
                 SettingsScreen(
@@ -46,6 +46,22 @@ class SettingsInputUiTest {
             }
         }
         rule.waitForIdle()
+    }
+
+    @Test
+    fun russianDnsSummaryUsesTheSameLabelsAsThePicker() {
+        tuning = tuning.copy(dohEnabled = true, dnsProvider = "auto")
+        launch(null)
+        val dnsRow = hasText(text(R.string.cat_dns_apps)) and hasClickAction()
+        rule.onNode(dnsRow).performScrollTo().assert(hasText("Авто"))
+        rule.onNodeWithText("AUTO").assertDoesNotExist()
+        for ((key, label) in listOf("yandex" to "Яндекс", "custom" to "Свой", "cloudflare" to "Cloudflare")) {
+            rule.runOnIdle { tuning = tuning.copy(dnsProvider = key) }
+            rule.onNode(dnsRow).assert(hasText(label))
+        }
+        rule.runOnIdle { tuning = tuning.copy(dohEnabled = false) }
+        rule.onNode(dnsRow).assert(hasText(text(R.string.dns_provider_off)))
+        assertEquals(0, saves)
     }
 
     private fun tap(label: String) {

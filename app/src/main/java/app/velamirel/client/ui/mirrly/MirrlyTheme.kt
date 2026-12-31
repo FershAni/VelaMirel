@@ -43,6 +43,8 @@ internal class TideColors(val light: Boolean) {
     val border = if (light) Color(0xFFEADFD5) else Color(0xFF343C56)
 }
 
+internal val LocalClassicAppearance = staticCompositionLocalOf { false }
+
 val LocalVelaPalette = staticCompositionLocalOf {
     buildPalette(SurfaceTheme.OCEAN, VelaAccentPreset.CYAN_PRISM)
 }
@@ -63,7 +65,8 @@ private fun Color.readableAccent(tide: TideColors): Color {
 private val SurfaceTheme.usesTideSurfaces: Boolean
     get() = this == SurfaceTheme.OCEAN || this == SurfaceTheme.DAYLIGHT
 
-fun buildPalette(surfaceTheme: SurfaceTheme, accent: VelaAccentPreset): VelaUiPalette {
+fun buildPalette(surfaceTheme: SurfaceTheme, accent: VelaAccentPreset, classic: Boolean = false): VelaUiPalette {
+    if (classic) return classicPalette(surfaceTheme, accent)
     val light = surfaceTheme.isLight
     val tide = TideColors(light)
     val nativeDark = !surfaceTheme.usesTideSurfaces
@@ -93,11 +96,49 @@ fun buildPalette(surfaceTheme: SurfaceTheme, accent: VelaAccentPreset): VelaUiPa
     )
 }
 
-private fun VelaUiPalette.materialColors(): ColorScheme {
+// The stored Ocean and Cyan Prism keys predate Tide. Keep the 1.0.0 colors local
+// to this presentation so switching back restores the user's exact choices.
+private fun classicPalette(theme: SurfaceTheme, accent: VelaAccentPreset): VelaUiPalette {
+    val ocean = theme == SurfaceTheme.OCEAN
+    val black = theme == SurfaceTheme.AMOLED
+    val cyan = accent == VelaAccentPreset.CYAN_PRISM
+    val bg = if (ocean) Color(0xFF030914) else Color(theme.bgArgb)
+    val primary = if (cyan) Color(0xFF00D8FF) else Color(accent.primaryArgb)
+    val glow = if (cyan) Color(0xFF58B4FF) else Color(accent.glowArgb)
+    return VelaUiPalette(
+        surfaceTheme = theme, accent = accent, bg = bg,
+        border = when {
+            ocean -> Color(0xFF1A3656)
+            black -> Color(0xFF222226)
+            else -> Color(theme.strokeArgb)
+        },
+        textPrimary = if (ocean) Color(0xFFEBF6FF) else Color(theme.textPrimaryArgb),
+        textMuted = when {
+            ocean -> Color(0xFF83A7C9)
+            black -> Color(0xFF888894)
+            else -> Color(theme.textSecondaryArgb)
+        },
+        primary = if (theme.isLight) lerp(primary, Color(0xFF0A1420), .46f) else primary,
+        glow = if (theme.isLight) lerp(glow, Color(0xFF0A1420), .46f) else glow,
+        onPrimary = when {
+            theme.isLight -> Color.White
+            cyan -> Color(0xFF021A24)
+            else -> Color(accent.onAccentArgb)
+        },
+        warning = if (theme.isLight) Color(0xFFB45309) else Color(0xFFF59E0B),
+        danger = if (theme.isLight) Color(0xFFB91C1C) else Color(0xFFFF5370),
+        sheetSurface = bg.copy(alpha = if (theme.isLight) .96f else .92f),
+        sheetScrim = bg.copy(alpha = .62f),
+        isLight = theme.isLight,
+    )
+}
+
+private fun VelaUiPalette.materialColors(classic: Boolean): ColorScheme {
     val base = if (isLight) lightColorScheme() else darkColorScheme()
     val tide = TideColors(isLight)
-    val raised = if (surfaceTheme.usesTideSurfaces) tide.example else Color(surfaceTheme.elevatedArgb)
-    val chosen = if (surfaceTheme.usesTideSurfaces && accent == VelaAccentPreset.CYAN_PRISM) {
+    val useTide = !classic && surfaceTheme.usesTideSurfaces
+    val raised = if (useTide) tide.example else Color(surfaceTheme.elevatedArgb)
+    val chosen = if (useTide && accent == VelaAccentPreset.CYAN_PRISM) {
         tide.selected
     } else {
         lerp(sheetSurface, primary, .1f)
@@ -130,13 +171,16 @@ private fun VelaUiPalette.materialColors(): ColorScheme {
 fun VelaMirelTheme(
     surfaceTheme: SurfaceTheme,
     accentPreset: VelaAccentPreset,
+    classic: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     // Swap both palettes together. Interpolating foreground and background separately
     // briefly makes text disappear when switching between dark and light surfaces.
-    val palette = remember(surfaceTheme, accentPreset) { buildPalette(surfaceTheme, accentPreset) }
-    val colorScheme = remember(palette) { palette.materialColors() }
-    CompositionLocalProvider(LocalVelaPalette provides palette) {
+    val palette = remember(surfaceTheme, accentPreset, classic) {
+        buildPalette(surfaceTheme, accentPreset, classic)
+    }
+    val colorScheme = remember(palette, classic) { palette.materialColors(classic) }
+    CompositionLocalProvider(LocalVelaPalette provides palette, LocalClassicAppearance provides classic) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography(),

@@ -351,13 +351,18 @@ class VisualFlowTest {
         rule.runOnIdle { assertEquals(null, stoppedXray); assertEquals(null, mode) }
     }
 
-    @Test fun opensXray() {
+    @Test fun mainDockHasThreeTabsWithoutOpeningXray() {
         launch()
         for (label in listOf("РЕЖИМ РАБОТЫ", "Xray · DPI + Xray")) {
             rule.onNodeWithText(label, ignoreCase = true, useUnmergedTree = true).assertDoesNotExist()
         }
-        openProfilesFromNavigation()
+        assertDock()
+        for (tab in listOf(VelaTab.AUTOPILOT, VelaTab.SETTINGS, VelaTab.HOME)) {
+            rule.onNodeWithTag("dock_${tab.name}").performTouchInput { click() }
+            assertDock(selected = tab)
+        }
         rule.runOnIdle {
+            assertEquals(null, org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity)
             assertEquals(null, mode)
             assertEquals(0, toggles)
         }
@@ -368,8 +373,8 @@ class VisualFlowTest {
         launch()
         selectMode(ModeChoice.XRAY)
         waitFor("Профили · 6")
-        rule.onNodeWithTag("tide_profiles").assertDoesNotExist()
-        button("Серверы").performClick()
+        assertDock(xray = true)
+        rule.onNodeWithTag("dock_SERVERS").performTouchInput { click() }
         rule.onNodeWithTag("hub_tab_servers").assertIsSelected()
         rule.onNodeWithTag("hub_tab_subscriptions").performClick().assertIsSelected()
         rule.onNodeWithTag("dock_SERVERS").assertIsSelected()
@@ -414,13 +419,21 @@ class VisualFlowTest {
         }
     }
 
-    private fun openProfilesFromNavigation() {
-        rule.onNodeWithTag("tide_profiles").assert(hasText(text(R.string.nav_profiles)))
-            .assertIsDisplayed().assertIsEnabled().assertHasClickAction().performTouchInput { click() }
-        rule.runOnIdle {
-            val intent = org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity
-            assertEquals(app.velamirel.xraylab.XrayActivity::class.java.name, intent.component?.className)
-            check(!intent.getBooleanExtra("app.velamirel.xraylab.IMPORT_ONLY", false))
+    private fun assertDock(xray: Boolean = false, selected: VelaTab = VelaTab.HOME) {
+        val tabs = if (xray) {
+            listOf(VelaTab.HOME, VelaTab.SERVERS, VelaTab.ROUTES, VelaTab.SETTINGS)
+        } else {
+            listOf(VelaTab.HOME, VelaTab.AUTOPILOT, VelaTab.SETTINGS)
+        }
+        rule.onNodeWithTag("tide_profiles").assertDoesNotExist()
+        for (tab in VelaTab.entries) {
+            val item = rule.onNodeWithTag("dock_${tab.name}")
+            if (tab !in tabs) {
+                item.assertDoesNotExist()
+                continue
+            }
+            item.assertIsDisplayed().assertIsEnabled().assertHasClickAction().assert(hasText(text(tab.labelRes)))
+            if (tab == selected) item.assertIsSelected() else item.assertIsNotSelected()
         }
     }
 
@@ -520,6 +533,7 @@ class VisualFlowTest {
         assertMode(ModeChoice.WARP)
         selectMode(ModeChoice.MIXED)
         waitFor("Профили · 6")
+        assertDock(xray = true)
         rule.capture("hybrid")
         button("Выбрать сервер").performScrollTo().performTouchInput { click() }
         waitFor("rome.example")
@@ -556,25 +570,34 @@ class VisualFlowTest {
         button("Автоподбор").assertIsOn()
         selectMode(ModeChoice.WARP)
         assertMode(ModeChoice.WARP)
+        assertDock()
         rule.runOnIdle { assertEquals(0, toggles) }
     }
 
     @Test fun emptyXrayUsesImportNotRegularVpn() {
         launch()
         selectMode(ModeChoice.XRAY)
-        waitFor("Добавить профиль или подписку")
-        button("Добавить профиль или подписку").performClick()
-        rule.runOnIdle {
-            assertEquals(0, toggles)
-            val intent = org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity
-            assertEquals(app.velamirel.xraylab.XrayActivity::class.java.name, intent.component?.className)
-            check(intent.getBooleanExtra("app.velamirel.xraylab.IMPORT_ONLY", false))
-        }
-        button("Серверы").performClick()
-        rule.onNodeWithTag("hub_tab_subscriptions").performClick()
-        button("+ Добавить подписку").assertIsEnabled()
+        waitFor(text(XrayR.string.xd_add))
+        button(text(XrayR.string.xd_add)).performClick()
+        assertOnlyImportLaunched()
+        rule.onNodeWithTag("dock_SERVERS").performClick()
+        rule.onNodeWithTag("hub_tab_subscriptions").performClick().assertIsSelected()
+        assertDock(xray = true, selected = VelaTab.SERVERS)
+        button(text(XrayR.string.hub_add)).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        assertOnlyImportLaunched()
         tap(R.string.nav_home)
         assertMode(ModeChoice.XRAY)
+    }
+
+    private fun assertOnlyImportLaunched() {
+        rule.runOnIdle {
+            assertEquals(0, toggles)
+            val activity = org.robolectric.Shadows.shadowOf(rule.activity)
+            val intent = checkNotNull(activity.nextStartedActivity)
+            assertEquals(app.velamirel.xraylab.XrayActivity::class.java.name, intent.component?.className)
+            check(intent.getBooleanExtra("app.velamirel.xraylab.IMPORT_ONLY", false))
+            assertEquals(null, activity.nextStartedActivity)
+        }
     }
 
     @Test fun mixedRefreshShowsCachedSourceAndClearsObsoleteNoticeAfterRecovery() {
@@ -620,6 +643,78 @@ class VisualFlowTest {
         }
         rule.onNodeWithText(text(XrayR.string.xr_reason_duplicate), substring = true).assertDoesNotExist()
         rule.onNodeWithText("private-marker", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun subscriptionFilterPreservesManualServerUntilLastSuccessIsChosen() {
+        rule.runOnIdle { app.velamirel.xraylab.installHubFixture(rule.activity, confirmedProfileNumber = 1) }
+        launch()
+        selectMode(ModeChoice.XRAY)
+        waitFor("Профили · 6")
+        rule.onNodeWithTag("dock_SERVERS").performClick()
+        val list = rule.onNode(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsActions.ScrollToIndex))
+        fun server(host: String): SemanticsNodeInteraction {
+            val row = hasText(host, substring = true) and isSelectable()
+            list.performScrollToNode(row)
+            return rule.onNode(row).performScrollTo().assertIsDisplayed()
+        }
+        server("warsaw.example").performClick().assertIsSelected()
+        rule.onNodeWithTag("hub_tab_subscriptions").performClick()
+        rule.onAllNodesWithContentDescription(text(XrayR.string.hub_details)).onFirst()
+            .performScrollTo().assertIsDisplayed().performClick()
+        rule.onNodeWithTag("hub_source_servers_0").performScrollTo().assertIsDisplayed().performClick()
+        rule.onNodeWithTag("hub_tab_servers").assertIsSelected()
+        rule.onNodeWithText(rule.activity.getString(XrayR.string.hub_profiles, 3)).performScrollTo().assertIsDisplayed()
+        server("rome.example").assertIsNotSelected()
+        list.performScrollToIndex(0)
+        rule.onNodeWithTag("hub_source_reset").performScrollTo().assertIsDisplayed().performClick()
+        rule.onNodeWithText(rule.activity.getString(XrayR.string.hub_profiles, 6)).performScrollTo().assertIsDisplayed()
+        server("warsaw.example").assertIsSelected()
+        list.performScrollToIndex(0)
+        rule.onNodeWithTag("hub_last_success").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        server("rome.example").assertIsSelected()
+        rule.runOnIdle {
+            assertEquals(0, toggles)
+            assertEquals(null, org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity)
+        }
+    }
+
+    @Test fun clearCatalogKeepsBothSubscriptionsUntilConfirmed() {
+        rule.runOnIdle { app.velamirel.xraylab.installHubFixture(rule.activity) }
+        launch()
+        selectMode(ModeChoice.MIXED)
+        waitFor("Профили · 6")
+        rule.onNodeWithTag("dock_SERVERS").performClick()
+        rule.onNodeWithTag("hub_tab_subscriptions").performClick()
+        val list = rule.onNodeWithTag("hub_subscription_list")
+        val title = rule.onNodeWithText(text(XrayR.string.xr_clear_confirm))
+        fun openClearDialog() {
+            list.performScrollToNode(hasTestTag("hub_clear_catalog"))
+            rule.onNodeWithTag("hub_clear_catalog").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+            title.assertIsDisplayed()
+        }
+        openClearDialog()
+        button(text(XrayR.string.xr_cancel)).assertIsDisplayed().performClick()
+        title.assertDoesNotExist()
+        rule.onNodeWithTag("hub_tab_subscriptions").assertIsSelected()
+        list.performScrollToIndex(0)
+        assertCatalogCapacity(active = 6)
+        for (name in listOf("Основная", "Резервная")) {
+            val source = hasText(name, substring = true)
+            list.performScrollToNode(source)
+            rule.onNode(source).performScrollTo().assertIsDisplayed()
+        }
+        openClearDialog()
+        rule.onNode(hasText(text(XrayR.string.xr_clear_all)) and hasClickAction() and hasAnyAncestor(isDialog()))
+            .assertIsDisplayed().assertIsEnabled().performClick()
+        title.assertDoesNotExist()
+        list.performScrollToIndex(0)
+        waitFor(text(XrayR.string.xd_empty))
+        rule.onNodeWithText(text(XrayR.string.xd_empty)).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("hub_clear_catalog").assertDoesNotExist()
+        rule.runOnIdle {
+            assertEquals(0, toggles)
+            assertEquals(null, org.robolectric.Shadows.shadowOf(rule.activity).nextStartedActivity)
+        }
     }
 
     @Test fun individualAndCombinedRefreshAndRemoveDialog() {
@@ -682,6 +777,7 @@ class VisualFlowTest {
             selectMode(choice)
             assertEquals(value, mode)
             assertMode(choice)
+            assertDock()
         }
     }
 }

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.velamirel.client.R
+import app.velamirel.client.ui.mirrly.LocalClassicAppearance
 import app.velamirel.client.ui.mirrly.LocalVelaPalette
 import app.velamirel.client.ui.mirrly.OrbVisualState
 import app.velamirel.client.ui.mirrly.VelaHaptics
@@ -55,29 +56,47 @@ internal fun tideOnPhone(): Boolean {
 }
 
 @Composable
+internal fun tideEnabled(): Boolean = tideOnPhone() && !LocalClassicAppearance.current
+
+@Composable
 internal fun HomeScroll(
     tide: Boolean,
-    hero: @Composable (Dp) -> Unit,
+    hero: @Composable (viewport: Dp, split: Boolean) -> Unit,
+    header: @Composable ColumnScope.() -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    BoxWithConstraints(
-        Modifier.adaptiveMaxWidth(if (tide) 540.dp else 480.dp).fillMaxSize(),
-        contentAlignment = Alignment.TopCenter,
-    ) {
+    val touch = tideOnPhone()
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         val viewport = maxHeight
-        Column(
-            Modifier.fillMaxSize()
-                .then(if (tide) Modifier.background(LocalVelaPalette.current.bg)
-                    else Modifier.fadingEdges(topFadeHeight = 10.dp, bottomFadeHeight = 28.dp))
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            if (tide) hero(viewport)
+        val expanded = touch && maxWidth >= 600.dp && viewport >= 480.dp
+        val split = expanded && maxWidth >= 840.dp && maxWidth >= viewport
+        val width = if (expanded) Modifier else Modifier.adaptiveMaxWidth(if (tide) 540.dp else 480.dp)
+        val surface = if (tide) Modifier.background(LocalVelaPalette.current.bg)
+            else Modifier.fadingEdges(topFadeHeight = 10.dp, bottomFadeHeight = 28.dp)
+        val body = Modifier.adaptiveMaxWidth(640.dp).fillMaxWidth()
+            .padding(horizontal = if (split) 24.dp else 16.dp, vertical = 12.dp)
+        Row(width.fillMaxSize().then(surface)) {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                content = content,
-            )
+                verticalArrangement = if (split && !tide) Arrangement.Center else Arrangement.Top,
+            ) {
+                if (tide) hero(viewport, split)
+                if (!split || !tide) Column(body, horizontalAlignment = Alignment.CenterHorizontally) {
+                    header()
+                    if (!split) content()
+                }
+            }
+            if (split) Column(
+                Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Column(body, horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (tide) header()
+                    content()
+                }
+            }
         }
     }
 }

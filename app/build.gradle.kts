@@ -68,8 +68,8 @@ android {
         applicationId = "app.velamirel.client"
         minSdk = minAndroidApi
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.1.0"
+        versionCode = 13
+        versionName = "1.1.1"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
 
         ndk {

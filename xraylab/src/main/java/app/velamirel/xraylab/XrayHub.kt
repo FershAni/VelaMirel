@@ -19,6 +19,7 @@ class XrayHub internal constructor(
     internal val active: Boolean,
     internal val runningServer: Profile?,
     internal val runningAuto: Boolean,
+    internal val sourceFilter: MutableState<String?>,
     private val extended: Boolean,
     private val request: (Boolean, Boolean) -> Unit,
 ) {
@@ -78,7 +79,9 @@ fun rememberXrayHub(visible: Boolean, active: Boolean): XrayHub? {
     val automatic = auto.stage != AutoStage.IDLE
     val server = if (automatic) auto.profile else current
     val extended = vm.sameSessionCatalog && auto.stage == AutoStage.EXHAUSTED && auto.attempt < auto.total
-    return XrayHub(vm, active, server, automatic, extended) { useAuto, mixed ->
+    // Filtering the list must not narrow the catalog used by manual selection or auto-connect.
+    val sourceFilter = remember(vm.finderCatalog) { mutableStateOf<String?>(null) }
+    return XrayHub(vm, active, server, automatic, sourceFilter, extended) { useAuto, mixed ->
         vm.refreshNetwork()
         val rules = vm.routing.copy(enabled = mixed)
         val error = when {

@@ -85,6 +85,7 @@ mod direct_quic;
 
 const MAX_ACTIVE_TUN_TCP_SOCKETS: usize = 384;
 const MAX_CONCURRENT_DNS_TASKS: usize = 128;
+const TUN_INPUT_BATCH: usize = 64;
 const MAX_UDP_NAT_FLOWS: usize = 64;
 const UDP_NAT_IDLE_SECS: u64 = 30;
 const SMOL_TCP_BUF_BYTES: usize = 262_144;
@@ -1612,7 +1613,7 @@ pub async fn run_tun_packet_router(
                 let Some(mut pkt) = maybe_pkt else {
                     break;
                 };
-                for batch_idx in 0..64 {
+                for batch_idx in 0..TUN_INPUT_BATCH {
                     let next_pkt = if batch_idx == 0 {
                         Some(std::mem::take(&mut pkt))
                     } else {
@@ -1698,6 +1699,7 @@ struct UdpNatEntry {
     tx: mpsc::Sender<Vec<u8>>,
     last_active: Instant,
     token: u64,
+    discord_ssrc: Option<[u8; 4]>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -1710,6 +1712,31 @@ impl Drop for UdpNatEntry {
 }
 
 type UdpNatMap = Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>;
+
+fn discord_discovery_ssrc(payload: &[u8]) -> Option<[u8; 4]> {
+    // Outbound discovery has a nonzero SSRC and empty address and port fields.
+    if !l3_nat::is_discord_voice_ip_discovery(payload) || payload[8..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let ssrc = payload[4..8].try_into().ok()?;
+    (ssrc != [0; 4]).then_some(ssrc)
+}
+
+fn is_direct_discord_voice(udp: &crate::l3_udp::ParsedL3Udp<'_>, nat: &UdpNatMap) -> bool {
+    let data = udp.payload;
+    if discord_discovery_ssrc(data).is_some() {
+        return true;
+    }
+    // Discord Opus RTP (PT 120), with or without the extension bit. Never
+    // grant a host-wide exception or carry the SSRC across relay teardown.
+    if data.len() <= 12 || !matches!(data[0], 0x80 | 0x90) || data[1] & 0x7f != 120 {
+        return false;
+    }
+    nat.lock()
+        .get(&(udp.src_ip, udp.src_port, udp.dst_ip, udp.dst_port))
+        .and_then(|entry| entry.discord_ssrc)
+        .is_some_and(|ssrc| ssrc == data[8..12])
+}
 
 async fn close_udp_relays(udp_nat: &UdpNatMap) -> usize {
     let tasks: Vec<_> = udp_nat.lock().drain().filter_map(|(_, mut entry)| entry.task.take()).collect();
@@ -2076,6 +2103,7 @@ fn handle_inbound_l3_packet(
         && drop_quic
         && !is_telegram_dc_ip(udp.dst_ip)
         && !udp.payload.is_empty()
+        && !(ctx.is_dpi_only() && is_direct_discord_voice(&udp, udp_nat))
     {
         ctx.tun_telemetry
             .dropped_quic_packets
@@ -2247,12 +2275,16 @@ fn relay_non_warp_udp(
     tun_out_tx: &mpsc::Sender<Vec<u8>>,
 ) {
     let key = (src_ip, src_port, dst_ip, dst_port);
+    let discord_ssrc = discord_discovery_ssrc(&payload)
+        .filter(|_| ctx.is_dpi_only() && !is_telegram_dc_ip(dst_ip));
     let now = Instant::now();
     {
         let mut map = udp_nat.lock();
         if let Some(entry) = map.get_mut(&key) {
             entry.last_active = now;
-            let _ = entry.tx.try_send(payload);
+            if entry.tx.try_send(payload).is_ok() && discord_ssrc.is_some() {
+                entry.discord_ssrc = discord_ssrc;
+            }
             return;
         }
         if map.len() >= MAX_UDP_NAT_FLOWS {
@@ -2261,7 +2293,10 @@ fn relay_non_warp_udp(
                 return;
             }
         }
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        // A socket can already exist when voice discovery arrives. In direct DPI
+        // allow a full router batch before the relay gets its next scheduler turn.
+        let depth = if ctx.is_dpi_only() && !is_telegram_dc_ip(dst_ip) { TUN_INPUT_BATCH } else { 32 };
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(depth);
         let my_token = UDP_NAT_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut watch = direct_quic::Watch::new(
             &ctx.tun_telemetry.direct_quic, dst_ip, dst_port, my_token, &payload,
@@ -2430,7 +2465,9 @@ fn relay_non_warp_udp(
             }
             remove_if_current();
         });
-        map.insert(key, UdpNatEntry { tx, last_active: now, token: my_token, task: Some(task) });
+        map.insert(key, UdpNatEntry {
+            tx, last_active: now, token: my_token, discord_ssrc, task: Some(task),
+        });
     }
 }
 
@@ -4567,6 +4604,121 @@ mod tests {
             assert_eq!(read_initial_burst(&mut rx, Duration::from_secs(1)).await.unwrap(), bytes);
             assert_eq!(rx.try_recv().unwrap(), b"next");
         }
+    }
+
+    fn discord_discovery() -> [u8; 74] {
+        let mut discovery = [0; 74];
+        discovery[..8].copy_from_slice(&[0, 1, 0, 70, 1, 2, 3, 4]);
+        discovery
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discord_voice_one_router_batch_reaches_one_loopback_peer() {
+        check_voice_batch(false).await;
+        check_voice_batch(true).await;
+    }
+
+    async fn check_voice_batch(existing_flow: bool) {
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+            dpi_only: true, ..Default::default()
+        }));
+        let nat = Arc::new(Mutex::new(HashMap::new()));
+        let (output, mut replies) = mpsc::channel(2);
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let mut peer = None;
+        let mut buf = [0; 128];
+        let wait = Duration::from_secs(2);
+        if existing_flow {
+            relay_non_warp_udp(
+                client, 55555, target.ip(), target.port(), Vec::new(), None, &nat, &ctx, &output,
+            );
+            let (n, sender) = tokio::time::timeout(wait, server.recv_from(&mut buf))
+                .await.unwrap().unwrap();
+            assert_eq!(n, 0);
+            peer = Some(sender);
+        }
+        let mut packets = vec![discord_discovery().to_vec()];
+        for seq in 1..64 {
+            packets.push(vec![0x80, 120, 0, seq, 0, 0, 0, seq, 1, 2, 3, 4, 5]);
+        }
+        // The router can dispatch 64 consecutive packets before the worker gets a turn.
+        for packet in &packets {
+            relay_non_warp_udp(
+                client, 55555, target.ip(), target.port(), packet.clone(), None, &nat, &ctx, &output,
+            );
+        }
+        for (index, packet) in packets.iter().enumerate() {
+            let (n, sender) = tokio::time::timeout(wait, server.recv_from(&mut buf))
+                .await.unwrap_or_else(|_| panic!("missing packet {index}")).unwrap();
+            assert_eq!(*peer.get_or_insert(sender), sender);
+            assert_eq!(&buf[..n], packet);
+        }
+        server.send_to(&packets[1], peer.unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(wait, replies.recv()).await.unwrap().unwrap();
+        let udp = parse_l3_udp(&reply).unwrap();
+        assert_eq!((udp.src_ip, udp.src_port), (target.ip(), target.port()));
+        assert_eq!((udp.dst_ip, udp.dst_port), (client, 55555));
+        assert_eq!(udp.payload, packets[1]);
+        assert_eq!(close_udp_relays(&nat).await, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discord_voice_443_requires_discovery_and_matching_rtp_in_direct_dpi() {
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+            dpi_only: true, drop_quic_on_443: true, ..Default::default()
+        }));
+        let nat = Arc::new(Mutex::new(HashMap::new()));
+        let mut phy = QueuePhyDevice::new(1280);
+        let now = || SmolInstant::from_micros(0);
+        let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut phy, now());
+        let (output, mut replies) = mpsc::channel(16);
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let dest = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        // No await: inspect the queued relay before a physical socket can be opened.
+        let mut dropped = |port, payload: &[u8]| {
+            let packet = build_l3_udp_packet(client, port, dest, 443, payload).unwrap();
+            handle_inbound_l3_packet(
+                packet, &mut phy, &mut iface, &now, &mut SocketSet::new(vec![]),
+                &mut LocalTcpFlows::default(), &nat, &mut HashMap::new(),
+                &mut dns_window::Pending::default(), &ctx, &Arc::new(Semaphore::new(1)), &output,
+            );
+            replies.try_recv().is_ok()
+        };
+        let mut rtp = [0x80, 120, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4, 5];
+        assert!(dropped(55555, &rtp));
+        let mut invalid = discord_discovery();
+        invalid[73] = 1;
+        assert!(dropped(55555, &invalid));
+        invalid[4..].fill(0);
+        assert!(dropped(55555, &invalid));
+        assert!(!dropped(55555, &discord_discovery()));
+        assert_eq!(nat.lock().len(), 1);
+        assert!(!dropped(55555, &rtp));
+        let queued = || {
+            let map = nat.lock();
+            let tx = &map[&(client, 55555, dest, 443)].tx;
+            tx.max_capacity() - tx.capacity()
+        };
+        assert_eq!(queued(), 2);
+        assert!(dropped(55556, &rtp));
+        rtp[11] = 9;
+        assert!(dropped(55555, &rtp));
+        assert!(dropped(55555, &[0xc3, 0, 0, 0, 1, 0, 0]));
+        assert!(dropped(55555, &[0x40; 40]));
+        assert_eq!(queued(), 2);
+        nat.lock().clear();
+        rtp[11] = 4;
+        assert!(dropped(55555, &rtp));
+        ctx.reload(TunRouterConfig::default());
+        assert!(dropped(55555, &discord_discovery()));
+        ctx.reload(TunRouterConfig { dpi_only: true, ..Default::default() });
+        for mode in [TunWarpMode::SelectiveSplit, TunWarpMode::FullTunnel] {
+            ctx.warp_mode.store(mode as u8, Ordering::Release);
+            assert!(dropped(55555, &discord_discovery()));
+        }
+        assert!(nat.lock().is_empty());
     }
 
     #[tokio::test]

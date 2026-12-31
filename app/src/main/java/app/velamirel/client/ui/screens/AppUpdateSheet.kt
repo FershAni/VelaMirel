@@ -1,22 +1,24 @@
 package app.velamirel.client.ui.screens
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -28,10 +30,30 @@ import app.velamirel.client.ui.mirrly.MirrlyBottomSheet
 import app.velamirel.client.ui.mirrly.MirrlyGroupCard
 import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
 import app.velamirel.client.update.AppUpdateState
+import app.velamirel.client.update.UpdateKind
 import app.velamirel.client.update.UpdateReleaseInfo
-import app.velamirel.client.update.VelaAppUpdater
 import java.io.File
 import java.util.Locale
+
+@StringRes
+internal fun UpdateKind.titleRes(): Int = when (this) {
+    UpdateKind.MAIN -> R.string.update_kind_main
+    UpdateKind.FIX -> R.string.update_kind_fix
+    UpdateKind.HOTFIX -> R.string.update_kind_hotfix
+}
+
+@StringRes
+private fun updateErrorText(code: String): Int = when (code) {
+    "signature_failed" -> R.string.update_err_signature
+    "invalid_apk" -> R.string.update_err_invalid_apk
+    "wrong_package" -> R.string.update_err_wrong_package
+    "wrong_version" -> R.string.update_err_wrong_version
+    "sha256_mismatch" -> R.string.update_err_sha256
+    "checksum_failed" -> R.string.update_err_checksum
+    "download_failed" -> R.string.update_err_download
+    "no_apk" -> R.string.update_err_no_apk
+    else -> R.string.update_err_check
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -45,32 +67,39 @@ fun AppUpdateSheet(
     onOpenGitHub: (String) -> Unit,
 ) {
     val palette = LocalVelaPalette.current
+    val release = when (state) {
+        is AppUpdateState.Available -> state.info
+        is AppUpdateState.Downloading -> state.info
+        is AppUpdateState.ReadyToInstall -> state.info
+        is AppUpdateState.Error -> state.info
+        else -> null
+    }
     MirrlyBottomSheet(
         visible = visible,
         onDismiss = onDismiss,
-        title = stringResource(R.string.update_sheet_title),
+        title = stringResource(release?.kind?.titleRes() ?: R.string.update_sheet_title),
     ) {
+        val scroll = key(state::class, (state as? AppUpdateState.ReadyToInstall)?.verifying) {
+            rememberScrollState()
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scroll),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val publishedVersion = when (state) {
                 is AppUpdateState.NoUpdate -> state.publishedVersion
-                is AppUpdateState.Available -> state.info.version
-                is AppUpdateState.Downloading -> state.info.version
-                is AppUpdateState.ReadyToInstall -> state.info.version
                 is AppUpdateState.Error -> state.publishedVersion
-                else -> null
+                else -> release?.version
             }
             if (publishedVersion != null) {
                 Text(
                     text = stringResource(R.string.update_versions, BuildConfig.VERSION_NAME, publishedVersion),
                     color = palette.textPrimary,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
                 )
             }
             when (state) {
@@ -119,31 +148,21 @@ fun AppUpdateSheet(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = stringResource(R.string.update_available_header),
-                                color = palette.primary,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = stringResource(R.string.update_before_install),
+                                color = palette.textPrimary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
                             )
                             Text(
                                 text = "${info.apkAsset.name} · ${formatMb(info.apkAsset.sizeBytes)}",
                                 color = palette.textMuted,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                             )
-                            if (info.releaseNotes.isNotBlank()) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = info.releaseNotes.take(2400),
-                                    color = palette.textPrimary,
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 17.5.sp,
-                                )
-                            }
                         }
                     }
                 }
                 is AppUpdateState.Downloading -> {
-                    val info = state.info
                     val progress = if (state.totalBytes > 0L) {
                         (state.bytesRead.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f
@@ -155,7 +174,7 @@ fun AppUpdateSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = stringResource(R.string.update_downloading, info.version),
+                                text = stringResource(R.string.update_downloading),
                                 color = palette.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
@@ -192,80 +211,62 @@ fun AppUpdateSheet(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = stringResource(R.string.update_ready_title, state.info.version),
+                                text = stringResource(
+                                    if (state.verifying) R.string.update_verifying else R.string.update_verified
+                                ),
                                 color = palette.primary,
-                                fontSize = 14.5.sp,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
                                 fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (state.sha256Verified) {
-                                    stringResource(R.string.update_sha256_ok)
-                                } else {
-                                    stringResource(R.string.update_sha256_skipped)
-                                },
-                                color = palette.textMuted,
-                                fontSize = 12.sp,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
                             Text(
                                 text = stringResource(R.string.update_install_perm_note),
                                 color = palette.textMuted,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
                             )
                         }
                     }
                 }
                 is AppUpdateState.Error -> {
-                    val errText = when (state.code) {
-                        "sha256_mismatch" -> stringResource(R.string.update_err_sha256)
-                        "checksum_failed" -> stringResource(R.string.update_err_checksum)
-                        "download_failed" -> stringResource(R.string.update_err_download)
-                        "no_apk" -> stringResource(R.string.update_err_no_apk)
-                        else -> stringResource(R.string.update_err_check)
-                    }
                     MirrlyGroupCard {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = errText,
-                                color = palette.warning,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                            )
-                            if (state.detail.isNotBlank()) {
-                                Text(
-                                    text = state.detail,
-                                    color = palette.textMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
+                        Text(
+                            text = stringResource(updateErrorText(state.code)),
+                            color = palette.warning,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            modifier = Modifier.padding(14.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
+                }
+            }
+            if (state is AppUpdateState.Available || state is AppUpdateState.ReadyToInstall) {
+                val notes = release?.releaseNotes.orEmpty().trim()
+                if (notes.isNotEmpty()) {
+                    Text(
+                        text = if (notes.length > 2400) notes.take(2400) + "…" else notes,
+                        color = palette.textPrimary,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    )
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        val hasActions = state is AppUpdateState.Available ||
+            state is AppUpdateState.ReadyToInstall || state is AppUpdateState.Error
         FlowRow(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(top = if (hasActions) 12.dp else 0.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when (state) {
                 is AppUpdateState.Available -> {
                     MirrlyOutlinePill(
-                        label = stringResource(R.string.action_later),
-                        active = false,
-                        onClick = onDismiss,
-                    )
-                    MirrlyOutlinePill(
                         label = stringResource(R.string.update_open_github),
                         active = false,
+                        maxLines = 2,
                         onClick = { onOpenGitHub(state.info.htmlUrl) },
                     )
                     MirrlyOutlinePill(
@@ -274,39 +275,24 @@ fun AppUpdateSheet(
                         onClick = { onDownload(state.info) },
                     )
                 }
-                is AppUpdateState.ReadyToInstall -> {
-                    MirrlyOutlinePill(
-                        label = stringResource(R.string.action_later),
-                        active = false,
-                        onClick = onDismiss,
-                    )
-                    MirrlyOutlinePill(
-                        label = stringResource(R.string.update_install_btn),
-                        active = true,
-                        onClick = { onInstall(state.apkFile) },
-                    )
-                }
-                is AppUpdateState.Error -> {
-                    MirrlyOutlinePill(
-                        label = stringResource(R.string.update_open_github),
-                        active = false,
-                        onClick = { onOpenGitHub(state.info?.htmlUrl ?: VelaAppUpdater.GITHUB_RELEASES_URL) },
-                    )
-                    MirrlyOutlinePill(
-                        label = stringResource(R.string.action_retry),
-                        active = true,
-                        onClick = {
-                            if (state.info != null) onDownload(state.info) else onCheckAgain()
-                        },
-                    )
-                }
-                else -> {
-                    MirrlyOutlinePill(
-                        label = stringResource(R.string.action_close),
-                        active = false,
-                        onClick = onDismiss,
-                    )
-                }
+                is AppUpdateState.ReadyToInstall -> MirrlyOutlinePill(
+                    label = stringResource(R.string.update_install_btn),
+                    active = true,
+                    enabled = !state.verifying,
+                    onClick = { onInstall(state.apkFile) },
+                )
+                is AppUpdateState.Error -> MirrlyOutlinePill(
+                    label = stringResource(R.string.action_retry),
+                    active = true,
+                    onClick = {
+                        if (state.code == "download_failed" && state.info != null) {
+                            onDownload(state.info)
+                        } else {
+                            onCheckAgain()
+                        }
+                    },
+                )
+                else -> Unit
             }
         }
     }

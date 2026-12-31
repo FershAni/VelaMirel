@@ -94,10 +94,11 @@ fun MirrlyGroupCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = LocalVelaPalette.current
+    val classic = LocalClassicAppearance.current
     Surface(
-        shape = RoundedCornerShape(21.dp),
-        color = palette.sheetSurface,
-        border = if (borderColor == palette.border) null else BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(if (classic) 16.dp else 21.dp),
+        color = if (classic) palette.sheetSurface.copy(alpha = if (palette.isLight) .85f else .52f) else palette.sheetSurface,
+        border = if (classic || borderColor != palette.border) BorderStroke(1.dp, borderColor) else null,
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(content = content)
@@ -141,7 +142,7 @@ private fun TideRowIcon(@DrawableRes icon: Int, active: Boolean = true) {
     val available = minOf(LocalConfiguration.current.screenWidthDp, 480) / LocalDensity.current.fontScale
     if (available < 195) return
     val compact = available < 300
-    val tint = if (!active) palette.textMuted else when (icon) {
+    val tint = if (!active) palette.textMuted else if (LocalClassicAppearance.current) palette.primary else when (icon) {
         R.drawable.ic_vela_warp, R.drawable.ic_vela_telegram ->
             if (palette.isLight) Color(0xFF225D9E) else Color(0xFF9CCDFF)
         R.drawable.ic_vela_dns, R.drawable.ic_vela_autopilot ->

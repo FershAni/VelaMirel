@@ -6,8 +6,49 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class VelaAppUpdaterTest {
+    @Test
+    fun releaseKindDoesNotChangeTheNumericUpgradePath() {
+        val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86", "universal")
+        val assets = (abis.map { "Vela-Mirel-1.1.1-$it.apk" } + "SHA256SUMS.txt").joinToString {
+            """{"name":"$it","browser_download_url":"https://github.com/FershAni/VelaMirel/releases/download/v1.1.1/$it"}"""
+        }
+        fun release(title: String, version: String = "1.1.1", abi: String = "arm64-v8a"): UpdateReleaseInfo {
+            val json = """{"tag_name":"v$version","name":"$title","body":"Fix notes","assets":[$assets]}"""
+            return (VelaAppUpdater.evaluateLatestRelease(json, "1.1.0", listOf(abi)) as AppUpdateState.Available).info
+        }
+        for (abi in abis) {
+            val info = release("[FIX] Vela Mirel", abi = abi)
+            assertEquals("Vela-Mirel-1.1.1-$abi.apk", info.apkAsset.name)
+            assertEquals("SHA256SUMS.txt", info.sha256SumsAsset?.name)
+            assertEquals("Fix notes", info.releaseNotes)
+            assertEquals(UpdateKind.FIX, info.kind)
+        }
+        assertEquals(UpdateKind.HOTFIX, release(" [hotfix] Vela Mirel").kind)
+        assertEquals(UpdateKind.MAIN, release("[MAIN] Vela Mirel").kind)
+        assertEquals(UpdateKind.FIX, release("").kind)
+        assertEquals(UpdateKind.MAIN, release("Vela Mirel", "1.2.0").kind)
+        assertEquals(UpdateKind.FIX, release("[FIX] Vela Mirel", "1.2.0").kind)
+    }
+
+    @Test
+    fun recheckRejectsChangedOrMissingFileBeforeArchiveParsing() {
+        val file = File.createTempFile("update", ".apk")
+        val hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        try {
+            assertEquals("invalid_apk", VelaAppUpdater.recheckFile(file, hash) { error("empty") })
+            file.writeText("abc")
+            assertNull(VelaAppUpdater.recheckFile(file, hash) { null })
+            assertEquals("signature_failed", VelaAppUpdater.recheckFile(file, hash) { "signature_failed" })
+            file.writeText("xyz")
+            assertEquals("sha256_mismatch", VelaAppUpdater.recheckFile(file, hash) { error("changed") })
+        } finally {
+            file.delete()
+        }
+        assertEquals("invalid_apk", VelaAppUpdater.recheckFile(file, hash) { error("missing") })
+    }
 
     @Test
     fun versionComparisonHandlesSemverAndPrefixes() {

@@ -336,6 +336,7 @@ mod tests {
                 tx,
                 last_active: Instant::now(),
                 token: 8,
+                discord_ssrc: None,
                 task: None,
             },
         );

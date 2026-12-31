@@ -1,5 +1,6 @@
 package app.velamirel.client.update
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -37,7 +38,10 @@ enum class InstallLaunchOutcome {
     LAUNCHED,
     NEEDS_UNKNOWN_SOURCES_PERMISSION,
     FILE_MISSING,
+    BLOCKED,
 }
+
+enum class UpdateKind { MAIN, FIX, HOTFIX }
 
 data class ReleaseAsset(
     val name: String,
@@ -52,6 +56,7 @@ data class UpdateReleaseInfo(
     val htmlUrl: String,
     val apkAsset: ReleaseAsset,
     val sha256SumsAsset: ReleaseAsset?,
+    val kind: UpdateKind = UpdateKind.MAIN,
 )
 
 sealed class AppUpdateState {
@@ -75,7 +80,8 @@ sealed class AppUpdateState {
     data class ReadyToInstall(
         val info: UpdateReleaseInfo,
         val apkFile: File,
-        val sha256Verified: Boolean,
+        val verifiedSha256: String,
+        val verifying: Boolean = false,
     ) : AppUpdateState()
 
     data class Error(
@@ -89,7 +95,7 @@ sealed class AppUpdateState {
 /**
  * In-app GitHub Releases updater for `FershAni/VelaMirel`.
  * Checks `/releases/latest`, skips drafts/pre-releases, picks the matching ABI APK,
- * verifies SHA-256 against `SHA256SUMS.txt` when provided, and hands off to Android installer
+ * requires SHA256SUMS.txt and the official APK signer before handing off to Android's installer
  * via `FileProvider`.
  */
 object VelaAppUpdater {
@@ -97,7 +103,8 @@ object VelaAppUpdater {
     const val GITHUB_RELEASES_URL = "https://github.com/FershAni/VelaMirel/releases"
     private const val MAX_JSON_BYTES = 1 * 1024 * 1024
     private const val MAX_SUMS_BYTES = 128 * 1024
-    private const val MAX_APK_BYTES = 120L * 1024L * 1024L
+    // The universal APK contains all four ABIs. Still bound the streamed response.
+    private const val MAX_APK_BYTES = 320L * 1024L * 1024L
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_REDIRECTS = 5
@@ -142,7 +149,10 @@ object VelaAppUpdater {
         val myToken: Long
         synchronized(jobLock) {
             val currentState = _state.value
-            if (currentState is AppUpdateState.Checking || currentState is AppUpdateState.Downloading) {
+            // Both the About entry and the banner reopen an already downloaded update offline.
+            if (currentState is AppUpdateState.Checking || currentState is AppUpdateState.Downloading ||
+                currentState is AppUpdateState.ReadyToInstall
+            ) {
                 return
             }
             activeJob?.cancel()
@@ -163,12 +173,13 @@ object VelaAppUpdater {
                         currentVersion = BuildConfig.VERSION_NAME,
                         supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
                     )
-                    if (jobSeq.get() != myToken) return@launch
+                    synchronized(jobLock) {
+                        if (jobSeq.get() != myToken) return@launch
+                        if (manual || result is AppUpdateState.Available) _state.value = result
+                    }
                     if (result is AppUpdateState.Available) {
-                        _state.value = result
                         VelaNative.appendHostLog("updater", "update available: ${result.info.version} (${result.info.apkAsset.name})")
                     } else if (manual) {
-                        _state.value = result
                         if (result is AppUpdateState.NoUpdate) {
                             VelaNative.appendHostLog(
                                 "updater",
@@ -196,7 +207,10 @@ object VelaAppUpdater {
         val appCtx = context.applicationContext
         val myToken: Long
         synchronized(jobLock) {
-            if (_state.value is AppUpdateState.Downloading) return
+            val current = _state.value
+            if (current is AppUpdateState.Downloading || current is AppUpdateState.Checking ||
+                (current is AppUpdateState.ReadyToInstall && current.verifying)
+            ) return
             activeJob?.cancel()
             myToken = jobSeq.incrementAndGet()
             if (info.sha256SumsAsset == null) {
@@ -212,7 +226,6 @@ object VelaAppUpdater {
                 val updatesDir = File(appCtx.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
                 val safeVer = info.version.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 val partFile = File(updatesDir, "velamirel-$safeVer.apk.part")
-                val finalFile = File(updatesDir, "velamirel-$safeVer.apk")
 
                 try {
                     val sumsAsset = info.sha256SumsAsset
@@ -287,25 +300,26 @@ object VelaAppUpdater {
                         return@launch
                     }
 
-                    updatesDir.listFiles()?.forEach { f ->
-                        if (f != partFile && f.name.endsWith(".apk")) {
-                            f.delete()
-                        }
+                    currentCoroutineContext().ensureActive()
+                    val finalFile = File(updatesDir, "velamirel-$safeVer-$actualSha256.apk")
+                    // Same private directory. Never expose a partially copied file to FileProvider.
+                    if (!partFile.renameTo(finalFile)) error("apk_finalize_failed")
+                    val failure = UpdateApkVerifier.verify(appCtx, finalFile, info.version)
+                    if (failure != null) {
+                        finalFile.delete()
+                        if (jobSeq.get() == myToken) _state.value = AppUpdateState.Error(info, failure)
+                        return@launch
                     }
-                    if (finalFile.exists()) finalFile.delete()
-                    if (!partFile.renameTo(finalFile)) {
-                        partFile.copyTo(finalFile, overwrite = true)
-                        partFile.delete()
-                    }
+                    updatesDir.listFiles()?.filter { it != finalFile && it.name.endsWith(".apk") }?.forEach { it.delete() }
 
                     if (jobSeq.get() == myToken) {
                         _state.value = AppUpdateState.ReadyToInstall(
                             info = info,
                             apkFile = finalFile,
-                            sha256Verified = true,
+                            verifiedSha256 = actualSha256,
                         )
                     }
-                    VelaNative.appendHostLog("updater", "downloaded ${finalFile.name} sha256Verified=true")
+                    VelaNative.appendHostLog("updater", "verified checksum and signing certificate for ${info.version}")
                 } catch (ce: CancellationException) {
                     partFile.delete()
                     throw ce
@@ -328,11 +342,64 @@ object VelaAppUpdater {
         }
     }
 
-    /**
-     * Launches Android's APK package installer with explicit outcome distinguishing missing cache file
-     * from missing API 26+ unknown-sources install permission.
-     */
-    fun launchApkInstall(context: Context, apkFile: File): InstallLaunchOutcome {
+    // The cache can change while the user is in Android's install-permission settings.
+    internal fun recheckFile(file: File, expected: String, verifyArchive: () -> String?): String? {
+        if (!file.isFile || file.length() !in 1L..MAX_APK_BYTES) return "invalid_apk"
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > MAX_APK_BYTES) return "invalid_apk"
+                digest.update(buffer, 0, count)
+            }
+        }
+        if (digest.digest().toHexString() != expected) return "sha256_mismatch"
+        return verifyArchive()
+    }
+
+    suspend fun launchApkInstall(context: Activity, apkFile: File): InstallLaunchOutcome {
+        val ready = synchronized(jobLock) {
+            val current = _state.value as? AppUpdateState.ReadyToInstall ?: return InstallLaunchOutcome.BLOCKED
+            if (current.verifying || current.apkFile != apkFile) return InstallLaunchOutcome.BLOCKED
+            _state.value = current.copy(verifying = true)
+            current
+        }
+        val checking = ready.copy(verifying = true)
+        try {
+            val failure = withContext(Dispatchers.IO) {
+                val reason = try {
+                    recheckFile(apkFile, ready.verifiedSha256) {
+                        UpdateApkVerifier.verify(context.applicationContext, apkFile, ready.info.version)
+                    }
+                } catch (_: IOException) {
+                    "invalid_apk"
+                } catch (_: SecurityException) {
+                    "invalid_apk"
+                }
+                if (reason != null) {
+                    // A cancelled activity can discard the result as we leave the IO dispatcher.
+                    // Invalidate Ready here so finally cannot restore a deleted file.
+                    _state.compareAndSet(checking, AppUpdateState.Error(ready.info, reason))
+                    apkFile.delete()
+                }
+                reason
+            }
+            if (failure != null) return InstallLaunchOutcome.BLOCKED
+            currentCoroutineContext().ensureActive()
+            if (_state.value != checking || context.isFinishing || context.isDestroyed) {
+                return InstallLaunchOutcome.BLOCKED
+            }
+            return openInstaller(context, apkFile)
+        } finally {
+            _state.compareAndSet(checking, ready)
+        }
+    }
+
+    private fun openInstaller(context: Context, apkFile: File): InstallLaunchOutcome {
         if (!apkFile.isFile) return InstallLaunchOutcome.FILE_MISSING
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
@@ -532,8 +599,8 @@ object VelaAppUpdater {
         if (root.get("prerelease")?.takeIf { it.isJsonPrimitive }?.asBoolean == true) return invalidRelease
         val tagName = root.get("tag_name")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
         val version = normalizeVersion(tagName)
-        if (version.isEmpty() || version.split('.').any { it.toIntOrNull() == null } ||
-            Regex("(alpha|beta|rc)", RegexOption.IGNORE_CASE).containsMatchIn(tagName)
+        if (!Regex("[vV]?[0-9]+[.][0-9]+[.][0-9]+").matches(tagName) ||
+            version.split('.').any { it.toIntOrNull() == null }
         ) return invalidRelease
         if (!isNewerVersion(version, currentVersion)) {
             return AppUpdateState.NoUpdate(
@@ -542,7 +609,16 @@ object VelaAppUpdater {
             )
         }
 
+        val title = root.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
         val notes = root.get("body")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+        // Keep the tag numeric so 1.1.0 sees this release through /releases/latest too.
+        val kind = when {
+            title.startsWith("[HOTFIX]", ignoreCase = true) -> UpdateKind.HOTFIX
+            title.startsWith("[FIX]", ignoreCase = true) -> UpdateKind.FIX
+            title.startsWith("[MAIN]", ignoreCase = true) -> UpdateKind.MAIN
+            version.substringAfterLast('.').toInt() > 0 -> UpdateKind.FIX
+            else -> UpdateKind.MAIN
+        }
         val htmlUrl = root.get("html_url")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
             ?.takeIf { candidate ->
                 runCatching {
@@ -577,6 +653,7 @@ object VelaAppUpdater {
             htmlUrl = htmlUrl,
             apkAsset = apkAsset,
             sha256SumsAsset = shaAsset,
+            kind = kind,
         )
         return AppUpdateState.Available(info)
     }

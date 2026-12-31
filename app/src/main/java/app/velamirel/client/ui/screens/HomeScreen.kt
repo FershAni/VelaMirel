@@ -235,10 +235,10 @@ internal fun HomeScreen(
         }
     }
 
-    val tide = !isProxyMode && tideOnPhone()
+    val tide = !isProxyMode && tideEnabled()
     val pillLabel = stringResource(homeControlTitle(primaryControl, vpnStatus, hybridActive))
     val stopping = primaryControl == PrimaryControl.XRAY_STOPPING
-    HomeScroll(tide, hero = { viewport ->
+    HomeScroll(tide, hero = { viewport, split ->
         val detail = when {
             stopping || !primaryActive -> ""
             xrayStatus != null || warpState.runtimeMode != warpState.mode -> statusSummary
@@ -253,7 +253,7 @@ internal fun HomeScreen(
             }),
             enabled = !stopping && !waiting,
             animationsEnabled = animationsEnabled,
-            compact = hintsVisible || xrayPanel != null || dpiState.running,
+            compact = !split && (hintsVisible || xrayPanel != null || dpiState.running),
             onPower = onToggleVpn,
             powerModifier = Modifier.focusRequester(powerFocus).focusProperties { down = selectedModeFocus },
             onDiagnostics = onOpenDiagnostics,
@@ -271,7 +271,7 @@ internal fun HomeScreen(
                 },
             )
         }
-    }) {
+    }, header = {
         if (!tide) Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -296,60 +296,7 @@ internal fun HomeScreen(
             }
         }
 
-        val availableUpdate = updateState as? AppUpdateState.Available
-        val readyUpdate = updateState as? AppUpdateState.ReadyToInstall
-        val showUpdateBanner = (availableUpdate != null && !availableUpdate.bannerDismissed) || readyUpdate != null
-        AnimatedVisibility(
-            visible = showUpdateBanner,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            val targetVer = availableUpdate?.info?.version ?: readyUpdate?.info?.version.orEmpty()
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.primary.copy(alpha = 0.08f),
-                border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.34f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = if (readyUpdate != null) {
-                            stringResource(R.string.update_banner_ready, targetVer)
-                        } else {
-                            stringResource(R.string.update_banner_available, targetVer)
-                        },
-                        color = palette.textPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    MirrlyOutlinePill(
-                        label = stringResource(
-                            if (readyUpdate != null) R.string.update_install_btn else R.string.update_banner_open
-                        ),
-                        active = true,
-                        onClick = onOpenUpdateSheet,
-                    )
-                    if (readyUpdate == null) {
-                        MirrlyOutlinePill(
-                            label = stringResource(R.string.action_dismiss),
-                            active = false,
-                            onClick = onDismissUpdateBanner,
-                        )
-                    }
-                }
-            }
-        }
+        HomeUpdateBanner(updateState, onOpenUpdateSheet, onDismissUpdateBanner)
 
         if (!tide) VelaPrismOrbButton(
             orbState = orbState,
@@ -366,7 +313,7 @@ internal fun HomeScreen(
                 down = if (hintsVisible) FocusRequester.Default else testFocus
             },
         )
-
+    }) {
         Column(Modifier.fillMaxWidth().onSizeChanged { hintsVisible = it.height > 0 }) {
             statusHints?.invoke()
         }
@@ -870,6 +817,65 @@ internal fun HomeScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun HomeUpdateBanner(state: AppUpdateState, onOpen: () -> Unit, onDismiss: () -> Unit) {
+    val palette = LocalVelaPalette.current
+    val ready = state as? AppUpdateState.ReadyToInstall
+    val release = when (state) {
+        is AppUpdateState.Available -> state.info.takeUnless { state.bannerDismissed }
+        else -> ready?.info
+    }
+    AnimatedVisibility(
+        visible = release != null,
+        enter = expandVertically() + fadeIn(),
+        exit = shrinkVertically() + fadeOut(),
+    ) {
+        if (release == null) return@AnimatedVisibility
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = palette.primary.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, palette.primary.copy(alpha = 0.34f)),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        when {
+                            ready == null -> R.string.update_banner_available
+                            ready.verifying -> R.string.update_banner_verifying
+                            else -> R.string.update_banner_ready
+                        },
+                        stringResource(release.kind.titleRes()),
+                        release.version,
+                    ),
+                    color = palette.textPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (ready == null) {
+                    MirrlyOutlinePill(
+                        label = stringResource(R.string.action_dismiss),
+                        active = false,
+                        onClick = onDismiss,
+                    )
+                }
+                MirrlyOutlinePill(
+                    label = stringResource(R.string.update_banner_open),
+                    active = true,
+                    onClick = onOpen,
+                )
+            }
+        }
     }
 }
 

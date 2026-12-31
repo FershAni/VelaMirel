@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -74,7 +75,7 @@ internal fun Quota(row: SourceRow) {
 }
 
 @Composable
-private fun XrayHub.Feed(index: Int, row: SourceRow, remove: () -> Unit) {
+private fun XrayHub.Feed(index: Int, row: SourceRow, showServers: () -> Unit, remove: () -> Unit) {
     var details by rememberSaveable { mutableStateOf(false) }
     val name = sourceTitle(index, row)
     HubCard {
@@ -120,6 +121,9 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, remove: () -> Unit) {
                 if (row.intervalHours > 0) Hint(stringResource(R.string.xa_interval, row.intervalHours))
                 if (row.attempts > 0) Hint(stringResource(R.string.xr_attempts, row.attempts))
                 if (!row.enabled) Hint(stringResource(R.string.xa_disabled))
+                if (row.count > 0) TextButton(showServers, Modifier.testTag("hub_source_servers_$index")) {
+                    Text(stringResource(R.string.tide_subs_servers))
+                }
                 TextButton(remove, enabled = editable) { Text(stringResource(R.string.xr_clear), color = colors.error) }
             }
         }
@@ -130,6 +134,7 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, remove: () -> Unit) {
 fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit, manage: () -> Unit,
                           diagnostics: () -> Unit, description: String) {
     var removing by remember { mutableStateOf<String?>(null) }
+    var confirmClear by remember(vm.finderCatalog, editable) { mutableStateOf(false) }
     val rows = vm.sources
     var finding by remember { mutableStateOf(false) }
     if (finding) SubscriptionFinder(vm, dismiss = { finding = false }) { profile ->
@@ -140,7 +145,7 @@ fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit
     Column(Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 16.dp)) {
         HubHeader(stringResource(R.string.xd_xray), back, diagnostics, description)
         CatalogTabs(showServers = false, switch = servers)
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp),
+        LazyColumn(Modifier.weight(1f).testTag("hub_subscription_list"), verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 18.dp)) {
             item {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -170,7 +175,12 @@ fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit
                 vm.notice?.let { ManagerResult(it) }
                 if (rows.isEmpty() && vm.loaded && !vm.unreadable) Hint(stringResource(R.string.xd_empty))
             }
-            itemsIndexed(rows, key = { _, row -> row.id }) { index, row -> Feed(index, row) { removing = row.id } }
+            itemsIndexed(rows, key = { _, row -> row.id }) { index, row ->
+                Feed(index, row, showServers = {
+                    sourceFilter.value = row.id
+                    servers()
+                }, remove = { removing = row.id })
+            }
             item {
                 Button(if (vm.unreadable) manage else add, Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(16.dp), enabled = editable || vm.unreadable) {
@@ -178,9 +188,28 @@ fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit
                 }
                 Spacer(Modifier.height(10.dp))
                 if (rows.any { it.host != null }) Hint(stringResource(R.string.hub_schedule))
+                if (rows.isNotEmpty() && !vm.unreadable) {
+                    TextButton({ confirmClear = true }, Modifier.testTag("hub_clear_catalog"), enabled = editable) {
+                        Text(stringResource(R.string.xr_clear_all), color = colors.error)
+                    }
+                }
             }
         }
     }
+    if (confirmClear) AlertDialog(
+        title = { Text(stringResource(R.string.xr_clear_confirm)) },
+        text = { Text(stringResource(R.string.xr_clear_info)) },
+        onDismissRequest = { confirmClear = false },
+        confirmButton = {
+            TextButton(enabled = editable, onClick = {
+                confirmClear = false
+                vm.clear()
+            }) { Text(stringResource(R.string.xr_clear_all), color = colors.error) }
+        },
+        dismissButton = {
+            TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.xr_cancel)) }
+        },
+    )
     val index = rows.indexOfFirst { it.id == removing }
     if (index >= 0) {
         val row = rows[index]
