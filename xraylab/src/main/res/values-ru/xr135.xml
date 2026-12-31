@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_json_totals">Записей в JSON %1$d · Подходящих профилей %2$d</string>
+    <string name="xr_json_limit">Лимит хранения %1$d профилей. Сверх лимита пропущено %2$d.</string>
+    <string name="xr_json_details">Причины и номера записей</string>
+    <string name="xr_json_numbering">Записи в outbounds и proxies нумеруются с 1 по порядку во всех группах JSON.</string>
+    <string name="xr_json_sample">Показаны номера первых %1$d пропущенных записей. Итоги учитывают все пропуски.</string>
+    <string name="xr_json_numbers">Записи %1$s</string>
+    <string name="xr_json_malformed">Ошибка в записи JSON</string>
+    <string name="xr_json_too_long">Слишком длинная запись</string>
+    <string name="xr_reason_limit">Превышен лимит сохранённых профилей</string>
+</resources>

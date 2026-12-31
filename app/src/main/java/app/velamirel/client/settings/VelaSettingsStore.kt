@@ -1,10 +1,13 @@
 package app.velamirel.client.settings
 
 import android.content.Context
+import android.content.SharedPreferences
+import app.velamirel.client.core.MasqueAddress
 import app.velamirel.client.dpi.DpiStrategyCatalog
 import app.velamirel.client.dpi.SavedDpiStrategy
 import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.VelaAccentPreset
+import app.velamirel.xraylab.InterfaceScale
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -21,11 +24,14 @@ data class VelaTuningSettings(
     val engineOperatingMode: String = VelaSettingsStore.DEFAULT_OPERATING_MODE,
     val expertMode: Boolean = false,
     val largeFont: Boolean = false,
+    val interfaceScale: InterfaceScale = InterfaceScale.AUTO,
     val vpnMode: String = VelaSettingsStore.DEFAULT_VPN_MODE,
     val lanProxyEnabled: Boolean = false,
+    val showSocks5OnHome: Boolean = false,
     val proxyIp: String = VelaSettingsStore.DEFAULT_PROXY_IP,
     val proxyPort: Int = VelaSettingsStore.DEFAULT_PROXY_PORT,
     val ipStackMode: String = VelaSettingsStore.DEFAULT_IP_STACK_MODE,
+    /** Legacy backup only. Active routing uses modeSplitByNetwork. */
     val networkProfilesEnabled: Boolean = true,
     val hostAutolearnEnabled: Boolean = true,
     val dpiDesyncMethod: String = VelaSettingsStore.DEFAULT_DPI_METHOD,
@@ -40,7 +46,9 @@ data class VelaTuningSettings(
     val dpiMobileManualStrategyActive: Boolean = false,
     val dpiMobileActiveStrategyName: String = "",
     val savedDpiStrategies: List<SavedDpiStrategy> = emptyList(),
+    /** Legacy backup only. The Rust engine manages its buffer size. */
     val dpiBufferSize: Int = 16384,
+    /** Legacy backup only. This value does not limit current engine connections. */
     val dpiMaxConnections: Int = 512,
     val dropQuicOn443: Boolean = true,
     val aiSplitEnabled: Boolean = true,
@@ -56,8 +64,10 @@ data class VelaTuningSettings(
     val autopilotWarpFallback: Boolean = true,
     val targetWarpSplitEnabled: Boolean = true,
     val hybridYoutubeAlwaysWarp: Boolean = false,
+    val telegramWebViaAwg: Boolean = false,
     val masqueTransport: String = VelaSettingsStore.DEFAULT_MASQUE_TRANSPORT,
     val masqueSni: String = "",
+    val masqueEndpoint: String = "",
     val warpIpv4Only: Boolean = false,
     val warpEndpointPreset: String = "auto",
     val awgJunkPreset: String = "auto",
@@ -75,6 +85,7 @@ data class VelaTuningSettings(
     val tgSyncWithVpn: Boolean = false,
     val tgCfEnabled: Boolean = true,
     val tgAutostart: Boolean = false,
+    /** Legacy backup only. Does not stop the proxy on idle. */
     val tgAutostop: Boolean = false,
     val tgPoolSize: Int = 4,
     val tgBufferKb: Int = 256,
@@ -82,10 +93,13 @@ data class VelaTuningSettings(
     val tgVerbose: Boolean = false,
     val tgCfDomain: String = "",
     val tgHttp80Enabled: Boolean = true,
+    /** Legacy backup only. D-pad focus works independently of this value. */
     val tvRemoteMode: Boolean = false,
     val appLanguage: String = VelaSettingsStore.DEFAULT_APP_LANGUAGE,
     val autoConnect: Boolean = false,
     val autostartOnBoot: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val showWhatsNewOnUpdate: Boolean = true,
     val excludedPackages: Set<String> = emptySet(),
 )
 
@@ -94,7 +108,7 @@ data class VelaTuningSettings(
  * and excluded apps, shared across UI, `VelaVpnService`, `VelaDpiProxyController`, and `VelaTelegramProxyController`.
  */
 object VelaSettingsStore {
-    const val PREFS_NAME = "vela_mirel_prefs"
+    const val PREFS_NAME = InterfaceScale.PREFS_NAME
     const val DEFAULT_AI_DOT_SNI = "d.webshiftvpn.ru"
     const val DEFAULT_DNS_PROVIDER = "auto"
     const val DEFAULT_MASQUE_TRANSPORT = "auto"
@@ -311,14 +325,16 @@ object VelaSettingsStore {
     )
 
     private const val KEY_SURFACE_THEME = "surface_theme_key"
+    private const val KEY_LAST_DARK_THEME = "last_dark_surface_theme"
     private const val KEY_OCEAN_THEME_MIGRATED_V1 = "ocean_theme_migrated_v1"
     private const val KEY_ACCENT_PRESET = "accent_preset_key"
     private const val KEY_ANIMATIONS_ENABLED = "ui_animations_enabled"
     private const val KEY_OPERATING_MODE = "engine_operating_mode"
     private const val KEY_EXPERT_MODE = "ui_expert_mode"
-    private const val KEY_LARGE_FONT = "ui_large_font"
+    private const val KEY_LARGE_FONT = InterfaceScale.KEY_LARGE_FONT
     private const val KEY_VPN_MODE = "byedpi_mode"
     private const val KEY_LAN_PROXY = "lan_proxy_enabled"
+    private const val KEY_HOME_SOCKS5 = "show_socks5_on_home"
     private const val KEY_PROXY_IP = "byedpi_proxy_ip"
     private const val KEY_PROXY_PORT = "byedpi_proxy_port"
     private const val KEY_IP_STACK_MODE = "ip_stack_mode"
@@ -352,9 +368,11 @@ object VelaSettingsStore {
     private const val KEY_AUTOPILOT_WARP_FALLBACK = "autopilot_warp_fallback"
     private const val KEY_TARGET_WARP_SPLIT = "target_warp_split_enabled"
     private const val KEY_HYBRID_YT_WARP = "warp_hybrid_youtube_always"
+    private const val KEY_TELEGRAM_WEB_VIA_AWG = "telegram_web_via_awg"
     private const val KEY_TG_SECRET = "tg_ws_persistent_secret"
     private const val KEY_MASQUE_TRANSPORT = "warp_masque_transport"
     private const val KEY_MASQUE_SNI = "warp_masque_sni"
+    private const val KEY_MASQUE_ENDPOINT = "warp_masque_endpoint"
     private const val KEY_WARP_IPV4_ONLY = "warp_ipv4_only"
     private const val KEY_WARP_ENDPOINT_PRESET = "warp_manual_endpoint"
     private const val KEY_AWG_JUNK_PRESET = "warp_awg_junk_preset"
@@ -379,10 +397,14 @@ object VelaSettingsStore {
     private const val KEY_TG_VERBOSE = "tg_ws_verbose"
     private const val KEY_TG_CF_DOMAIN = "tg_cf_domain"
     private const val KEY_TG_HTTP80_ENABLED = "tg_http80_enabled"
+    private const val KEY_TG_HTTP80_MIGRATED_V101 = "tg_http80_restore_http80_v101"
     private const val KEY_TV_REMOTE_MODE = "tv_remote_mode"
     private const val KEY_APP_LANGUAGE = "language"
     private const val KEY_AUTO_CONNECT = "auto_connect"
     private const val KEY_AUTOSTART = "autostart"
+    private const val KEY_AUTO_CHECK_UPDATES = "app_auto_check_updates"
+    private const val KEY_SHOW_WHATS_NEW_ON_UPDATE = "app_show_whats_new_on_update"
+    const val PREF_LAST_SEEN_VERSION_CODE = "app_last_seen_version_code"
     private const val KEY_EXCLUDED_PACKAGES = "vpn_excluded_packages_csv"
 
     private val HOSTNAME_REGEX = Regex("^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$")
@@ -397,6 +419,10 @@ object VelaSettingsStore {
 
     fun load(context: Context): VelaTuningSettings {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return readPreferences(prefs).also { _state.value = it }
+    }
+
+    internal fun readPreferences(prefs: SharedPreferences): VelaTuningSettings {
         val rawAiDot = prefs.getString(KEY_AI_DOT_SNI, null).orEmpty()
         val migratedAiDot = migrateLegacyAiDotSni(rawAiDot)
         if (rawAiDot.trim().equals("dns.malw.link", ignoreCase = true)) {
@@ -411,15 +437,35 @@ object VelaSettingsStore {
                 .putBoolean(KEY_OCEAN_THEME_MIGRATED_V1, true)
                 .apply()
         }
-        val loaded = VelaTuningSettings(
+        val tgHttp80Migrated = prefs.getBoolean(KEY_TG_HTTP80_MIGRATED_V101, false)
+        val migratedTgHttp80 = migrateLegacyTgHttp80(
+            rawValue = prefs.getBoolean(KEY_TG_HTTP80_ENABLED, true),
+            alreadyMigrated = tgHttp80Migrated,
+        )
+        if (!tgHttp80Migrated) {
+            prefs.edit()
+                .putBoolean(KEY_TG_HTTP80_ENABLED, migratedTgHttp80)
+                .putBoolean(KEY_TG_HTTP80_MIGRATED_V101, true)
+                .apply()
+        }
+        val sites = SiteFilterRules.routes(
+            prefs.getString(KEY_CUSTOM_SPLIT_DOMAINS, null).orEmpty(),
+            prefs.getString(KEY_CUSTOM_BYPASS_DOMAINS, null).orEmpty(),
+        )
+        val awgPreset = sanitizeEnumKey(prefs.getString(KEY_WARP_ENDPOINT_PRESET, null), WARP_ENDPOINT_PRESET_KEYS, "auto")
+        val awgAddress = sanitizeEndpoint(prefs.getString(KEY_CUSTOM_WARP_ENDPOINT, null).orEmpty())
+        val masqueAddress = prefs.getString(KEY_MASQUE_ENDPOINT, null)
+        return VelaTuningSettings(
             surfaceTheme = migratedTheme,
             accentPreset = VelaAccentPreset.fromKey(prefs.getString(KEY_ACCENT_PRESET, null)),
             animationsEnabled = prefs.getBoolean(KEY_ANIMATIONS_ENABLED, true),
             engineOperatingMode = sanitizeEnumKey(prefs.getString(KEY_OPERATING_MODE, null), OPERATING_MODE_KEYS, DEFAULT_OPERATING_MODE),
             expertMode = prefs.getBoolean(KEY_EXPERT_MODE, false),
             largeFont = prefs.getBoolean(KEY_LARGE_FONT, false),
+            interfaceScale = InterfaceScale.fromKey(prefs.getString(InterfaceScale.KEY_SCALE, null)),
             vpnMode = sanitizeEnumKey(prefs.getString(KEY_VPN_MODE, null), VPN_MODE_KEYS, DEFAULT_VPN_MODE),
             lanProxyEnabled = prefs.getBoolean(KEY_LAN_PROXY, false),
+            showSocks5OnHome = prefs.getBoolean(KEY_HOME_SOCKS5, false),
             proxyIp = sanitizeBindIp(prefs.getString(KEY_PROXY_IP, null).orEmpty()),
             proxyPort = prefs.getInt(KEY_PROXY_PORT, DEFAULT_PROXY_PORT).coerceIn(1024, 65535),
             ipStackMode = sanitizeEnumKey(prefs.getString(KEY_IP_STACK_MODE, null), IP_STACK_KEYS, DEFAULT_IP_STACK_MODE),
@@ -453,19 +499,22 @@ object VelaSettingsStore {
             autopilotWarpFallback = prefs.getBoolean(KEY_AUTOPILOT_WARP_FALLBACK, true),
             targetWarpSplitEnabled = prefs.getBoolean(KEY_TARGET_WARP_SPLIT, true),
             hybridYoutubeAlwaysWarp = prefs.getBoolean(KEY_HYBRID_YT_WARP, false),
+            telegramWebViaAwg = prefs.getBoolean(KEY_TELEGRAM_WEB_VIA_AWG, false),
             masqueTransport = sanitizeMasqueTransport(prefs.getString(KEY_MASQUE_TRANSPORT, null).orEmpty()),
             masqueSni = sanitizeOptionalHost(prefs.getString(KEY_MASQUE_SNI, null).orEmpty()),
+            masqueEndpoint = if (masqueAddress == null) MasqueAddress.inherited(awgPreset, awgAddress).orEmpty()
+                else MasqueAddress.normalize(masqueAddress).orEmpty(),
             warpIpv4Only = prefs.getBoolean(KEY_WARP_IPV4_ONLY, false),
-            warpEndpointPreset = sanitizeEnumKey(prefs.getString(KEY_WARP_ENDPOINT_PRESET, null), WARP_ENDPOINT_PRESET_KEYS, "auto"),
+            warpEndpointPreset = awgPreset,
             awgJunkPreset = sanitizeEnumKey(prefs.getString(KEY_AWG_JUNK_PRESET, null), AWG_JUNK_PRESET_KEYS, "auto"),
             awgI1Preset = sanitizeEnumKey(prefs.getString(KEY_AWG_I1_PRESET, null), AWG_I1_PRESET_KEYS, "auto"),
             warpDnsPreset = sanitizeEnumKey(prefs.getString(KEY_WARP_DNS_PRESET, null), WARP_DNS_PRESET_KEYS, "auto"),
-            customSplitDomains = formatDomainList(normalizeDomainList(prefs.getString(KEY_CUSTOM_SPLIT_DOMAINS, null).orEmpty())),
-            customBypassDomains = formatDomainList(normalizeDomainList(prefs.getString(KEY_CUSTOM_BYPASS_DOMAINS, null).orEmpty())),
+            customSplitDomains = sites.warp,
+            customBypassDomains = sites.direct,
             modeSplitByNetwork = prefs.getBoolean(KEY_MODE_SPLIT_BY_NETWORK, false),
             wifiRoutingMode = prefs.getString(KEY_WIFI_ROUTING_MODE, null).orEmpty().trim(),
             mobileRoutingMode = prefs.getString(KEY_MOBILE_ROUTING_MODE, null).orEmpty().trim(),
-            customWarpEndpoint = sanitizeEndpoint(prefs.getString(KEY_CUSTOM_WARP_ENDPOINT, null).orEmpty()),
+            customWarpEndpoint = awgAddress,
             customAwgConfigEnabled = prefs.getBoolean(KEY_CUSTOM_AWG_CONFIG_ENABLED, false),
             customAwgFallbackCfEndpoints = prefs.getBoolean(KEY_CUSTOM_AWG_FALLBACK_CF, true),
             telegramSmartRouting = prefs.getBoolean(KEY_TG_SMART_ROUTING, true),
@@ -478,21 +527,27 @@ object VelaSettingsStore {
             tgTlsSplit = prefs.getBoolean(KEY_TG_TLS_SPLIT, true),
             tgVerbose = prefs.getBoolean(KEY_TG_VERBOSE, false),
             tgCfDomain = sanitizeOptionalHost(prefs.getString(KEY_TG_CF_DOMAIN, null).orEmpty()),
-            tgHttp80Enabled = prefs.getBoolean(KEY_TG_HTTP80_ENABLED, true),
+            tgHttp80Enabled = migratedTgHttp80,
             tvRemoteMode = prefs.getBoolean(KEY_TV_REMOTE_MODE, false),
             appLanguage = sanitizeEnumKey(prefs.getString(KEY_APP_LANGUAGE, null), APP_LANGUAGE_KEYS, DEFAULT_APP_LANGUAGE),
             autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, false),
             autostartOnBoot = prefs.getBoolean(KEY_AUTOSTART, false),
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+            showWhatsNewOnUpdate = prefs.getBoolean(KEY_SHOW_WHATS_NEW_ON_UPDATE, true),
             excludedPackages = sanitizePackageList(
                 prefs.getString(KEY_EXCLUDED_PACKAGES, null).orEmpty().split(',', '\n', ' ')
             ),
         )
-        _state.value = loaded
-        return loaded
     }
 
     fun save(context: Context, next: VelaTuningSettings): VelaTuningSettings {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return writePreferences(prefs, next).also { _state.value = it }
+    }
+
+    internal fun writePreferences(prefs: SharedPreferences, next: VelaTuningSettings): VelaTuningSettings {
         val cleanIpStack = sanitizeEnumKey(next.ipStackMode, IP_STACK_KEYS, DEFAULT_IP_STACK_MODE)
+        val sites = SiteFilterRules.routes(next.customSplitDomains, next.customBypassDomains)
         val clean = next.copy(
             engineOperatingMode = sanitizeEnumKey(next.engineOperatingMode, OPERATING_MODE_KEYS, DEFAULT_OPERATING_MODE),
             vpnMode = sanitizeEnumKey(next.vpnMode, VPN_MODE_KEYS, DEFAULT_VPN_MODE),
@@ -511,19 +566,20 @@ object VelaSettingsStore {
             savedDpiStrategies = sanitizeSavedStrategies(next.savedDpiStrategies),
             dpiBufferSize = next.dpiBufferSize.coerceIn(4096, 131072),
             dpiMaxConnections = next.dpiMaxConnections.coerceIn(64, 4096),
-            aiDotSni = sanitizeDotSni(next.aiDotSni),
+            aiDotSni = migrateLegacyAiDotSni(next.aiDotSni),
             dnsProvider = sanitizeDnsProvider(next.dnsProvider),
             customDohUrl = sanitizeCustomDohUrl(next.customDohUrl),
             dnsFallbackIp = sanitizeIpv4OrDefault(next.dnsFallbackIp, "1.1.1.1"),
             appListType = sanitizeEnumKey(next.appListType, APP_LIST_TYPE_KEYS, DEFAULT_APP_LIST_TYPE),
             masqueTransport = sanitizeMasqueTransport(next.masqueTransport),
             masqueSni = sanitizeOptionalHost(next.masqueSni),
+            masqueEndpoint = MasqueAddress.normalize(next.masqueEndpoint).orEmpty(),
             warpEndpointPreset = sanitizeEnumKey(next.warpEndpointPreset, WARP_ENDPOINT_PRESET_KEYS, "auto"),
             awgJunkPreset = sanitizeEnumKey(next.awgJunkPreset, AWG_JUNK_PRESET_KEYS, "auto"),
             awgI1Preset = sanitizeEnumKey(next.awgI1Preset, AWG_I1_PRESET_KEYS, "auto"),
             warpDnsPreset = sanitizeEnumKey(next.warpDnsPreset, WARP_DNS_PRESET_KEYS, "auto"),
-            customSplitDomains = formatDomainList(normalizeDomainList(next.customSplitDomains)),
-            customBypassDomains = formatDomainList(normalizeDomainList(next.customBypassDomains)),
+            customSplitDomains = sites.warp,
+            customBypassDomains = sites.direct,
             modeSplitByNetwork = next.modeSplitByNetwork,
             wifiRoutingMode = next.wifiRoutingMode.trim(),
             mobileRoutingMode = next.mobileRoutingMode.trim(),
@@ -536,16 +592,19 @@ object VelaSettingsStore {
             appLanguage = sanitizeEnumKey(next.appLanguage, APP_LANGUAGE_KEYS, DEFAULT_APP_LANGUAGE),
             excludedPackages = sanitizePackageList(next.excludedPackages),
         )
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        // Explicit choices must survive even when they are saved before the first load.
+        prefs.edit()
             .putString(KEY_SURFACE_THEME, clean.surfaceTheme.key)
+            .putBoolean(KEY_OCEAN_THEME_MIGRATED_V1, true)
             .putString(KEY_ACCENT_PRESET, clean.accentPreset.key)
             .putBoolean(KEY_ANIMATIONS_ENABLED, clean.animationsEnabled)
             .putString(KEY_OPERATING_MODE, clean.engineOperatingMode)
             .putBoolean(KEY_EXPERT_MODE, clean.expertMode)
             .putBoolean(KEY_LARGE_FONT, clean.largeFont)
+            .putString(InterfaceScale.KEY_SCALE, clean.interfaceScale.key)
             .putString(KEY_VPN_MODE, clean.vpnMode)
             .putBoolean(KEY_LAN_PROXY, clean.lanProxyEnabled)
+            .putBoolean(KEY_HOME_SOCKS5, clean.showSocks5OnHome)
             .putString(KEY_PROXY_IP, clean.proxyIp)
             .putInt(KEY_PROXY_PORT, clean.proxyPort)
             .putString(KEY_IP_STACK_MODE, clean.ipStackMode)
@@ -579,8 +638,10 @@ object VelaSettingsStore {
             .putBoolean(KEY_AUTOPILOT_WARP_FALLBACK, clean.autopilotWarpFallback)
             .putBoolean(KEY_TARGET_WARP_SPLIT, clean.targetWarpSplitEnabled)
             .putBoolean(KEY_HYBRID_YT_WARP, clean.hybridYoutubeAlwaysWarp)
+            .putBoolean(KEY_TELEGRAM_WEB_VIA_AWG, clean.telegramWebViaAwg)
             .putString(KEY_MASQUE_TRANSPORT, clean.masqueTransport)
             .putString(KEY_MASQUE_SNI, clean.masqueSni)
+            .putString(KEY_MASQUE_ENDPOINT, clean.masqueEndpoint)
             .putBoolean(KEY_WARP_IPV4_ONLY, clean.warpIpv4Only)
             .putString(KEY_WARP_ENDPOINT_PRESET, clean.warpEndpointPreset)
             .putString(KEY_AWG_JUNK_PRESET, clean.awgJunkPreset)
@@ -605,13 +666,15 @@ object VelaSettingsStore {
             .putBoolean(KEY_TG_VERBOSE, clean.tgVerbose)
             .putString(KEY_TG_CF_DOMAIN, clean.tgCfDomain)
             .putBoolean(KEY_TG_HTTP80_ENABLED, clean.tgHttp80Enabled)
+            .putBoolean(KEY_TG_HTTP80_MIGRATED_V101, true)
             .putBoolean(KEY_TV_REMOTE_MODE, clean.tvRemoteMode)
             .putString(KEY_APP_LANGUAGE, clean.appLanguage)
             .putBoolean(KEY_AUTO_CONNECT, clean.autoConnect)
             .putBoolean(KEY_AUTOSTART, clean.autostartOnBoot)
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, clean.autoCheckUpdates)
+            .putBoolean(KEY_SHOW_WHATS_NEW_ON_UPDATE, clean.showWhatsNewOnUpdate)
             .putString(KEY_EXCLUDED_PACKAGES, clean.excludedPackages.sorted().joinToString(","))
             .apply()
-        _state.value = clean
         return clean
     }
 
@@ -622,10 +685,19 @@ object VelaSettingsStore {
         return next
     }
 
+    internal fun lastDarkTheme(context: Context): SurfaceTheme {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return SurfaceTheme.fromKey(prefs.getString(KEY_LAST_DARK_THEME, null))
+            .takeUnless { it.isLight } ?: SurfaceTheme.OCEAN
+    }
+
     fun setSurfaceTheme(context: Context, theme: SurfaceTheme) {
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        val dark = if (theme.isLight) _state.value.surfaceTheme else theme
+        val edit = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (!dark.isLight) edit.putString(KEY_LAST_DARK_THEME, dark.key)
+        edit
             .putString(KEY_SURFACE_THEME, theme.key)
+            .putBoolean(KEY_OCEAN_THEME_MIGRATED_V1, true)
             .apply()
         _state.value = _state.value.copy(surfaceTheme = theme)
     }
@@ -646,6 +718,25 @@ object VelaSettingsStore {
         _state.value = _state.value.copy(animationsEnabled = enabled)
     }
 
+    fun getLastSeenVersionCode(context: Context): Int =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(PREF_LAST_SEEN_VERSION_CODE, 0)
+
+    fun markWhatsNewSeen(context: Context, versionCode: Int) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(PREF_LAST_SEEN_VERSION_CODE, versionCode)
+            .apply()
+    }
+
+    internal fun shouldAutoShowWhatsNewLogic(
+        lastSeenVersionCode: Int,
+        showWhatsNewOnUpdate: Boolean,
+        currentVersionCode: Int,
+    ): Boolean = showWhatsNewOnUpdate && lastSeenVersionCode < currentVersionCode
+
     fun getOrCreateTgSecret(context: Context): String = synchronized(tgSecretLock) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getString(KEY_TG_SECRET, null)?.trim()?.lowercase(Locale.US).orEmpty()
@@ -657,16 +748,15 @@ object VelaSettingsStore {
         return fresh
     }
 
-    fun rotateTgSecret(context: Context): String = synchronized(tgSecretLock) {
-        val fresh = generateTgDdSecret()
+    internal fun persistTgSecret(context: Context, secret: String): Boolean = synchronized(tgSecretLock) {
+        require(TG_SECRET_REGEX.matches(secret))
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_TG_SECRET, fresh)
-            .apply()
-        return fresh
+            .putString(KEY_TG_SECRET, secret)
+            .commit()
     }
 
-    private fun generateTgDdSecret(): String {
+    internal fun generateTgDdSecret(): String {
         val bytes = ByteArray(16)
         secureRandom.nextBytes(bytes)
         return "dd" + bytes.joinToString("") { b -> "%02x".format(Locale.US, b) }
@@ -805,6 +895,11 @@ object VelaSettingsStore {
     } else {
         SurfaceTheme.fromKey(rawThemeKey)
     }
+
+    internal fun migrateLegacyTgHttp80(
+        rawValue: Boolean,
+        alreadyMigrated: Boolean,
+    ): Boolean = if (!alreadyMigrated) true else rawValue
 
     fun normalizeDomainList(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()

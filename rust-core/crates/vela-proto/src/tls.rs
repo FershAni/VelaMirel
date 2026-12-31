@@ -1,11 +1,31 @@
 //! TLS 1.2/1.3 ClientHello/ServerHello inspection, TLS record splitting, SNI `midsld` calculation,
 //! `HostFakeSplit` segmentation, chameleon ClientHello cloning, and fake TLS 1.3 generation.
 
-const FAKE_SNI_POOL: &[&str] = &["mail.ru", "max.ru", "www.google.com", "vk.com", "ya.ru"];
+// Local DPI templates only. No DNS lookups or connections to these names.
+const FAKE_SNI_POOL: &[&str] = &[
+    "mail.ru", "max.ru", "www.google.com", "vk.com",
+    "ya.ru", "yandex.ru", "2gis.com", "vk.ru",
+    "rutube.ru", "telemost.yandex.ru", "ozon.ru", "gosuslugi.ru",
+    "apteka.ru", "2gis.ru", "avito.ru", "auto.ru",
+    "dzen.ru", "kinopoisk.ru", "hh.ru", "lenta.ru",
+    "gazeta.ru", "championat.com", "live.vkvideo.ru", "vk.me",
+    "web.max.ru", "yandex.com", "yandex.net", "fd.oneme.ru",
+    "chatgpt.com", "www.apple.com", "www.cloudflare.com", "cdn.jsdelivr.net",
+    "cloudflare-dns.com", "example.org", "www.microsoft.com", "www.bing.com",
+    "www.wikipedia.org", "aws.amazon.com", "deepseek.com", "cdnjs.cloudflare.com",
+    "google.com", "googleapis.com",
+];
 
-/// Deterministically selects a clean Russian/global allowlisted decoy SNI domain from `seed`.
+/// Plain HTTP has no TLS name field. Keep its previous five Host templates
+/// and the original per-platform index calculation separate from TLS.
+pub fn choose_http_host_for_seed(seed: u64) -> &'static str {
+    const HTTP_HOSTS: &[&str] = &["mail.ru", "max.ru", "www.google.com", "vk.com", "ya.ru"];
+    HTTP_HOSTS[(seed as usize) % HTTP_HOSTS.len()]
+}
+
+/// Stable across 32- and 64-bit builds for the same input.
 pub fn choose_fake_sni_for_seed(seed: u64) -> &'static str {
-    FAKE_SNI_POOL[(seed as usize) % FAKE_SNI_POOL.len()]
+    FAKE_SNI_POOL[(seed % FAKE_SNI_POOL.len() as u64) as usize]
 }
 
 /// Selects a decoy SNI tailored to `target_sni`, returning `"www.google.com"` for Google/YouTube
@@ -35,7 +55,28 @@ pub fn choose_fake_sni_for_target(
             return "www.google.com";
         }
     }
-    choose_fake_sni_for_seed(seed)
+    let first = choose_fake_sni_for_seed(seed);
+    let Some(host) = target_sni else { return first };
+    let fits = |name: &str| {
+        let room = host.len().checked_sub(name.len());
+        matches!(room, Some(0 | 2..)) && !name.eq_ignore_ascii_case(host)
+    };
+    if fits(first) {
+        return first;
+    }
+
+    // Prefer an intact name, then a base with room for a label and its dot.
+    let start = (seed % FAKE_SNI_POOL.len() as u64) as usize;
+    let mut shorter = None;
+    for &name in FAKE_SNI_POOL[start..].iter().chain(&FAKE_SNI_POOL[..start]) {
+        if fits(name) {
+            if name.len() == host.len() {
+                return name;
+            }
+            shorter.get_or_insert(name);
+        }
+    }
+    shorter.unwrap_or(first)
 }
 
 /// Byte range (`start..end`) of the SNI hostname inside a TLS ClientHello payload.
@@ -337,6 +378,34 @@ fn next_xorshift64(state: &mut u64) -> u64 {
     x
 }
 
+// Both clone modes and HostFakeSplit must respect the original field width.
+// Preserve the template when it fits. A shortened suffix may start on a dot.
+fn fit_sni_width(width: usize, template: &str, mut letter: impl FnMut(usize) -> u8) -> Vec<u8> {
+    let bytes = template.as_bytes();
+    if bytes.len() >= width {
+        let mut suffix = bytes[bytes.len() - width..].to_vec();
+        if matches!(suffix.first(), Some(b'.' | b'-')) {
+            suffix[0] = letter(0);
+        }
+        return suffix;
+    }
+    let mut out = Vec::with_capacity(width);
+    let mut pad = width - bytes.len();
+    if pad == 1 {
+        out.push(letter(0));
+    } else {
+        while pad > 0 {
+            // Leave at least two bytes for the next label, including its separator.
+            let chunk = if pad == 65 { 63 } else { pad.min(64) };
+            out.extend((0..chunk - 1).map(&mut letter));
+            out.push(b'.');
+            pad -= chunk;
+        }
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
 fn synthesize_random_subdomain_host(target_len: usize, base_host: &str, seed: u64) -> Vec<u8> {
     let mut s = seed ^ 0xD1B5_4A32_D192_ED03;
     if s == 0 {
@@ -344,31 +413,15 @@ fn synthesize_random_subdomain_host(target_len: usize, base_host: &str, seed: u6
     }
     let base = base_host.trim().trim_end_matches('.');
     let clean_base = if base.is_empty() { "google.com" } else { base };
-    let base_bytes = clean_base.as_bytes();
-    if base_bytes.len() == target_len {
-        return base_bytes.to_vec();
-    }
-    if base_bytes.len() > target_len {
-        return base_bytes[base_bytes.len() - target_len..].to_vec();
-    }
-    let pad = target_len - base_bytes.len();
-    let mut out = Vec::with_capacity(target_len);
     const HEX: &[u8] = b"0123456789abcdef";
-    if pad == 1 {
-        out.push(b's');
-    } else {
-        out.push(b's');
-        for _ in 1..(pad - 1) {
-            out.push(HEX[(next_xorshift64(&mut s) as usize) & 0x0F]);
-        }
-        out.push(b'.');
-    }
-    out.extend_from_slice(base_bytes);
-    out
+    fit_sni_width(target_len, clean_base, |i| {
+        if i == 0 { b's' } else { HEX[(next_xorshift64(&mut s) as usize) & 0x0F] }
+    })
 }
 
 /// Clones a genuine TLS `ClientHello` with fine-grained decoy modifiers (`orig`, `rand`, `dupsid`,
 /// `grease`, `padencap`, `rndsni`, `randext`) without altering `orig.len()` or TLS record headers.
+/// Legacy `padencap` and `randext` normalize existing padding to zeros (RFC 7685 §3).
 pub fn clone_tls_client_hello_with_mods(
     orig: &[u8],
     fake_sni: &str,
@@ -443,7 +496,8 @@ pub fn clone_tls_client_hello_with_mods(
                             let ext_type = u16::from_be_bytes([out[pos], out[pos + 1]]);
                             let ext_len = u16::from_be_bytes([out[pos + 2], out[pos + 3]]) as usize;
                             let data_start = pos + 4;
-                            let data_end = data_start.saturating_add(ext_len).min(ext_end);
+                            // A record may end inside an extension. Never modify its prefix.
+                            let data_end = data_start.saturating_add(ext_len);
                             if data_end > ext_end {
                                 break;
                             }
@@ -454,18 +508,8 @@ pub fn clone_tls_client_hello_with_mods(
                                 let g = ((next_xorshift64(&mut s) as u8) & 0xF0) | 0x0A;
                                 out[pos] = g;
                                 out[pos + 1] = g;
-                            } else if mods.padencap && ext_type == 0x0015 && data_end > data_start {
-                                for b in &mut out[data_start..data_end] {
-                                    *b = (next_xorshift64(&mut s) & 0xFF) as u8;
-                                }
-                            } else if mods.randext
-                                && ext_type == 0x0015
-                                && data_end > data_start + 2
-                            {
-                                let mid = data_start + (data_end - data_start) / 2;
-                                for b in &mut out[data_start..mid] {
-                                    *b = ((next_xorshift64(&mut s) & 0x3F) as u8) | 0x40;
-                                }
+                            } else if ext_type == 0x0015 && (mods.padencap || mods.randext) {
+                                out[data_start..data_end].fill(0);
                             }
                             pos = data_end;
                         }
@@ -480,27 +524,10 @@ pub fn clone_tls_client_hello_with_mods(
 
 fn synthesize_same_length_host(target_len: usize, template: &str) -> Vec<u8> {
     let clean_tpl = if template.is_empty() { "max.ru" } else { template };
-    let tpl_bytes = clean_tpl.as_bytes();
-    if tpl_bytes.len() == target_len {
-        return tpl_bytes.to_vec();
-    }
-    if tpl_bytes.len() > target_len {
-        return tpl_bytes[tpl_bytes.len() - target_len..].to_vec();
-    }
-    // Prepend deterministic subdomain letters + '.' to match exact byte count
-    let mut out = Vec::with_capacity(target_len);
-    let pad_needed = target_len - tpl_bytes.len();
-    if pad_needed == 1 {
-        out.push(b'm');
-    } else {
-        const LABELS: &[u8] = b"cdnstaticmedia";
-        for i in 0..(pad_needed - 1) {
-            out.push(LABELS[i % LABELS.len()]);
-        }
-        out.push(b'.');
-    }
-    out.extend_from_slice(tpl_bytes);
-    out
+    const LABELS: &[u8] = b"cdnstaticmedia";
+    fit_sni_width(target_len, clean_tpl, |i| {
+        if target_len == clean_tpl.len() + 1 { b'm' } else { LABELS[i % LABELS.len()] }
+    })
 }
 
 /// Clones a genuine TLS `ClientHello` (preserving exact byte length, cipher suites, `SessionID`,
@@ -542,9 +569,21 @@ pub fn build_fake_tls_client_hello(fake_sni: &str, max_len: usize, seed: u64) ->
         host_bytes
     };
 
+    // Keep complete fields in a short synthetic record. Callers pad the
+    // transmit buffer themselves when no complete template fits.
+    const HEADERS: usize = 5 + 4 + 2 + 32 + 1 + 6 + 2 + 2;
+    const VERSIONS: &[u8] = &[0x00, 0x2B, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03];
+    const GROUPS: &[u8] = &[0x00, 0x0A, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1D];
+    const GREASE: &[u8] = &[0x1A, 0x1A, 0x00, 0x00];
+    let required = HEADERS + 9 + sni.len();
+    if required > max_len || sni.len() > 253 {
+        return Vec::new();
+    }
+    let room = max_len - required;
     let mut exts = Vec::with_capacity(128);
-    // GREASE extension (0x1a1a)
-    exts.extend_from_slice(&[0x1A, 0x1A, 0x00, 0x00]);
+    if room >= VERSIONS.len() + GROUPS.len() + GREASE.len() {
+        exts.extend_from_slice(GREASE);
+    }
     // server_name extension (0x0000)
     let sni_list_len = (3 + sni.len()) as u16;
     let sni_ext_len = 2 + sni_list_len;
@@ -554,15 +593,14 @@ pub fn build_fake_tls_client_hello(fake_sni: &str, max_len: usize, seed: u64) ->
     exts.push(0x00);
     exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
     exts.extend_from_slice(sni);
-    // supported_versions (0x002b) -> TLS 1.3 (0x0304), TLS 1.2 (0x0303)
-    exts.extend_from_slice(&[0x00, 0x2B, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
-    // supported_groups (0x000a) -> x25519 (0x001d)
-    exts.extend_from_slice(&[0x00, 0x0A, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1D]);
-
-    // Base ClientHello size before optional RFC 7685 padding (0x0015):
-    // 5 (record hdr) + 4 (hs hdr) + 2 (ver) + 32 (rand) + 1 (sid=0) + 6 (2 ciphers) + 2 (comp) + 2 (ext_len) + exts.len()
-    let base_total = 5 + 4 + 2 + 32 + 1 + 6 + 2 + 2 + exts.len();
-    let desired = max_len.clamp(64, 1024);
+    if room >= VERSIONS.len() {
+        exts.extend_from_slice(VERSIONS);
+    }
+    if room >= VERSIONS.len() + GROUPS.len() {
+        exts.extend_from_slice(GROUPS);
+    }
+    let base_total = HEADERS + exts.len();
+    let desired = max_len.min(1024);
     if desired > base_total + 4 {
         let pad_len = desired - base_total - 4;
         exts.extend_from_slice(&0x0015u16.to_be_bytes());
@@ -597,9 +635,7 @@ pub fn build_fake_tls_client_hello(fake_sni: &str, max_len: usize, seed: u64) ->
     pkt.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     pkt.extend_from_slice(&exts);
 
-    if pkt.len() > max_len && max_len >= 16 {
-        pkt.truncate(max_len);
-    }
+    debug_assert!(pkt.len() <= max_len);
     pkt
 }
 

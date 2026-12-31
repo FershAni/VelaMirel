@@ -55,6 +55,7 @@ const IDX_GET_ARRAY_LENGTH: usize = 171;
 const IDX_NEW_BYTE_ARRAY: usize = 176;
 const IDX_GET_BYTE_ARRAY_REGION: usize = 200;
 const IDX_SET_BYTE_ARRAY_REGION: usize = 208;
+const IDX_REGISTER_NATIVES: usize = 215;
 const IDX_EXCEPTION_CHECK: usize = 228;
 
 // Verified JNIInvokeInterface pointer-table indices:
@@ -67,6 +68,30 @@ unsafe fn env_fn<F: Copy>(env: *mut JNIEnv, idx: usize) -> F {
         let table = (*env).functions;
         let slot = table.add(idx);
         std::mem::transmute_copy(&*slot)
+    }
+}
+
+#[cfg(target_os = "android")]
+pub unsafe fn register_native(
+    env: *mut JNIEnv,
+    clazz: jclass,
+    name: &std::ffi::CStr,
+    signature: &std::ffi::CStr,
+    function: *const c_void,
+) -> bool {
+    #[repr(C)]
+    struct NativeMethod {
+        name: *const c_char,
+        signature: *const c_char,
+        function: *const c_void,
+    }
+    type RegisterFn = unsafe extern "system" fn(*mut JNIEnv, jclass, *const NativeMethod, jint) -> jint;
+    let method = NativeMethod { name: name.as_ptr(), signature: signature.as_ptr(), function };
+    unsafe {
+        let register: RegisterFn = env_fn(env, IDX_REGISTER_NATIVES);
+        let rc = register(env, clazz, &method, 1);
+        let exception = clear_pending_exception(env);
+        rc == 0 && !exception
     }
 }
 

@@ -1,0 +1,8 @@
+<resources>
+    <string name="ui_interface_scale">Масштаб интерфейса</string>
+    <string name="ui_scale_auto">Авто</string>
+    <string name="ui_scale_compact">Компактный</string>
+    <string name="ui_scale_standard">Стандартный</string>
+    <string name="ui_scale_large">Крупный</string>
+    <string name="ui_scale_system">Системный</string>
+</resources>

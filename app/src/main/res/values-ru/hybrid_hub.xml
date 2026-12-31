@@ -1,0 +1,8 @@
+<resources>
+    <string name="vmh_warp">DPI + WARP</string>
+    <string name="vmh_xray">DPI + Xray</string>
+    <string name="vmh_only">Xray</string>
+    <string name="vmh_servers">Серверы</string>
+    <string name="vmh_routes">Маршруты</string>
+    <string name="vmh_subs">Подписки</string>
+</resources>

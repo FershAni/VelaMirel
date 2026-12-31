@@ -1,0 +1,12 @@
+<resources>
+    <string name="masque_server">Сервер MASQUE</string>
+    <string name="masque_custom_address">Свой адрес MASQUE</string>
+    <string name="masque_enter_address">IPv4 или IPv6</string>
+    <string name="masque_invalid_address">Введите IPv4 или IPv6. Допустим только порт 443.</string>
+    <string name="masque_server_auto">HTTP/3 учитывает прошлые подключения в текущей сети. HTTP/2 выбирает сервер при подключении.</string>
+    <string name="masque_server_fixed">MASQUE использует выбранный адрес на порту 443. Чтобы снова подбирать сервер, выберите «Авто».</string>
+    <string name="awg_profile_priority">Сейчас действует свой профиль AWG. Настройки ниже применятся после его отключения.</string>
+    <string name="warp_account_and_reset">Лицензия и сброс WARP</string>
+    <string name="telegram_web_via_awg">Сайт Telegram в режиме DPI</string>
+    <string name="telegram_web_via_awg_hint">Для сайта telegram.org и ссылок t.me использовать AWG. Остальные сайты останутся на прямом подключении. Нужен настроенный AWG. Vela не регистрирует аккаунт в фоне.</string>
+</resources>

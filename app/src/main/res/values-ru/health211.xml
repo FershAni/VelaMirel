@@ -1,0 +1,26 @@
+<resources>
+    <string name="health_title">Проверка сети при DPI</string>
+    <string name="health_wifi">Wi-Fi</string>
+    <string name="health_mobile">Мобильная сеть</string>
+    <string name="health_ethernet">Ethernet</string>
+    <string name="health_other">Сеть</string>
+    <string name="health_scope">Три сайта напрямую, вне VPN. Время включает DNS и подключение. Результат действует 90 секунд.</string>
+    <string name="health_summary">%1$s вне VPN · HTTPS %2$d из %3$d</string>
+    <string name="health_run">Проверить сеть</string>
+    <string name="health_retry">Повторить</string>
+    <string name="health_export">Сохранить без личных данных</string>
+    <string name="health_busy">Проверяем сеть…</string>
+    <string name="health_failed">Проверка прервана. Повторите на текущей сети.</string>
+    <string name="health_unknown">Нет данных</string>
+    <string name="health_error">Сбой %1$s</string>
+    <string name="health_row">%1$s\n%2$s · %3$d мс</string>
+    <string name="health_accepted">ECH принят на test.defo.ie</string>
+    <string name="health_rejected">test.defo.ie отклонил ECH</string>
+    <string name="health_missing">ECH · В DNS нет подходящей конфигурации</string>
+    <string name="health_unavailable">ECH · Проверка недоступна</string>
+    <string name="health_timeout">ECH · Истекло время ожидания</string>
+    <string name="health_dns">ECH · Сбой запроса DNS</string>
+    <string name="health_tcp">ECH · Сбой подключения TCP</string>
+    <string name="health_tls">ECH · Ошибка TLS</string>
+    <string name="health_traffic">Счётчики DPI за сеанс · потоков %1$d, обрывов без ответа %2$d, запросов DNS %3$d</string>
+</resources>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ap_adjusted_handshakes">Autopilot adjusted the settings after repeated handshake errors.</string>
+    <string name="ap_adjusted_data">Autopilot adjusted the settings after transfers stalled.</string>
+    <string name="ap_restored">Connection quality dropped after the change. Autopilot restored the previous settings.</string>
+    <string name="ap_confirmed">Autopilot kept the new settings after observing stable data transfers.</string>
+    <string name="ap_kept">The check was inconclusive. Autopilot kept the current settings.</string>
+    <string name="ap_recovered">Data transfers resumed. Autopilot withdrew the WARP recommendation.</string>
+    <string name="ap_selected">Autopilot selected this profile after a successful check.</string>
+    <string name="ap_health_data_ok">Data is flowing.</string>
+    <string name="ap_health_connect_timeout">Some connections timed out.</string>
+    <string name="ap_health_handshake_errors">Some connections failed during the handshake.</string>
+    <string name="ap_health_data_stalls">Data transfers have paused intermittently.</string>
+    <string name="ap_health_mixed">Recent checks show mixed results.</string>
+    <string name="ap_health_insufficient">More traffic is needed to assess the connection.</string>
+    <string name="ap_source_restored">Previous settings</string>
+    <string name="ap_source_adjusted">Automatic adjustment</string>
+    <string name="ap_no_reply">No reply</string>
+</resources>

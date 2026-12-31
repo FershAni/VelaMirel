@@ -13,6 +13,7 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 data class VelaCoreInfo(
     @SerializedName("engine") val engine: String = "",
@@ -23,6 +24,7 @@ data class VelaCoreInfo(
     @SerializedName("handshakeCapBytes") val handshakeCapBytes: Int = 16384,
     @SerializedName("rescueCapMs") val rescueCapMs: Long = 52_000L,
     @SerializedName("stunDecoySampleBytes") val stunDecoySampleBytes: Int = 96,
+    @SerializedName("dynamicJniMask") val dynamicJniMask: Int = 0,
     @SerializedName("initialWarpPhase") val initialWarpPhase: String = "h3_standard",
 )
 
@@ -108,13 +110,20 @@ data class TunWarpConfigPayload(
     @SerializedName("isCloudflareAnycast") val isCloudflareAnycast: Boolean = true,
     @SerializedName("s1") val s1: Int = 0,
     @SerializedName("s2") val s2: Int = 0,
+    @SerializedName("s3") val s3: Int = 0,
+    @SerializedName("s4") val s4: Int = 0,
     @SerializedName("jc") val jc: Int = 0,
     @SerializedName("jmin") val jmin: Int = 0,
     @SerializedName("jmax") val jmax: Int = 0,
     @SerializedName("h1") val h1: Long = 1L,
+    @SerializedName("h1Max") val h1Max: Long = 1L,
     @SerializedName("h2") val h2: Long = 2L,
+    @SerializedName("h2Max") val h2Max: Long = 2L,
     @SerializedName("h3") val h3: Long = 3L,
+    @SerializedName("h3Max") val h3Max: Long = 3L,
     @SerializedName("h4") val h4: Long = 4L,
+    @SerializedName("h4Max") val h4Max: Long = 4L,
+    @SerializedName("customDnsV4") val customDnsV4: String = "",
     @SerializedName("customI1") val customI1: String = "",
     @SerializedName("customI2") val customI2: String = "",
     @SerializedName("customI3") val customI3: String = "",
@@ -129,10 +138,12 @@ data class TunWarpConfigPayload(
     @SerializedName("dpiCustomArgs") val dpiCustomArgs: String = "",
     @SerializedName("clockChanged") val clockChanged: Boolean = false,
     @SerializedName("handoverOnly") val handoverOnly: Boolean = false,
+    @SerializedName("directUdpResetOnly") val directUdpResetOnly: Boolean = false,
     @SerializedName("screenStateOnly") val screenStateOnly: Boolean = false,
     @SerializedName("screenOn") val screenOn: Boolean = true,
     @SerializedName("awgI1Preset") val awgI1Preset: String = "auto",
     @SerializedName("disableI1Decoy") val disableI1Decoy: Boolean = false,
+    @SerializedName("personalWarpHint") val personalWarpHint: String = "",
 )
 
 data class MasqueStatusSnapshot(
@@ -177,11 +188,44 @@ data class TunTelemetrySnapshot(
     @SerializedName("awgConnected") val awgConnected: Boolean = false,
     @SerializedName("awgHandshakes") val awgHandshakes: Long = 0L,
     @SerializedName("warpSplitPkts") val warpSplitPkts: Long = 0L,
+    @SerializedName("telegramWarpUdp") val telegramWarpUdp: Long = 0L,
     @SerializedName("warpMssClamped") val warpMssClamped: Long = 0L,
     @SerializedName("awgRxBytes") val awgRxBytes: Long = 0L,
     @SerializedName("awgTxBytes") val awgTxBytes: Long = 0L,
     @SerializedName("awgEscalatedH2") val awgEscalatedH2: Boolean = false,
+    @SerializedName("awgSampleNetwork") val awgSampleNetwork: String = "",
+    @SerializedName("awgTcpDataAgeMs") val awgTcpDataAgeMs: Long = -1,
+    @SerializedName("awgIssueAgeMs") val awgIssueAgeMs: Long = -1,
+    @SerializedName("awgIssue") val awgIssue: String = "",
+    @SerializedName("awgIssueCount") val awgIssueCount: Int = 0,
+    @SerializedName("awgTcpDataPackets") val awgTcpDataPackets: Long = 0,
+    @SerializedName("directQuicSent") val directQuicSent: Long = 0L,
+    @SerializedName("directQuicReply") val directQuicReply: Long = 0L,
+    @SerializedName("directQuicData") val directQuicData: Long = 0L,
+    @SerializedName("directQuicTimeout") val directQuicTimeout: Long = 0L,
+    @SerializedName("directQuicFallback") val directQuicFallback: Long = 0L,
 )
+
+internal enum class AutopilotDecision(val action: String, val reason: String) {
+    ADJUSTED_HANDSHAKES("adjusted", "handshake_errors"),
+    ADJUSTED_DATA("adjusted", "data_stalls"),
+    RESTORED("restored", "quality_drop"),
+    CONFIRMED("confirmed", "stable_data"),
+    KEPT("kept", "check_incomplete"),
+    RECOVERED("recovered", "traffic_recovered"),
+    SELECTED("selected", "probe_ok"),
+}
+
+internal enum class AutopilotHealth(val code: String) {
+    DATA_OK("data_ok"),
+    CONNECT_TIMEOUT("connect_timeout"),
+    HANDSHAKE_ERRORS("handshake_errors"),
+    DATA_STALLS("data_stalls"),
+    MIXED("mixed"),
+    INSUFFICIENT("insufficient"),
+}
+
+private val historyNetworkKey = Regex("(wifi|cell)_[1-9][0-9]*_b[0-9]+_(vpn|standalone)")
 
 data class AutopilotStatusSnapshot(
     @SerializedName("state") val state: String = "idle",
@@ -200,7 +244,27 @@ data class AutopilotStatusSnapshot(
     @SerializedName("ispAsn") val ispAsn: String = "unknown",
     @SerializedName("synthesizedArgs") val synthesizedArgs: String = "",
     @SerializedName("tspuProfile") val tspuProfile: String = "",
-)
+    @SerializedName("videoTcpSeen") val videoTcpSeen: Boolean = false,
+    @SerializedName("decisionAction") val decisionAction: String = "",
+    @SerializedName("decisionReason") val decisionReason: String = "",
+    @SerializedName("runtimeHealth") val runtimeHealth: String = "",
+    @SerializedName("historyScope") val historyScope: String = "",
+    @SerializedName("historySamples") val historySamples: Int = 0,
+    @SerializedName("historyFailures") val historyFailures: Int = -1,
+    @SerializedName("historyRating") val historyRating: Int = -1,
+) {
+    // Unknown combinations are not evidence of an action. Health is independent.
+    internal val decision: AutopilotDecision?
+        get() = AutopilotDecision.entries.firstOrNull { it.action == decisionAction && it.reason == decisionReason }
+    internal val health: AutopilotHealth?
+        get() = AutopilotHealth.entries.firstOrNull { it.code == runtimeHealth }
+
+    // Missing counters must not turn into a perfect history. Legacy keys have no known owner.
+    internal val hasActiveHistory: Boolean
+        get() = state == "active" && (historyScope == "provider" || historyScope == "memory") &&
+            historySamples in 1..8 && historyFailures in 0..historySamples && historyRating in 0..100 &&
+            historyNetworkKey.matches((networkKey as String?).orEmpty())
+}
 
 data class DomainProbeItem(
     val host: String,
@@ -251,12 +315,15 @@ object VelaNative {
     const val QUERY_PROBE_TRANSPORT = 4
     const val QUERY_PROBE_CUSTOM_DPI_STRATEGY = 5
     const val QUERY_PROBE_AWG_HANDSHAKE = 6
+    private const val QUERY_INSPECT_DPI_STRATEGY = 7
 
     private val gson = GsonBuilder().disableHtmlEscaping().create()
     private val loadLock = Any()
     private val ringLock = Any()
     private val fileLock = Any()
-    private val recentLogs = ArrayDeque<String>(MAX_RING_LOGS)
+    // A clear invalidates writes waiting in the executor and the cold-start tail import.
+    @Volatile private var logEpoch = 0L
+    private val recentLogs = DiagnosticLogRing(MAX_RING_LOGS)
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     private val fileLogExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vela-log-writer").apply { isDaemon = true }
@@ -275,14 +342,20 @@ object VelaNative {
     var isLoaded: Boolean = false
         private set
 
-    @Volatile
-    var socketProtector: VelaSocketProtector? = null
+    private val protector = AtomicReference<VelaSocketProtector?>()
+    var socketProtector: VelaSocketProtector?
+        get() = protector.get()
+        set(value) = protector.set(value)
+
+    internal fun swapSocketProtector(expected: VelaSocketProtector?, next: VelaSocketProtector?): Boolean =
+        protector.compareAndSet(expected, next)
 
     fun initLogFile(context: Context) {
         if (logFileInitialized) return
         val dir = File(context.applicationContext.filesDir, "logs")
         val mainFile = File(dir, "velamirel_session.log")
         val prevFile = File(dir, "velamirel_session.prev.log")
+        val epoch = logEpoch
         synchronized(fileLock) {
             if (logFileInitialized) return
             logFileRef = mainFile
@@ -299,16 +372,8 @@ object VelaNative {
                 }
                 if (tail.isNotEmpty()) {
                     synchronized(ringLock) {
-                        val current = recentLogs.toList()
-                        recentLogs.clear()
-                        tail.forEach { line ->
-                            if (recentLogs.size >= MAX_RING_LOGS) recentLogs.removeFirst()
-                            recentLogs.addLast(line)
-                        }
-                        current.forEach { line ->
-                            if (recentLogs.size >= MAX_RING_LOGS) recentLogs.removeFirst()
-                            recentLogs.addLast(line)
-                        }
+                        if (epoch != logEpoch) return@execute
+                        recentLogs.prependRestored(tail)
                     }
                 }
             }
@@ -359,15 +424,51 @@ object VelaNative {
         recordLogLine(level = 0, prefix = "[APP/$tag]", message = clean)
     }
 
+    /** Off the UI thread. -3 only reads bridge state. fd=-1 cannot open a socket. */
+    internal fun checkDynamicBindings(): Boolean {
+        val registered = getCoreInfo()?.dynamicJniMask ?: 0
+        val bridge = registered and 1 != 0 && masqueDnsBridge(-3) in 0..1
+        val probe = registered and 2 != 0 &&
+            probeWarpH2(-1, byteArrayOf(), byteArrayOf(), "", "") == "socket_unavailable"
+        appendHostLog("jni_check", "registered=$registered bridge=$bridge h2=$probe")
+        return bridge && probe
+    }
+
+    internal fun masqueDnsBridge(tunFd: Int): Int {
+        if (!ensureLoaded()) return -1
+        return try {
+            nativeMasqueDnsBridge(tunFd)
+        } catch (_: UnsatisfiedLinkError) {
+            -1
+        }
+    }
+
+    @JvmStatic
+    private external fun nativeMasqueDnsBridge(tunFd: Int): Int
+
+    internal fun probeWarpH2(fd: Int, key: ByteArray, pin: ByteArray, sni: String, address: String): String {
+        if (!ensureLoaded()) return "native_unavailable"
+        return try {
+            nativeProbeWarpH2(fd, key, pin, sni.encodeToByteArray(), address.encodeToByteArray())
+                ?.decodeToString() ?: "native_probe_failed"
+        } catch (_: UnsatisfiedLinkError) {
+            "native_probe_unavailable"
+        }
+    }
+
+    @JvmStatic
+    private external fun nativeProbeWarpH2(
+        fd: Int, key: ByteArray, pin: ByteArray, sni: ByteArray, address: ByteArray,
+    ): ByteArray?
+
     private fun recordLogLine(level: Int, prefix: String, message: String) {
         val formatted: String
+        val epoch: Long
         synchronized(ringLock) {
+            epoch = logEpoch
             val ts = timeFmt.format(Date())
             formatted = "[$ts] $prefix $message"
-            if (recentLogs.size >= MAX_RING_LOGS) {
-                recentLogs.removeFirst()
-            }
-            recentLogs.addLast(formatted)
+            recentLogs.append(formatted)
         }
         runCatching {
             when {
@@ -382,6 +483,7 @@ object VelaNative {
             fileLogExecutor.execute {
                 runCatching {
                     synchronized(fileLock) {
+                        if (epoch != logEpoch) return@execute
                         targetFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
                         if (targetFile.isFile && targetFile.length() > MAX_LOG_FILE_BYTES && prevFile != null) {
                             prevFile.delete()
@@ -396,16 +498,18 @@ object VelaNative {
         }
     }
 
-    fun clearLogs() {
+    fun clearLogs(): Boolean = synchronized(fileLock) {
         synchronized(ringLock) {
+            logEpoch++
             recentLogs.clear()
         }
-        synchronized(fileLock) {
-            runCatching {
-                logFileRef?.let { f -> if (f.isFile) f.writeText("", Charsets.UTF_8) }
-                logFilePrevRef?.let { f -> if (f.isFile) f.delete() }
-            }
-        }
+        val cleared = runCatching {
+            logFileRef?.let { if (it.exists()) it.writeText("", Charsets.UTF_8) }
+        }.isSuccess
+        val previousCleared = runCatching {
+            logFilePrevRef?.let { !it.exists() || it.delete() } ?: true
+        }.getOrDefault(false)
+        cleared && previousCleared
     }
 
     fun readPersistedLogs(maxLines: Int = MAX_RING_LOGS): List<String> {
@@ -415,12 +519,14 @@ object VelaNative {
                 if (f != null && f.isFile) f.readLines(Charsets.UTF_8) else emptyList()
             }.getOrDefault(emptyList())
         }
-        val memLines = synchronized(ringLock) { recentLogs.toList() }
+        val memLines = synchronized(ringLock) { recentLogs.snapshot() }
         val source = if (fileLines.size >= memLines.size) fileLines else memLines
         return if (source.size <= maxLines) source else source.subList(source.size - maxLines, source.size)
     }
 
-    fun snapshotLogs(): List<String> = synchronized(ringLock) { recentLogs.toList() }
+    fun snapshotLogs(): List<String> = synchronized(ringLock) { recentLogs.snapshot() }
+
+    internal fun snapshotLogsForAnalysis() = synchronized(ringLock) { recentLogs.snapshotForAnalysis() }
 
     fun unpackListenPorts(packed: Long): MirrlyListenPorts {
         val mt = ((packed ushr 32) and 0xFFFF_FFFFL).toInt()
@@ -441,13 +547,19 @@ object VelaNative {
         preset: DpiPreset = DpiPreset.AUTO_BALANCED,
         isMobile: Boolean = false,
     ): Int {
+        if (host.trimStart().startsWith("unix:")) return -1
         if (!ensureLoaded()) return -100
         return nativeStartDpiProxy(
-            hostUtf8 = host.toByteArray(Charsets.UTF_8),
+            hostUtf8 = host.ifBlank { "127.0.0.1" }.toByteArray(Charsets.UTF_8),
             preferredPort = preferredPort,
             presetCode = preset.code,
             isMobile = isMobile,
         )
+    }
+
+    internal fun startPrivateDpiProxy(path: String, preset: DpiPreset, isMobile: Boolean): Boolean {
+        if (socketProtector == null || !path.startsWith('/') || !ensureLoaded()) return false
+        return nativeStartDpiProxy("unix:$path".encodeToByteArray(), 0, preset.code, isMobile) == 1
     }
 
     fun reloadDpiProxy(
@@ -575,6 +687,13 @@ object VelaNative {
     fun configureTunWarp(payload: TunWarpConfigPayload): Int {
         if (!ensureLoaded()) return -100
         return nativeConfigureTunWarpJson(buildTunWarpJson(payload).toByteArray(Charsets.UTF_8))
+    }
+
+    internal fun clearDnsCache(): Boolean =
+        !isLoaded || nativeConfigureTunWarpJson("""{"clearDnsCacheOnly":true}""".encodeToByteArray()) == 0
+
+    internal fun clearAwgEndpointHistory() {
+        if (isLoaded) nativeConfigureTunWarpJson("""{"clearAwgEndpointHistoryOnly":true}""".encodeToByteArray())
     }
 
     fun applyDpiUserOverrides(
@@ -771,14 +890,69 @@ object VelaNative {
             val safeDiag = (parsed.diagnosis as Any? as? String)?.ifBlank { "idle" } ?: "idle"
             val safeSynth = (parsed.synthesizedArgs as Any? as? String).orEmpty()
             val safeProfile = (parsed.tspuProfile as Any? as? String).orEmpty()
+            val decision = parsed.decision
+            val hasHistory = parsed.hasActiveHistory
             parsed.copy(
                 state = safeState,
                 diagnosis = safeDiag,
+                activeLabel = (parsed.activeLabel as String?).orEmpty(),
+                networkKey = (parsed.networkKey as String?).orEmpty().ifBlank { "default" },
+                ispAsn = (parsed.ispAsn as String?).orEmpty().ifBlank { "unknown" },
                 synthesizedArgs = safeSynth,
                 tspuProfile = safeProfile,
+                decisionAction = decision?.action.orEmpty(),
+                decisionReason = decision?.reason.orEmpty(),
+                runtimeHealth = parsed.health?.code.orEmpty(),
+                historyScope = if (hasHistory) parsed.historyScope else "",
+                historySamples = if (hasHistory) parsed.historySamples else 0,
+                historyFailures = if (hasHistory) parsed.historyFailures else -1,
+                historyRating = if (hasHistory) parsed.historyRating else -1,
             )
         }.getOrNull()
     }
+
+    internal data class DpiStrategyInspection(
+        val groups: Int,
+        val accepted: List<String>,
+        val effective: List<List<String>>,
+        val inactive: List<String>,
+        val httpReplacements: List<HttpModReplacement>,
+        val warnings: List<String>,
+        val error: String?,
+    ) {
+        val canApply: Boolean get() = groups > 0 && error == null
+    }
+
+    internal data class HttpModReplacement(
+        val group: Int,
+        val option: String,
+        val removed: List<String>,
+    )
+
+    internal fun inspectDpiStrategy(args: String): DpiStrategyInspection? =
+        parseDpiStrategyInspection(queryMirrlyJson(kind = QUERY_INSPECT_DPI_STRATEGY, probeDomain = args))
+
+    internal fun parseDpiStrategyInspection(json: String): DpiStrategyInspection? = runCatching {
+        val report = JsonParser.parseString(json).asJsonObject
+        DpiStrategyInspection(
+            groups = report.get("groups").asInt,
+            accepted = report.getAsJsonArray("accepted").map { it.asString },
+            effective = report.getAsJsonArray("effective")?.map { group ->
+                group.asJsonArray.map { it.asString }
+            }.orEmpty(),
+            inactive = report.getAsJsonArray("inactive")?.map { it.asString }.orEmpty(),
+            httpReplacements = report.getAsJsonArray("httpReplacements")?.map { value ->
+                val entry = value.asJsonObject
+                HttpModReplacement(
+                    group = entry.get("group").asInt,
+                    option = entry.get("option").asString,
+                    removed = entry.getAsJsonArray("removed").map { it.asString },
+                )
+            }.orEmpty(),
+            warnings = report.getAsJsonArray("warnings").map { it.asString },
+            error = report.get("error").takeUnless { it.isJsonNull }?.asString,
+        )
+    }.getOrNull()
 
     /** Executes a blocking (off-UI-thread) live canary probe (fast 2-target or multi-domain) for a ByeDPI DSL string. */
     fun probeCustomDpiStrategy(
@@ -808,15 +982,25 @@ object VelaNative {
         val endpoint: String = "",
         val rttMs: Int = 0,
         val error: String = "",
+        val httpMs: Int = 0,
+        val dnsMs: Int = 0,
     )
+
+    // A missing field from an older core, a string or a fractional time cannot qualify a point.
+    private fun JsonObject.probeTime(key: String): Int {
+        val value = get(key)?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive ?: return 0
+        if (!value.isNumber) return 0
+        return value.asString.toIntOrNull()?.takeIf { it in 1..10_000 } ?: 0
+    }
 
     fun probeAwgHandshake(
         payload: TunWarpConfigPayload,
         timeoutMs: Int = 4_200,
+        checkConnectivity: Boolean = false,
     ): AwgHandshakeProbeResult {
         val raw = queryMirrlyJson(
             kind = QUERY_PROBE_AWG_HANDSHAKE,
-            probeMode = 0,
+            probeMode = if (checkConnectivity) 1 else 0,
             probeDomain = gson.toJson(payload),
             timeoutMs = timeoutMs.coerceIn(1_500, 10_000),
         )
@@ -828,8 +1012,10 @@ object VelaNative {
             AwgHandshakeProbeResult(
                 ok = obj.safeBool("ok", false),
                 endpoint = obj.safeStr("endpoint", ""),
-                rttMs = obj.safeLong("rttMs", 0L).toInt(),
+                rttMs = if (checkConnectivity) obj.probeTime("rttMs") else obj.safeLong("rttMs", 0L).toInt(),
                 error = obj.safeStr("error", ""),
+                httpMs = if (checkConnectivity) obj.probeTime("httpMs") else 0,
+                dnsMs = if (checkConnectivity) obj.probeTime("dnsMs") else 0,
             )
         }.getOrElse {
             AwgHandshakeProbeResult(ok = false, error = "parse_error")

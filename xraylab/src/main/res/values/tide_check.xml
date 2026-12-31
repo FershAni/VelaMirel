@@ -1,0 +1,6 @@
+<resources>
+    <string name="xr_check_about">About profile checks</string>
+    <string name="xr_check_results">Check results</string>
+    <string name="xr_check_summary">Confirmed %1$d of %2$d</string>
+    <string name="xr_check_incomplete">Check incomplete</string>
+</resources>

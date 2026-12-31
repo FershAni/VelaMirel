@@ -1,0 +1,16 @@
+<resources>
+    <string name="warp_reg_network">Сеть недоступна для регистрации WARP. Проверьте подключение и повторите попытку.</string>
+    <string name="warp_reg_timeout">Сервер регистрации WARP не ответил вовремя. Повторите попытку позже.</string>
+    <string name="warp_reg_dns">Не удалось найти сервер регистрации WARP. Проверьте DNS и подключение.</string>
+    <string name="warp_reg_failed">Не удалось зарегистрировать WARP. Повторите попытку позже.</string>
+    <string name="warp_storage_failed">Не удалось сохранить данные WARP. Проверьте хранилище устройства.</string>
+    <string name="warp_engine_failed">Не удалось загрузить модуль WARP. Проверьте установку приложения.</string>
+    <string name="warp_inspect_failed">Не удалось проверить сохранённый профиль MASQUE. Повторите попытку.</string>
+    <string name="home_awg_limited">AWG · нет ответа</string>
+    <string name="home_awg_stalled">Нет ответа на запросы TCP. Проверьте сеть.</string>
+    <string name="home_awg_received">Получены данные по TCP.</string>
+    <string name="home_awg_recovered">Передача данных по TCP восстановлена.</string>
+    <string name="home_awg_waiting">Ожидаем ответ по TCP.</string>
+    <string name="home_masque_dns">Не удалось запустить DNS в туннеле.</string>
+    <string name="warp_storage_read">Не удалось прочитать данные WARP. Разблокируйте устройство и повторите попытку.</string>
+</resources>

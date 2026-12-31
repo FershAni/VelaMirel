@@ -1,0 +1,14 @@
+<resources>
+    <string name="xr_catalog_check_scope">До %1$d профилей из списка. Через %2$d секунд новые проверки не начнутся, текущая завершится. Без подключения VPN и записи истории.</string>
+    <string name="xr_catalog_check_start">Проверить профили</string>
+    <string name="xr_catalog_check_cancel">Отменить проверки</string>
+    <string name="xr_catalog_check_progress">Проверено %1$d из %2$d</string>
+    <string name="xr_catalog_check_stopping">Остановка проверок…</string>
+    <string name="xr_catalog_check_cancelled">Проверки отменены.</string>
+    <string name="xr_catalog_check_done">Обмен подтверждён: %1$d из %2$d проверенных профилей (%3$d в выборке). VPN не подключался.</string>
+    <string name="xr_catalog_check_unavailable">Проверки прерваны или недоступны. Проверьте сеть и повторите.</string>
+    <string name="xr_catalog_check_budget">Лимит времени (%1$d с): %2$d профилей в выборке не проверено.</string>
+    <string name="xr_catalog_check_capped">Лимит серии (%1$d): %2$d непроверенных профилей не вошли в эту серию.</string>
+    <string name="xr_catalog_check_continue">Продолжить проверку</string>
+    <string name="xr_catalog_check_coverage">В этом списке проверено %1$d из %2$d.</string>
+</resources>

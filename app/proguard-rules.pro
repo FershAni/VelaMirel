@@ -55,3 +55,11 @@
     <fields>;
     <init>(...);
 }
+-keepclassmembers class app.velamirel.client.warp.CustomAwgProfile {
+    <fields>;
+    <init>(...);
+}
+-keepclassmembers class app.velamirel.client.warp.CustomAwgSummary {
+    <fields>;
+    <init>(...);
+}

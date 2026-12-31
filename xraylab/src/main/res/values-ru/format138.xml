@@ -1,0 +1,8 @@
+<resources>
+    <string name="xr_doc_clash">Профили Clash / Mihomo</string>
+    <string name="xr_feed_limited">Ссылок с ограничением по устройству или числу установок · %1$d. Откройте их в Happ или запросите совместимую подписку у провайдера.</string>
+    <string name="xr_feed_version">Ссылок неподдерживаемой версии Happ · %1$d. Запросите у провайдера HTTPS-ссылку на подписку.</string>
+    <string name="xr_feed_malformed">Повреждённых ссылок Happ · %1$d. Скопируйте ссылку целиком.</string>
+    <string name="xr_feed_expired">Срок действия подписки истёк. Обратитесь к провайдеру для продления.</string>
+    <string name="xr_feed_timed">У подписки в файле есть срок действия. Добавьте её по HTTPS-ссылке, чтобы Vela могла проверять срок при обновлении.</string>
+</resources>

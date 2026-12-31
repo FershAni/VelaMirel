@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xd_home">Главная</string>
+    <string name="xd_servers">Серверы</string>
+    <string name="xd_xray">Xray</string>
+    <string name="xd_hybrid">DPI + Xray</string>
+    <string name="xd_hybrid_scope">TCP выбранных приложений и сайтов идёт через DPI, если нет приоритетного правила Xray. Остальной TCP, весь UDP и обычный DNS идут через Xray.</string>
+    <string name="xd_hybrid_check">Эти запросы проверяют Xray. Доступ через DPI зависит от конкретного приложения или сайта.</string>
+    <string name="xd_hybrid_verified">Xray подключён · контрольные запросы прошли</string>
+    <string name="xd_add">Добавить профиль или подписку</string>
+    <string name="xd_manage">Открыть подписки</string>
+    <string name="xd_empty">Чтобы начать, выберите файл или вставьте ссылку.</string>
+    <string name="xd_none">Доступных серверов нет. Проверьте, какие подписки включены и когда истекает их срок.</string>
+    <string name="xd_manual">Выберите сервер для проверки или ручного подключения. Умное подключение использует все доступные профили.</string>
+    <string name="xd_selected_source">Подписка %1$d · %2$s</string>
+</resources>

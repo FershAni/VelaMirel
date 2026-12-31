@@ -1,0 +1,4 @@
+<resources>
+    <string name='xr_qr_image'>QR image</string>
+    <string name='xr_qr_unavailable'>No single supported QR code found. Choose a PNG or JPEG with one subscription code.</string>
+</resources>

@@ -1,5 +1,6 @@
 package app.velamirel.client.core
 
+import app.velamirel.client.warp.WarpUiState
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -27,7 +28,7 @@ class VelaDiagnosticsFormatterTest {
     }
 
     @Test
-    fun redactsDohQueryTokensBearerLicenseAndShowsMasqueSni() {
+    fun redactsDohQueryTokensBearerAndLicense() {
         val urlLine = "doh url=https://dns.example/dns-query?token=abc123&key=xyz789&dns=AAABAA"
         val cleanUrl = VelaDiagnosticsFormatter.redactSensitiveLogLine(urlLine)
         assertFalse(cleanUrl.contains("abc123"))
@@ -41,8 +42,10 @@ class VelaDiagnosticsFormatterTest {
         assertFalse(cleanAuth.contains("eyJhbGciOiJIUzI1NiJ9"))
         assertFalse(cleanAuth.contains("AAAA-BBBB-CCCC"))
         assertTrue(cleanAuth.contains("[REDACTED]"))
+    }
 
-        val report = VelaDiagnosticsFormatter.buildReport(
+    private fun report(sni: String, warp: WarpUiState = WarpUiState(), logs: List<String> = emptyList()) =
+        VelaDiagnosticsFormatter.buildReport(
             device = DeviceReportInfo(
                 manufacturer = "Test",
                 brand = "Test",
@@ -64,19 +67,70 @@ class VelaDiagnosticsFormatterTest {
             isMobileNetwork = false,
             networkKey = "wifi_1",
             tuning = app.velamirel.client.settings.VelaTuningSettings(
-                masqueSni = "custom.sni.example",
+                masqueSni = sni,
                 warpEndpointPreset = "auto",
                 customWarpEndpoint = "1.2.3.4:500",
             ),
             tunSnap = null,
-            warpState = app.velamirel.client.warp.WarpUiState(),
+            warpState = warp,
             autopilotState = app.velamirel.client.autopilot.AutopilotUiState(),
             dpiState = app.velamirel.client.dpi.DpiProxyUiState(),
             tgState = app.velamirel.client.tg.TelegramProxyState(),
-            logs = emptyList(),
+            logs = logs,
         )
-        assertTrue("expected masqueSni in report: $report", report.contains("masqueSni=custom.sni.example"))
+
+    @Test
+    fun reportsAutomaticSniAndOmitsInactiveCustomEndpoint() {
+        val report = report("")
+        assertTrue("expected [AUTO-DIAGNOSIS] header in report: $report", report.contains("[AUTO-DIAGNOSIS]"))
+        assertTrue("masqueSni=auto" in report)
         assertTrue("expected auto endpoint when preset != custom: $report", report.contains("endpoint=auto"))
         assertFalse("stale custom endpoint must not leak when preset=auto: $report", report.contains("1.2.3.4:500"))
+    }
+
+    private fun reportWithMasqueError(sni: String, previous: String) =
+        report(
+            sni,
+            WarpUiState(
+                runtimeMode = TunnelRoutingMode.FULL_WARP_MASQUE,
+                lastError = "connection failed for $previous",
+                masqueStatus = MasqueStatusSnapshot(
+                    phase = "error", transport = "http3",
+                    errorCode = "TLS_ERROR:$previous", errorMessage = "handshake failed for ${previous.uppercase()}:443",
+                ),
+            ),
+            logs = listOf(
+                "[APP/masque] poll result tx=http3 err=TLS_ERROR/$previous",
+                "[00:01:02.345] [APP/masque] H3 QUIC fatal error (TLS_ERROR/$previous) -> switching to HTTP/2",
+                "[APP/masque] starting tx=http2 sni=auto",
+                "[APP/dpi] error for other.example",
+            ),
+        )
+
+    @Test
+    fun reportsManualSniWithoutRepeatingItInMasqueErrorsOrLogs() {
+        val sni = "custom.sni.example"
+        val report = reportWithMasqueError(sni, sni)
+        assertTrue("masqueSni=manual" in report)
+        assertFalse(report.contains(sni, ignoreCase = true))
+        assertTrue("connection failed for [REDACTED]" in report)
+        assertTrue("TLS_ERROR:[REDACTED]" in report)
+        assertTrue("handshake failed for [REDACTED]:443" in report)
+        assertTrue("poll result tx=http3 err=TLS_ERROR/[REDACTED]" in report)
+    }
+
+    @Test
+    fun switchingToAnotherSniOrAutoStillHidesPreviousMasqueErrors() {
+        val previous = "old-2.sni.example"
+        for (next in listOf("next.example", "")) {
+            val report = reportWithMasqueError(next, previous)
+            assertFalse(report.contains(previous, ignoreCase = true))
+            assertTrue("connection failed for [REDACTED]" in report)
+            assertTrue("handshake failed for [REDACTED]:443" in report)
+            assertTrue("poll result tx=http3 err=TLS_ERROR/[REDACTED]" in report)
+            assertTrue("[00:01:02.345] [APP/masque] H3 QUIC fatal error (TLS_ERROR/[REDACTED])" in report)
+            assertTrue("[APP/masque] starting tx=http2 sni=auto" in report)
+            assertTrue("[APP/dpi] error for other.example" in report)
+        }
     }
 }

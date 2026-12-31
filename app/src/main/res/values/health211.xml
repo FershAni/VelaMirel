@@ -1,0 +1,26 @@
+<resources>
+    <string name="health_title">Network check with DPI</string>
+    <string name="health_wifi">Wi-Fi</string>
+    <string name="health_mobile">Mobile network</string>
+    <string name="health_ethernet">Ethernet</string>
+    <string name="health_other">Network</string>
+    <string name="health_scope">Three sites outside the VPN. Times include DNS and connection setup. Results expire after 90 seconds.</string>
+    <string name="health_summary">%1$s outside VPN · HTTPS %2$d of %3$d</string>
+    <string name="health_run">Check network</string>
+    <string name="health_retry">Retry</string>
+    <string name="health_export">Save without personal data</string>
+    <string name="health_busy">Checking network…</string>
+    <string name="health_failed">Check interrupted. Try again on the current network.</string>
+    <string name="health_unknown">Unavailable</string>
+    <string name="health_error">%1$s failed</string>
+    <string name="health_row">%1$s\n%2$s · %3$d ms</string>
+    <string name="health_accepted">ECH accepted by test.defo.ie</string>
+    <string name="health_rejected">test.defo.ie rejected ECH</string>
+    <string name="health_missing">ECH · No matching DNS configuration</string>
+    <string name="health_unavailable">ECH · Check unavailable</string>
+    <string name="health_timeout">ECH · Timed out</string>
+    <string name="health_dns">ECH · DNS lookup failed</string>
+    <string name="health_tcp">ECH · TCP connection failed</string>
+    <string name="health_tls">ECH · TLS failed</string>
+    <string name="health_traffic">DPI session · %1$d flows, %2$d closed without reply, %3$d DNS queries</string>
+</resources>

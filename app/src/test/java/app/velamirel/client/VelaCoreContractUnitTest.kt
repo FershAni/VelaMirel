@@ -14,6 +14,8 @@ import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.TvFocusHelper
 import app.velamirel.client.ui.VelaAccentPreset
+import app.velamirel.client.vpn.PhysicalNetworkSnapshot
+import app.velamirel.client.vpn.PhysicalNetworkTracker
 import app.velamirel.client.vpn.VelaVpnService
 import app.velamirel.client.warp.VelaWarpController
 import app.velamirel.client.warp.WarpCredentialStore
@@ -305,6 +307,13 @@ class VelaCoreContractUnitTest {
 
     @Test
     fun autopilotStatusSnapshotParserHandlesValidAndInvalidJsonSafely() {
+        val dns = VelaNative.parseAutopilotStatusJson("""{"state":"inconclusive","diagnosis":"dns_failed"}""")!!
+        assertEquals("dns_failed", dns.diagnosis)
+        assertEquals("inconclusive", dns.state)
+        assertFalse(dns.recommendWarp)
+        assertFalse(dns.videoTcpSeen)
+        val live = VelaNative.parseAutopilotStatusJson("""{"state":"active","videoTcpSeen":true}""")!!
+        assertTrue(live.videoTcpSeen)
         assertNull(VelaNative.parseAutopilotStatusJson(null))
         assertNull(VelaNative.parseAutopilotStatusJson("   "))
 
@@ -1353,19 +1362,22 @@ class VelaCoreContractUnitTest {
         assertTrue(strictWarpPayload.strictCustomEndpoint)
         assertEquals("", strictWarpPayload.addressV6)
 
-        // 2. Generic non-Cloudflare AmneziaWG 2.0 config (PSK, S1/S2/S3, H1 range, I1..I2, hostname)
+        // 2. Generic non-Cloudflare AmneziaWG 2.0 config (PSK, S1..S4, H1 range, DNS, I1..I2, hostname)
         val awgConf = """
             [Interface]
             PrivateKey = $fakePriv
             Address = 10.8.1.2/32
+            DNS = 10.8.0.1, 1.1.1.1
             Jc = 5
             Jmin = 50
             Jmax = 120
             S1 = 20
             S2 = 12
             S3 = 4
+            S4 = 8
             H1 = 100-200
             H2 = 300
+            H3 = 2147483648-3000000000
             I1 = <b 0x0102><r 8>
             I2 = <rc 4><rd 4><c><t>
 
@@ -1379,9 +1391,18 @@ class VelaCoreContractUnitTest {
         assertFalse(okAwg.profile.isCloudflareWarp)
         assertEquals(fakePsk, okAwg.profile.presharedKey)
         assertEquals(100L, okAwg.profile.h1)
+        assertEquals(200L, okAwg.profile.h1Max)
         assertEquals(300L, okAwg.profile.h2)
+        assertEquals(300L, okAwg.profile.h2Max)
+        assertEquals(2147483648L, okAwg.profile.h3)
+        assertEquals(3000000000L, okAwg.profile.h3Max)
+        assertEquals("10.8.0.1", okAwg.profile.firstDnsV4())
+        assertTrue(okAwg.profile.isAwg2())
         assertEquals(2, okAwg.profile.customICount())
-        assertTrue(okAwg.warnings.contains("s3_s4_nonzero"))
+        assertFalse(okAwg.warnings.contains("s3_s4_nonzero"))
+        assertTrue(okAwg.profile.toSummary().hasHeaderRanges)
+        assertEquals(4, okAwg.profile.toSummary().s3)
+        assertEquals(8, okAwg.profile.toSummary().s4)
 
         val awgPayload = VelaWarpController.buildTunWarpPayload(
             mode = TunnelRoutingMode.FULL_WARP_AWG,
@@ -1396,6 +1417,13 @@ class VelaCoreContractUnitTest {
         assertEquals(fakePsk, awgPayload.presharedKey)
         assertEquals(20, awgPayload.s1)
         assertEquals(12, awgPayload.s2)
+        assertEquals(4, awgPayload.s3)
+        assertEquals(8, awgPayload.s4)
+        assertEquals(100L, awgPayload.h1)
+        assertEquals(200L, awgPayload.h1Max)
+        assertEquals(2147483648L, awgPayload.h3)
+        assertEquals(3000000000L, awgPayload.h3Max)
+        assertEquals("10.8.0.1", awgPayload.customDnsV4)
 
         // 3. Invalid key and invalid I1 rejection
         assertTrue(
@@ -1426,8 +1454,9 @@ class VelaCoreContractUnitTest {
 
     @Test
     fun quicVersionNegotiationAndModeSwitchGenGuard() {
-        val validVn = ByteArray(88).apply {
+        val validVn = ByteArray(11).apply {
             this[0] = 0xF0.toByte()
+            this[10] = 1
             this[1] = 0
             this[2] = 0
             this[3] = 0
@@ -1513,5 +1542,238 @@ class VelaCoreContractUnitTest {
             domains = emptyList(),
         )
         assertEquals(312, NetworkModeProbe.selectBestDpiRttMs(withTotalOnly))
+    }
+
+    @Test
+    fun masqueStartupInvalidatesResultForAnOlderPhysicalNetworkGeneration() {
+        val snapshot = PhysicalNetworkSnapshot(null, 12L, false, false, 1)
+        assertFalse(VelaVpnService.hasPhysicalNetworkChanged(snapshot, snapshot.copy()))
+        assertTrue(VelaVpnService.hasPhysicalNetworkChanged(snapshot, snapshot.copy(generation = 13L)))
+        assertTrue(VelaVpnService.hasPhysicalNetworkChanged(snapshot, null))
+        assertTrue(VelaVpnService.hasPhysicalNetworkChanged(null, snapshot))
+    }
+
+    @Test
+    fun masqueWatchdogKeepsHttp3WithIdleOrLowTraffic() {
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_000L, 0L, 0L))
+        // Wi-Fi reproduction: DNS took 4386 ms, with 2142 B sent and 878 B received.
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(7_439L, 2_142L, 878L))
+    }
+
+    @Test
+    fun masqueWatchdogDefaultsAccentAndWhatsNewLogicWork() {
+        // 1. Faster MASQUE H3 -> H2 watchdog thresholds
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(5_999L, 10_000L, 0L))
+        assertTrue(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_000L, 4_096L, 1_024L))
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_500L, 24_576L, 12_288L))
+        assertTrue(VelaVpnService.shouldTriggerMasqueH2Watchdog(8_000L, 24_576L, 12_288L))
+
+        // 2. 30-min H3 blackhole cache TTL
+        VelaVpnService.markMasqueH3Blackholed("cell_test_v101", nowMs = 1_000L)
+        assertTrue(VelaVpnService.isMasqueH3BlackholedForNetwork("cell_test_v101", nowMs = 1_000L + 60_000L))
+        assertFalse(VelaVpnService.isMasqueH3BlackholedForNetwork("cell_test_v101", nowMs = 1_000L + 30L * 60L * 1_000L + 1L))
+
+        // 3. New install defaults (LOCK-07 HTTP:80 default for zero-cutoff TG media, Classic teal preset)
+        val defaults = VelaTuningSettings()
+        assertTrue(defaults.tgHttp80Enabled)
+        assertTrue(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = false, alreadyMigrated = false))
+        assertFalse(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = false, alreadyMigrated = true))
+        assertTrue(defaults.autoCheckUpdates)
+        assertTrue(defaults.showWhatsNewOnUpdate)
+        assertEquals(VelaAccentPreset.CLASSIC_TEAL, VelaAccentPreset.fromKey("classic_teal"))
+        assertEquals(0xFF5CE1E6.toInt(), VelaAccentPreset.CLASSIC_TEAL.primaryArgb)
+        assertEquals(0xFF3DD68C.toInt(), VelaAccentPreset.CLASSIC_TEAL.glowArgb)
+
+        // 4. What's New auto-show logic
+        assertTrue(
+            VelaSettingsStore.shouldAutoShowWhatsNewLogic(
+                lastSeenVersionCode = 0,
+                showWhatsNewOnUpdate = true,
+                currentVersionCode = 11,
+            )
+        )
+        assertTrue(
+            VelaSettingsStore.shouldAutoShowWhatsNewLogic(
+                lastSeenVersionCode = 10,
+                showWhatsNewOnUpdate = true,
+                currentVersionCode = 11,
+            )
+        )
+        assertFalse(
+            VelaSettingsStore.shouldAutoShowWhatsNewLogic(
+                lastSeenVersionCode = 10,
+                showWhatsNewOnUpdate = false,
+                currentVersionCode = 11,
+            )
+        )
+        assertFalse(
+            VelaSettingsStore.shouldAutoShowWhatsNewLogic(
+                lastSeenVersionCode = 11,
+                showWhatsNewOnUpdate = true,
+                currentVersionCode = 11,
+            )
+        )
+
+        // 5. Backup round-trip for new updater / What's New flags
+        val backupJson = """
+            {
+              "app": "velamirel",
+              "schemaVersion": 1,
+              "settings": {
+                "autoCheckUpdates": false,
+                "showWhatsNewOnUpdate": false
+              }
+            }
+        """.trimIndent()
+        val parsed = VelaBackupManager.parseBackupJson(backupJson)
+        assertTrue(parsed.ok)
+        assertEquals(false, parsed.autoCheckUpdates)
+        assertEquals(false, parsed.showWhatsNewOnUpdate)
+        // 6. One-time HTTP 80 restore migration (LOCK-07) preserves future user opt-out
+        assertTrue(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = true, alreadyMigrated = false))
+        assertTrue(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = false, alreadyMigrated = false))
+        assertTrue(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = true, alreadyMigrated = true))
+        assertFalse(VelaSettingsStore.migrateLegacyTgHttp80(rawValue = false, alreadyMigrated = true))
+
+        // 7. Mid-session MASQUE H3 delta stall detection
+        assertEquals(0 to false, VelaVpnService.evaluateMasqueH3MidSessionStall(10_000L, 50_000L, 20_000L, 60_000L, 2))
+        assertEquals(1 to false, VelaVpnService.evaluateMasqueH3MidSessionStall(10_000L, 50_000L, 14_096L, 50_000L, 0))
+        assertEquals(2 to false, VelaVpnService.evaluateMasqueH3MidSessionStall(14_096L, 50_000L, 18_192L, 50_000L, 1))
+        assertEquals(3 to true, VelaVpnService.evaluateMasqueH3MidSessionStall(18_192L, 50_000L, 22_288L, 50_000L, 2))
+        assertEquals(2 to true, VelaVpnService.evaluateMasqueH3MidSessionStall(10_000L, 50_000L, 34_576L, 50_000L, 1))
+
+        // 8. Runtime MASQUE fatal error recovery (Beeline TUNNEL_CLOSED after 25 KB on H3)
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.NONE,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("connected", null, "http3", "http3", false, 0, Long.MAX_VALUE),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.ESCALATE_H2,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http3", "http3", false, 0, Long.MAX_VALUE),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.ESCALATE_H2,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("disconnected", "TUNNEL_CLOSED", null, "http3", false, 0, Long.MAX_VALUE),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.RECOVER_IN_PLACE,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http2", "http2", true, 0, Long.MAX_VALUE),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.NONE,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http2", "http2", true, 1, 5_000L),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.RESTART_SESSION,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http2", "http2", true, 1, 8_000L),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.NONE,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http2", "http2", true, 3, 12_000L),
+        )
+        assertEquals(
+            VelaVpnService.Companion.MasqueErrorAction.RESTART_SESSION,
+            VelaVpnService.evaluateMasqueRuntimeErrorAction("error", "TUNNEL_CLOSED", "http2", "http2", true, 3, 21_000L),
+        )
+    }
+
+    @Test
+    fun masqueHandoverWatchdogLooksOnlyAtTrafficOnTheNewNetwork() {
+        val idle = VelaVpnService.Companion.MasqueTrafficWindow(30_000L, 0L)
+        assertFalse(idle.record(30_000L, 0L))
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(8_000L, idle.txBytes, idle.rxBytes))
+
+        val stalled = VelaVpnService.Companion.MasqueTrafficWindow(30_000L, 50_000L)
+        assertFalse(stalled.record(34_096L, 50_000L))
+        assertTrue(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_000L, stalled.txBytes, stalled.rxBytes))
+    }
+
+    @Test
+    fun masqueTrafficWindowRecoversFromMissingBaselineAndNativeReset() {
+        val window = VelaVpnService.Companion.MasqueTrafficWindow(null, null)
+        assertFalse(window.record(100_000L, 100_000L))
+        assertEquals(0L, window.txBytes)
+        assertEquals(0L, window.rxBytes)
+        assertFalse(window.record(104_096L, 104_096L))
+        assertFalse(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_000L, window.txBytes, window.rxBytes))
+
+        assertTrue(window.record(1_500L, 0L))
+        assertEquals(1_500L, window.txBytes)
+        assertEquals(0L, window.rxBytes)
+        assertFalse(window.record(5_596L, 0L))
+        assertTrue(VelaVpnService.shouldTriggerMasqueH2Watchdog(6_000L, window.txBytes, window.rxBytes))
+    }
+
+    @Test
+    fun physicalNetworkTrackerDetectsSameHandleAddressAndClatSettlement() {
+        val sigA = PhysicalNetworkTracker.buildAddressSignature(
+            isMobile = false,
+            rawAddresses = listOf("2001:db8::1", "192.168.0.117"),
+            nat64Prefix = null,
+        )
+        val sigAReordered = PhysicalNetworkTracker.buildAddressSignature(
+            isMobile = false,
+            rawAddresses = listOf("192.168.0.117", "2001:db8::1", " "),
+            nat64Prefix = "",
+        )
+        val sigB = PhysicalNetworkTracker.buildAddressSignature(
+            isMobile = false,
+            rawAddresses = listOf("192.168.0.120", "2001:db8::1"),
+            nat64Prefix = null,
+        )
+        val sigClat = PhysicalNetworkTracker.buildAddressSignature(
+            isMobile = true,
+            rawAddresses = listOf("10.178.255.179"),
+            nat64Prefix = "64:ff9b::/96",
+        )
+        assertEquals(sigA, sigAReordered)
+        assertEquals("", PhysicalNetworkTracker.buildAddressSignature(false, listOf("", " "), null))
+
+        // Different handle always triggers handover
+        assertTrue(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(10L, 20L, sigA, sigA))
+        // Same handle with DHCP/CLAT IP change triggers handover
+        assertTrue(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(10L, 10L, sigA, sigB))
+        assertTrue(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(10L, 10L, "", sigClat))
+        // Identical signature or transient empty address on same handle does NOT trigger handover
+        assertFalse(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(10L, 10L, sigA, sigAReordered))
+        assertFalse(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(10L, 10L, sigA, ""))
+        assertFalse(PhysicalNetworkTracker.shouldTriggerPhysicalHandover(-1L, -1L, "", sigA))
+    }
+
+    @Test
+    fun syncTuningForManualModeSelectionUpdatesOnlyActiveNetworkSlot() {
+        val base = VelaTuningSettings(
+            modeSplitByNetwork = true,
+            wifiRoutingMode = TunnelRoutingMode.DPI_ONLY.key,
+            mobileRoutingMode = TunnelRoutingMode.FULL_WARP_AWG.key,
+            engineOperatingMode = "dpi_only",
+        )
+        val onMobile = VelaWarpController.syncTuningForManualModeSelection(
+            current = base,
+            mode = TunnelRoutingMode.FULL_WARP_MASQUE,
+            isMobile = true,
+        )
+        assertEquals("warp_only", onMobile.engineOperatingMode)
+        assertEquals(TunnelRoutingMode.FULL_WARP_MASQUE.key, onMobile.mobileRoutingMode)
+        assertEquals(TunnelRoutingMode.DPI_ONLY.key, onMobile.wifiRoutingMode)
+
+        val onWifi = VelaWarpController.syncTuningForManualModeSelection(
+            current = onMobile,
+            mode = TunnelRoutingMode.HYBRID_WARP_SPLIT,
+            isMobile = false,
+        )
+        assertEquals("auto_mixed", onWifi.engineOperatingMode)
+        assertEquals(TunnelRoutingMode.HYBRID_WARP_SPLIT.key, onWifi.wifiRoutingMode)
+        assertEquals(TunnelRoutingMode.FULL_WARP_MASQUE.key, onWifi.mobileRoutingMode)
+
+        val unsplit = base.copy(modeSplitByNetwork = false)
+        val updatedUnsplit = VelaWarpController.syncTuningForManualModeSelection(
+            current = unsplit,
+            mode = TunnelRoutingMode.FULL_WARP_MASQUE,
+            isMobile = true,
+        )
+        assertEquals("warp_only", updatedUnsplit.engineOperatingMode)
+        assertEquals(TunnelRoutingMode.FULL_WARP_AWG.key, updatedUnsplit.mobileRoutingMode)
+        assertEquals(TunnelRoutingMode.DPI_ONLY.key, updatedUnsplit.wifiRoutingMode)
     }
 }

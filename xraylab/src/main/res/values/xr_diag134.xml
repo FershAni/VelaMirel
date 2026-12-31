@@ -1,0 +1,13 @@
+<resources>
+    <string name="xr_probe_early_eof">The TCP connection closed before any data arrived.</string>
+    <string name="xr_probe_no_send">TCP connected. No data was sent.</string>
+    <string name="xr_probe_tls_timeout">The check timed out during the TLS handshake.</string>
+    <string name="xr_probe_no_reply_timeout">TCP connected. No data arrived before the timeout.</string>
+    <string name="xr_probe_write_closed">Could not send data over a closed connection.</string>
+    <string name="xr_probe_quic_no_reply">No reply from the QUIC server.</string>
+    <string name="xr_probe_quic_no_reply_timeout">Timed out waiting for a QUIC reply.</string>
+    <string name="xr_probe_quic_no_send">No QUIC data was sent.</string>
+    <string name="xr_probe_quic_closed">The QUIC connection closed before any data arrived.</string>
+    <string name="xr_probe_quic_failed">Could not establish a QUIC connection.</string>
+    <string name="xr_probe_quic_attempts">QUIC attempts %1$d</string>
+</resources>

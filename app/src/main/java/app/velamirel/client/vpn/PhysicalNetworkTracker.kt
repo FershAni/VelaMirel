@@ -10,7 +10,11 @@ import android.os.Build
 import com.mirrly.tgproxy.service.masque.MasqueServiceCallback
 import java.net.Inet4Address
 import java.net.Inet6Address
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.updateAndGet
+
+private const val WAITING_FOR_LAN_ROUTE = "lan:waiting"
 
 data class PhysicalNetworkSnapshot(
     val network: Network?,
@@ -19,7 +23,10 @@ data class PhysicalNetworkSnapshot(
     val ipv6Only: Boolean,
     val familyMask: Int,
     val networkKey: String = "default",
-)
+    val addressSignature: String = "",
+) {
+    internal val waitingForLanRoute: Boolean get() = addressSignature == WAITING_FOR_LAN_ROUTE
+}
 
 /**
  * Tracks the active validated physical (`NET_CAPABILITY_NOT_VPN`) network without pinning
@@ -34,7 +41,7 @@ class PhysicalNetworkTracker(
     private val stateLock = Any()
 
     @Volatile
-    private var lastNetworkHandle: Long = -1L
+    private var lastAddressSignature: String = ""
 
     @Volatile
     private var wasOffline: Boolean = false
@@ -62,10 +69,21 @@ class PhysicalNetworkTracker(
     }
 
     private var registered = false
+    private var started = false
+    private var defaultRegistered = false
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = refreshAndNotify(null)
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+            refreshAndNotify(null)
+
+        // Losing default status does not mean that this physical network is offline.
+        override fun onLost(network: Network) = refreshAndNotify(null)
+    }
 
     fun start() {
         synchronized(stateLock) {
             if (registered) return
+            started = true
             val req = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -74,42 +92,58 @@ class PhysicalNetworkTracker(
                 cm.registerNetworkCallback(req, callback)
                 registered = true
             }
+            if (registered) {
+                defaultRegistered = runCatching { cm.registerDefaultNetworkCallback(defaultCallback) }.isSuccess
+            }
             val initial = queryBestPhysicalSnapshot(bumpGeneration = false)
             currentSnapshot = initial
+            lastAddressSignature = initial.addressSignature
             wasOffline = initial.network == null
         }
     }
 
     fun stop() {
         synchronized(stateLock) {
+            started = false
             if (!registered) return
+            if (defaultRegistered) runCatching { cm.unregisterNetworkCallback(defaultCallback) }
+            defaultRegistered = false
             runCatching { cm.unregisterNetworkCallback(callback) }
             registered = false
         }
     }
 
+    /** A TV can resume with the same network handle and no fresh connectivity callback. */
+    fun refreshAfterWake() = refreshAndNotify(null)
+
     private fun refreshAndNotify(lostNetwork: Network?) {
         var handoverSnap: PhysicalNetworkSnapshot? = null
         var notifyOffline = false
         synchronized(stateLock) {
-            val prevHandle = lastNetworkHandle
+            if (!started) return
+            // start() already records the physical network. Its first matching callback is not a handover.
+            val prevHandle = currentSnapshot.network?.networkHandle ?: -1L
+            val prevAddrSig = lastAddressSignature
             val next = queryBestPhysicalSnapshot(bumpGeneration = false, excludedNetwork = lostNetwork)
             val nextHandle = next.network?.networkHandle ?: -1L
             if (next.network == null) {
-                lastNetworkHandle = -1L
+                lastAddressSignature = ""
                 currentSnapshot = next
                 if (!wasOffline) {
                     wasOffline = true
                     notifyOffline = true
                 }
-            } else if (nextHandle != prevHandle) {
+            } else if (shouldTriggerPhysicalHandover(prevHandle, nextHandle, prevAddrSig, next.addressSignature)) {
                 wasOffline = false
-                lastNetworkHandle = nextHandle
-                val bumped = next.copy(generation = sharedGenerationCounter.incrementAndGet())
+                lastAddressSignature = next.addressSignature
+                val bumped = next.copy(generation = nextGeneration())
                 currentSnapshot = bumped
                 handoverSnap = bumped
             } else {
                 wasOffline = false
+                if (next.addressSignature.isNotEmpty()) {
+                    lastAddressSignature = next.addressSignature
+                }
                 currentSnapshot = next.copy(generation = currentSnapshot.generation)
             }
         }
@@ -131,14 +165,35 @@ class PhysicalNetworkTracker(
         val isMobile = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
         var hasV4 = false
         var hasV6 = false
+        val rawAddresses = mutableListOf<String>()
         lp?.linkAddresses?.forEach { la ->
             val addr = la.address
-            if (addr is Inet4Address && !addr.isLoopbackAddress) hasV4 = true
-            if (addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) hasV6 = true
+            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                hasV4 = true
+                addr.hostAddress?.let(rawAddresses::add)
+            }
+            if (addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                hasV6 = true
+                addr.hostAddress?.let(rawAddresses::add)
+            }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && lp?.nat64Prefix != null) {
+        val nat64PrefixStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            lp?.nat64Prefix?.toString()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        if (nat64PrefixStr != null) {
             hasV4 = true
         }
+        val addresses = buildAddressSignature(isMobile, rawAddresses, nat64PrefixStr)
+        val addressSignature = if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) {
+            // Only default routes affect the WAN path. Ignore connected subnets, route order
+            // and duplicate entries. This fingerprint never leaves the tracker.
+            val routes = lp?.routes?.filter { it.isDefaultRoute }?.map {
+                "${it.destination}:${it.gateway?.hostAddress.orEmpty()}:${it.`interface`.orEmpty()}"
+            }
+            ethernetSignature(addresses, routes)
+        } else addresses
 
         val mask = when {
             hasV4 && hasV6 -> MasqueServiceCallback.FAMILY_MASK_IPV4 or
@@ -150,11 +205,10 @@ class PhysicalNetworkTracker(
         }
 
         val gen = if (bumpGeneration) {
-            sharedGenerationCounter.incrementAndGet()
+            nextGeneration()
         } else {
-            sharedGenerationCounter.get()
+            sharedGenerationCounter.value
         }
-        lastNetworkHandle = chosen?.networkHandle ?: -1L
         val netKey = "${if (isMobile) "cell" else "wifi"}_${chosen?.networkHandle ?: 0L}"
         return PhysicalNetworkSnapshot(
             network = chosen,
@@ -163,15 +217,43 @@ class PhysicalNetworkTracker(
             ipv6Only = hasV6 && !hasV4,
             familyMask = mask,
             networkKey = netKey,
+            addressSignature = addressSignature,
         )
     }
 
     companion object {
-        private val sharedGenerationCounter = AtomicLong(1L)
+        private val sharedGenerationCounter = MutableStateFlow(1L)
+        internal val generationChanges = sharedGenerationCounter.asStateFlow()
 
-        fun nextGeneration(): Long = sharedGenerationCounter.incrementAndGet()
+        internal fun ethernetSignature(addresses: String, defaultRoutes: List<String>?): String =
+            if (defaultRoutes.isNullOrEmpty()) WAITING_FOR_LAN_ROUTE
+            else if (addresses.isEmpty()) ""
+            else addresses + "|lan=" + defaultRoutes.distinct().sorted().joinToString(",")
 
-        fun currentGeneration(): Long = sharedGenerationCounter.get()
+        internal fun buildAddressSignature(
+            isMobile: Boolean,
+            rawAddresses: List<String>,
+            nat64Prefix: String?,
+        ): String {
+            val sorted = rawAddresses.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+            val nat64 = nat64Prefix?.trim().orEmpty()
+            if (sorted.isEmpty() && nat64.isEmpty()) return ""
+            return "mob=$isMobile|addrs=${sorted.joinToString(",")}|nat64=$nat64"
+        }
+
+        internal fun shouldTriggerPhysicalHandover(
+            prevHandle: Long,
+            nextHandle: Long,
+            prevAddrSig: String,
+            nextAddrSig: String,
+        ): Boolean =
+            nextHandle != prevHandle ||
+                (prevHandle != -1L && nextAddrSig.isNotEmpty() &&
+                    nextAddrSig != WAITING_FOR_LAN_ROUTE && nextAddrSig != prevAddrSig)
+
+        fun nextGeneration(): Long = sharedGenerationCounter.updateAndGet { it + 1L }
+
+        fun currentGeneration(): Long = sharedGenerationCounter.value
 
         /**
          * Selects the active physical (`NET_CAPABILITY_NOT_VPN`) network, preferring validated
@@ -181,29 +263,30 @@ class PhysicalNetworkTracker(
             cm: ConnectivityManager,
             excludedNetwork: Network? = null,
         ): Network? {
-            var bestValidatedWifi: Network? = null
-            var bestValidatedCellular: Network? = null
-            var bestFallback: Network? = null
-
+            val active = cm.activeNetwork
+            val vpn = active?.let { cm.getNetworkCapabilities(it) }
+                ?.takeIf { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+            val hint = PhysicalTransport.entries.filter { it != PhysicalTransport.OTHER && vpn?.hasTransport(it.kind) == true }
+                .singleOrNull()
             @Suppress("DEPRECATION")
-            for (net in cm.allNetworks) {
-                if (excludedNetwork != null && net == excludedNetwork) continue
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                when {
-                    validated && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) -> {
-                        if (bestValidatedWifi == null) bestValidatedWifi = net
-                    }
-                    validated && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
-                        if (bestValidatedCellular == null) bestValidatedCellular = net
-                    }
-                    bestFallback == null -> bestFallback = net
-                }
-            }
-            return bestValidatedWifi ?: bestValidatedCellular ?: bestFallback
+            return cm.allNetworks.mapNotNull { net ->
+                if (net == excludedNetwork) return@mapNotNull null
+                val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) return@mapNotNull null
+                val transport = PhysicalTransport.entries.first { it == PhysicalTransport.OTHER || caps.hasTransport(it.kind) }
+                val choice = PhysicalChoice(
+                    net.networkHandle, transport, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    net == active, transport == hint,
+                    // A cable may retain INTERNET and even stale VALIDATED while DHCP resumes.
+                    // Keep it as a last resort if no alternative is visible.
+                    missingLanRoute = transport == PhysicalTransport.LAN &&
+                        cm.getLinkProperties(net)?.routes?.any { it.isDefaultRoute } != true,
+                )
+                net to choice
+            }.minByOrNull { it.second }?.first
         }
 
         /** Returns `(isMobile, ipv6Only)` for the active non-VPN physical network. */
@@ -227,4 +310,32 @@ class PhysicalNetworkTracker(
             return isMobile to (hasV6 && !hasV4)
         }
     }
+}
+
+/** A VPN can advertise more than one transport. A hint breaks ties only between validated LAN/Wi-Fi. */
+internal enum class PhysicalTransport(val kind: Int) {
+    LAN(NetworkCapabilities.TRANSPORT_ETHERNET), WIFI(NetworkCapabilities.TRANSPORT_WIFI),
+    CELL(NetworkCapabilities.TRANSPORT_CELLULAR), OTHER(-1),
+}
+
+internal data class PhysicalChoice(
+    val handle: Long,
+    val transport: PhysicalTransport,
+    val validated: Boolean,
+    val isDefault: Boolean,
+    val soleVpnTransport: Boolean,
+    val missingLanRoute: Boolean = false,
+) : Comparable<PhysicalChoice> {
+    private val priority = when {
+        transport == PhysicalTransport.LAN && missingLanRoute -> 7
+        !validated -> if (isDefault) 5 else 6
+        isDefault -> 0
+        transport == PhysicalTransport.CELL -> 3
+        transport == PhysicalTransport.OTHER -> 4
+        soleVpnTransport -> 1
+        else -> 2
+    }
+
+    override fun compareTo(other: PhysicalChoice) =
+        compareValuesBy(this, other, { it.priority }, { it.transport }, { it.handle })
 }

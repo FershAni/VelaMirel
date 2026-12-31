@@ -500,10 +500,16 @@ pub struct NoiseWireConfig {
     pub warp_reserved: [u8; 3],
     pub s1: u16,
     pub s2: u16,
+    pub s3: u16,
+    pub s4: u16,
     pub h1: u32,
+    pub h1_max: u32,
     pub h2: u32,
+    pub h2_max: u32,
     pub h3: u32,
+    pub h3_max: u32,
     pub h4: u32,
+    pub h4_max: u32,
 }
 
 impl NoiseWireConfig {
@@ -519,11 +525,37 @@ impl NoiseWireConfig {
             warp_reserved,
             s1: 0,
             s2: 0,
+            s3: 0,
+            s4: 0,
             h1: 1,
+            h1_max: 1,
             h2: 2,
+            h2_max: 2,
             h3: 3,
+            h3_max: 3,
             h4: 4,
+            h4_max: 4,
         }
+    }
+}
+
+fn pick_magic_header(min: u32, max: u32) -> u32 {
+    if max <= min {
+        return min;
+    }
+    let span = (max - min) as u64 + 1;
+    let mut rnd = [0u8; 8];
+    fill_random_bytes(&mut rnd);
+    let offset = u64::from_le_bytes(rnd) % span;
+    min.wrapping_add(offset as u32)
+}
+
+fn matches_magic_header(hdr_u32: u32, byte0: u8, min: u32, max: u32, std_type: u8) -> bool {
+    let eff_max = max.max(min);
+    if min == std_type as u32 && eff_max == std_type as u32 {
+        byte0 == std_type
+    } else {
+        (min..=eff_max).contains(&hdr_u32)
     }
 }
 
@@ -701,7 +733,8 @@ impl NoiseSession {
         }
 
         let mut body = [0u8; 148];
-        body[0..4].copy_from_slice(&self.cfg.h1.to_le_bytes());
+        let h1_hdr = pick_magic_header(self.cfg.h1, self.cfg.h1_max);
+        body[0..4].copy_from_slice(&h1_hdr.to_le_bytes());
         body[4..8].copy_from_slice(&self.handshake_sender_index.to_le_bytes());
         body[8..40].copy_from_slice(&e_pub);
         body[40..88].copy_from_slice(&enc_static);
@@ -722,7 +755,11 @@ impl NoiseSession {
         }
 
         // Stamp Cloudflare WARP 3-byte client_id AFTER MAC1 (per Cloudflare WARP ECMP spec)
-        if self.cfg.h1 == 1 && self.cfg.s1 == 0 && self.cfg.warp_reserved != [0, 0, 0] {
+        if self.cfg.h1 == 1
+            && self.cfg.h1_max <= 1
+            && self.cfg.s1 == 0
+            && self.cfg.warp_reserved != [0, 0, 0]
+        {
             body[1..4].copy_from_slice(&self.cfg.warp_reserved);
         }
 
@@ -741,18 +778,14 @@ impl NoiseSession {
         }
         let body = &pkt[s2..];
         let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        if self.cfg.h2 == 2 {
-            if body[0] != 0x02 {
-                return Err("expected Type 2 handshake response");
-            }
-        } else if hdr_u32 != self.cfg.h2 {
+        if !matches_magic_header(hdr_u32, body[0], self.cfg.h2, self.cfg.h2_max, 2) {
             return Err("AWG H2 header mismatch");
         }
 
         // Verify MAC1 (with zeroed reserved bytes for WARP compatibility, or raw header)
         let mut mac_check_buf = [0u8; 60];
         mac_check_buf.copy_from_slice(&body[0..60]);
-        if self.cfg.h2 == 2 {
+        if self.cfg.h2 == 2 && self.cfg.h2_max <= 2 {
             mac_check_buf[1..4].fill(0);
         }
         let expected_mac1_zero = blake2s_keyed_128(&self.mac1_recv_key, &mac_check_buf);
@@ -815,26 +848,24 @@ impl NoiseSession {
         Ok(())
     }
 
-    /// Handles Type 3 Cookie Reply (`64` bytes) to survive Anycast load-shedding.
+    /// Handles Type 3 Cookie Reply (`s3 + 64` bytes) to survive Anycast load-shedding and AWG 2.0 padding.
     pub fn consume_cookie_reply(&mut self, pkt: &[u8]) -> Result<(), &'static str> {
-        if pkt.len() != 64 {
+        let s3 = self.cfg.s3 as usize;
+        if pkt.len() != s3 + 64 {
             return Err("unexpected cookie reply length");
         }
-        let hdr_u32 = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
-        if self.cfg.h3 == 3 {
-            if pkt[0] != 0x03 {
-                return Err("expected Type 3 cookie reply");
-            }
-        } else if hdr_u32 != self.cfg.h3 {
+        let body = &pkt[s3..];
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if !matches_magic_header(hdr_u32, body[0], self.cfg.h3, self.cfg.h3_max, 3) {
             return Err("AWG H3 header mismatch");
         }
-        let recv_idx = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+        let recv_idx = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
         if recv_idx != self.handshake_sender_index {
             return Err("cookie reply receiver index mismatch");
         }
         let mut nonce24 = [0u8; 24];
-        nonce24.copy_from_slice(&pkt[8..32]);
-        let decrypted = xaead_open(&self.cookie_dec_key, &nonce24, &pkt[32..64], &self.last_mac1_sent)?;
+        nonce24.copy_from_slice(&body[8..32]);
+        let decrypted = xaead_open(&self.cookie_dec_key, &nonce24, &body[32..64], &self.last_mac1_sent)?;
         if decrypted.len() != 16 {
             return Err("invalid decrypted cookie length");
         }
@@ -845,7 +876,8 @@ impl NoiseSession {
         Ok(())
     }
 
-    /// Encapsulates an L3 IP packet (padded to 16-byte multiple) or empty slice (Keepalive) into a Type 4 packet.
+    /// Encapsulates an L3 IP packet (padded to 16-byte multiple) or empty slice (Keepalive) into a Type 4 packet
+    /// with optional AmneziaWG 2.0 `S4` random prefix and `H4` range selection.
     pub fn encapsulate_data(&mut self, inner_ip: &[u8]) -> Result<Vec<u8>, &'static str> {
         if !self.is_established() {
             return Err("Noise session not established");
@@ -864,9 +896,19 @@ impl NoiseSession {
         self.tx_counter = self.tx_counter.wrapping_add(1);
         let sealed = aead_seal_nonce12(&self.send_key, wg_nonce(counter), &pt, &[]);
 
-        let mut pkt = Vec::with_capacity(16 + sealed.len());
-        let mut type_hdr = self.cfg.h4.to_le_bytes();
-        if self.cfg.h4 == 4 && self.cfg.warp_reserved != [0, 0, 0] {
+        let s4 = self.cfg.s4 as usize;
+        let mut pkt = Vec::with_capacity(s4 + 16 + sealed.len());
+        if s4 > 0 {
+            let mut pad = vec![0u8; s4];
+            fill_random_bytes(&mut pad);
+            pkt.extend_from_slice(&pad);
+        }
+        let mut type_hdr = pick_magic_header(self.cfg.h4, self.cfg.h4_max).to_le_bytes();
+        if self.cfg.h4 == 4
+            && self.cfg.h4_max <= 4
+            && self.cfg.s4 == 0
+            && self.cfg.warp_reserved != [0, 0, 0]
+        {
             type_hdr[1..4].copy_from_slice(&self.cfg.warp_reserved);
         }
         pkt.extend_from_slice(&type_hdr);
@@ -876,31 +918,29 @@ impl NoiseSession {
         Ok(pkt)
     }
 
-    /// Decapsulates Type 4 Transport Data, checks anti-replay, and strips 16-byte WireGuard padding.
+    /// Decapsulates Type 4 Transport Data (`s4 + >=32` bytes), checks anti-replay, and strips 16-byte WireGuard padding.
     /// Returns `Ok(None)` for empty Keepalive packets.
     pub fn decapsulate_data(&mut self, pkt: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         if !self.is_established() {
             return Err("Noise session not established");
         }
-        if pkt.len() < 32 {
+        let s4 = self.cfg.s4 as usize;
+        if pkt.len() < s4 + 32 {
             return Err("transport packet too short");
         }
-        let hdr_u32 = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
-        if self.cfg.h4 == 4 {
-            if pkt[0] != 0x04 {
-                return Err("expected Type 4 transport packet");
-            }
-        } else if hdr_u32 != self.cfg.h4 {
+        let body = &pkt[s4..];
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if !matches_magic_header(hdr_u32, body[0], self.cfg.h4, self.cfg.h4_max, 4) {
             return Err("AWG H4 header mismatch");
         }
 
-        let recv_idx = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-        let counter = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+        let recv_idx = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+        let counter = u64::from_le_bytes(body[8..16].try_into().unwrap());
         let mut plaintext = if recv_idx == self.transport_local_index {
             if !self.replay.check_before_commit(counter) {
                 return Err("replay or stale counter rejected");
             }
-            let pt = aead_open_nonce12(&self.recv_key, wg_nonce(counter), &pkt[16..], &[])?;
+            let pt = aead_open_nonce12(&self.recv_key, wg_nonce(counter), &body[16..], &[])?;
             self.replay.commit(counter);
             pt
         } else if let Some(ref mut prev) = self.prev_transport
@@ -910,7 +950,7 @@ impl NoiseSession {
             if !prev.replay.check_before_commit(counter) {
                 return Err("replay or stale counter rejected");
             }
-            let pt = aead_open_nonce12(&prev.recv_key, wg_nonce(counter), &pkt[16..], &[])?;
+            let pt = aead_open_nonce12(&prev.recv_key, wg_nonce(counter), &body[16..], &[])?;
             prev.replay.commit(counter);
             pt
         } else {
@@ -950,22 +990,18 @@ impl NoiseSession {
             return false;
         }
         let body = &pkt[s2..];
-        if self.cfg.h2 == 2 {
-            body[0] == 0x02
-        } else {
-            u32::from_le_bytes([body[0], body[1], body[2], body[3]]) == self.cfg.h2
-        }
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        matches_magic_header(hdr_u32, body[0], self.cfg.h2, self.cfg.h2_max, 2)
     }
 
     pub fn is_cookie_reply(&self, pkt: &[u8]) -> bool {
-        if pkt.len() != 64 {
+        let s3 = self.cfg.s3 as usize;
+        if pkt.len() != s3 + 64 {
             return false;
         }
-        if self.cfg.h3 == 3 {
-            pkt[0] == 0x03
-        } else {
-            u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) == self.cfg.h3
-        }
+        let body = &pkt[s3..];
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        matches_magic_header(hdr_u32, body[0], self.cfg.h3, self.cfg.h3_max, 3)
     }
 }
 
@@ -977,9 +1013,13 @@ pub struct MockWgResponder {
     preshared_key: [u8; 32],
     s1: u16,
     s2: u16,
+    s4: u16,
     h1: u32,
+    h1_max: u32,
     h2: u32,
+    h2_max: u32,
     h4: u32,
+    h4_max: u32,
     pub observed_reserved: [u8; 3],
     pub sender_index: u32,
     pub peer_index: u32,
@@ -1006,9 +1046,13 @@ impl MockWgResponder {
             preshared_key: [0u8; 32],
             s1,
             s2,
+            s4: 0,
             h1,
+            h1_max: h1,
             h2,
+            h2_max: h2,
             h4,
+            h4_max: h4,
             observed_reserved: [0u8; 3],
             sender_index: 0x1122_3344,
             peer_index: 0,
@@ -1018,18 +1062,34 @@ impl MockWgResponder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_awg2_params(
+        mut self,
+        s4: u16,
+        h1_max: u32,
+        h2_max: u32,
+        h4_max: u32,
+    ) -> Self {
+        self.s4 = s4;
+        self.h1_max = h1_max;
+        self.h2_max = h2_max;
+        self.h4_max = h4_max;
+        self
+    }
+
     pub fn handle_initiation(&mut self, pkt: &[u8]) -> Result<Vec<u8>, &'static str> {
         let s1 = self.s1 as usize;
         if pkt.len() != s1 + 148 {
             return Err("invalid initiation len");
         }
         let body = &pkt[s1..];
-        if self.h1 == 1 {
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if self.h1 == 1 && self.h1_max <= 1 {
             if body[0] != 0x01 {
                 return Err("bad type 1");
             }
             self.observed_reserved = [body[1], body[2], body[3]];
-        } else if u32::from_le_bytes([body[0], body[1], body[2], body[3]]) != self.h1 {
+        } else if !matches_magic_header(hdr_u32, body[0], self.h1, self.h1_max, 1) {
             return Err("bad h1");
         }
 
@@ -1040,7 +1100,7 @@ impl MockWgResponder {
 
         let mac_key = blake2s_256(&[LABEL_MAC1, &self.local_public_key]);
         let mut zeroed_init = body[0..116].to_vec();
-        if self.h1 == 1 {
+        if self.h1 == 1 && self.h1_max <= 1 {
             zeroed_init[1..4].fill(0);
         }
         if body[116..132] != blake2s_keyed_128(&mac_key, &zeroed_init) {
@@ -1093,7 +1153,8 @@ impl MockWgResponder {
             out.extend(std::iter::repeat_n(0xAAu8, self.s2 as usize));
         }
         let mut resp = [0u8; 92];
-        resp[0..4].copy_from_slice(&self.h2.to_le_bytes());
+        let resp_h2 = pick_magic_header(self.h2, self.h2_max);
+        resp[0..4].copy_from_slice(&resp_h2.to_le_bytes());
         resp[4..8].copy_from_slice(&self.sender_index.to_le_bytes());
         resp[8..12].copy_from_slice(&self.peer_index.to_le_bytes());
         resp[12..44].copy_from_slice(&e_resp_pub);
@@ -1106,11 +1167,17 @@ impl MockWgResponder {
     }
 
     pub fn decapsulate_from_client(&self, pkt: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if pkt.len() < 32 {
+        let s4 = self.s4 as usize;
+        if pkt.len() < s4 + 32 {
             return Err("short");
         }
-        let counter = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
-        let mut pt = aead_open_nonce12(&self.recv_key, wg_nonce(counter), &pkt[16..], &[])?;
+        let body = &pkt[s4..];
+        let hdr_u32 = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if !matches_magic_header(hdr_u32, body[0], self.h4, self.h4_max, 4) {
+            return Err("bad h4");
+        }
+        let counter = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let mut pt = aead_open_nonce12(&self.recv_key, wg_nonce(counter), &body[16..], &[])?;
         if pt.is_empty() {
             return Ok(Vec::new());
         }
@@ -1136,8 +1203,12 @@ impl MockWgResponder {
         let counter = self.tx_counter;
         self.tx_counter += 1;
         let sealed = aead_seal_nonce12(&self.send_key, wg_nonce(counter), &pt, &[]);
-        let mut pkt = Vec::with_capacity(16 + sealed.len());
-        pkt.extend_from_slice(&self.h4.to_le_bytes());
+        let s4 = self.s4 as usize;
+        let mut pkt = Vec::with_capacity(s4 + 16 + sealed.len());
+        if s4 > 0 {
+            pkt.extend(std::iter::repeat_n(0xBBu8, s4));
+        }
+        pkt.extend_from_slice(&self.h4_max.to_le_bytes());
         pkt.extend_from_slice(&self.peer_index.to_le_bytes());
         pkt.extend_from_slice(&counter.to_le_bytes());
         pkt.extend_from_slice(&sealed);
@@ -1243,10 +1314,16 @@ mod tests {
             warp_reserved: [0u8; 3],
             s1: 20,
             s2: 12,
+            s3: 0,
+            s4: 0,
             h1: 0x1010_2020,
+            h1_max: 0x1010_2020,
             h2: 0x2020_3030,
+            h2_max: 0x2020_3030,
             h3: 0x3030_4040,
+            h3_max: 0x3030_4040,
             h4: 0x4040_5050,
+            h4_max: 0x4040_5050,
         };
         let mut client = NoiseSession::new(cfg);
         let mut server = MockWgResponder::new(s_priv, c_pub, 20, 12, 0x1010_2020, 0x2020_3030, 0x4040_5050);
@@ -1260,6 +1337,67 @@ mod tests {
         inner_v6[4..6].copy_from_slice(&8u16.to_be_bytes());
         let wire_down = server.encapsulate_to_client(&inner_v6);
         assert_eq!(client.decapsulate_data(&wire_down).unwrap(), Some(inner_v6));
+    }
+
+    #[test]
+    fn amneziawg_v2_s3_s4_and_header_ranges_roundtrip() {
+        let (c_priv, c_pub) = generate_x25519_keypair();
+        let (s_priv, s_pub) = generate_x25519_keypair();
+        let cfg = NoiseWireConfig {
+            local_private_key: c_priv,
+            peer_public_key: s_pub,
+            preshared_key: [0u8; 32],
+            warp_reserved: [0u8; 3],
+            s1: 31,
+            s2: 19,
+            s3: 11,
+            s4: 27,
+            h1: 1000,
+            h1_max: 1999,
+            h2: 2000,
+            h2_max: 2999,
+            h3: 3000,
+            h3_max: 3999,
+            h4: 4000,
+            h4_max: 4999,
+        };
+        let mut client = NoiseSession::new(cfg);
+        let mut server = MockWgResponder::new(s_priv, c_pub, 31, 19, 1000, 2000, 4000)
+            .with_awg2_params(27, 1999, 2999, 4999);
+
+        let init = client.format_initiation();
+        assert_eq!(init.len(), 31 + 148);
+        let init_hdr = u32::from_le_bytes(init[31..35].try_into().unwrap());
+        assert!((1000..=1999).contains(&init_hdr), "init_hdr={init_hdr}");
+
+        let resp = server.handle_initiation(&init).unwrap();
+        assert!(client.is_handshake_response(&resp));
+        client.consume_response(&resp).unwrap();
+
+        let mut inner_v4 = vec![0x45u8; 28];
+        inner_v4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        let wire_up = client.encapsulate_data(&inner_v4).unwrap();
+        assert!(wire_up.len() > 27 + 32);
+        let up_hdr = u32::from_le_bytes(wire_up[27..31].try_into().unwrap());
+        assert!((4000..=4999).contains(&up_hdr), "up_hdr={up_hdr}");
+        assert_eq!(server.decapsulate_from_client(&wire_up).unwrap(), inner_v4);
+
+        let wire_down = server.encapsulate_to_client(&inner_v4);
+        assert_eq!(client.decapsulate_data(&wire_down).unwrap(), Some(inner_v4));
+
+        // Verify AWG 2.0 Cookie Reply with S3 prefix + H3 range
+        let cookie_key = blake2s_256(&[LABEL_COOKIE, &s_pub]);
+        let nonce24 = [0x44u8; 24];
+        let enc_cookie = xaead_seal(&cookie_key, &nonce24, &[0x77u8; 16], &init[31 + 116..31 + 132]);
+        let mut cookie_pkt = vec![0xCCu8; 11];
+        cookie_pkt.extend_from_slice(&3500u32.to_le_bytes());
+        cookie_pkt.extend_from_slice(&server.peer_index.to_le_bytes());
+        cookie_pkt.extend_from_slice(&nonce24);
+        cookie_pkt.extend_from_slice(&enc_cookie);
+        assert!(client.is_cookie_reply(&cookie_pkt));
+        client.consume_cookie_reply(&cookie_pkt).unwrap();
+        let init2 = client.format_initiation();
+        assert_ne!(&init2[31 + 132..31 + 148], &[0u8; 16]);
     }
 
     #[test]

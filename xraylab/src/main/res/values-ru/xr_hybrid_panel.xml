@@ -1,0 +1,25 @@
+<resources>
+    <string name="xh_reset">Очистить и оставить Xray</string>
+    <string name="xh_only">Только Xray</string>
+    <string name="xh_routes">Маршруты · %1$d</string>
+    <string name="xh_title">Маршруты DPI + Xray</string>
+    <string name="xh_apps">Приложения · %1$d</string>
+    <string name="xh_sites">Сайты · %1$d</string>
+    <string name="xh_apps_version">Выбор приложений доступен с Android 10.</string>
+    <string name="xh_search">Название или имя пакета</string>
+    <string name="xh_no_results">Приложения не найдены</string>
+    <string name="xh_load_error">Не удалось загрузить приложения. Откройте маршруты ещё раз.</string>
+    <string name="xh_unavailable">Приложение недоступно</string>
+    <string name="xh_sites_hint">По одному домену в строке. Поддомены учитываются автоматически. Правила сайтов действуют, когда виден HTTP Host на порту 80 или TLS SNI на порту 443.</string>
+    <string name="xh_dpi_sites">Сайты через DPI</string>
+    <string name="xh_xray_sites">Всегда через Xray</string>
+    <string name="xh_priority">Правила сайтов Xray имеют приоритет над правилами DPI для приложений и сайтов.</string>
+    <string name="xh_invalid">Введите домен без протокола и пути, например example.org.</string>
+    <string name="xh_limit">В каждом списке может быть до %1$d записей.</string>
+    <string name="xh_paste_limit">Слишком много текста. Вставьте список покороче в выделенное поле.</string>
+    <string name="xh_conflict">Правило Xray полностью перекрывает сайт DPI. Проверьте родительский домен и адреса проверки сети.</string>
+    <string name="xh_empty">Выберите приложение или укажите сайт для DPI.</string>
+    <string name="xh_empty_sites">Укажите сайт для DPI.</string>
+    <string name="xh_apply">Применить</string>
+    <string name="xh_save_error">Не удалось сохранить маршруты. Повторите попытку.</string>
+</resources>

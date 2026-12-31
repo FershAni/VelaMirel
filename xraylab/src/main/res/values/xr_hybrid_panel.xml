@@ -1,0 +1,25 @@
+<resources>
+    <string name="xh_reset">Clear rules and use Xray only</string>
+    <string name="xh_only">Xray only</string>
+    <string name="xh_routes">Routes · %1$d</string>
+    <string name="xh_title">DPI + Xray routes</string>
+    <string name="xh_apps">Apps · %1$d</string>
+    <string name="xh_sites">Sites · %1$d</string>
+    <string name="xh_apps_version">App selection requires Android 10 or later.</string>
+    <string name="xh_search">App name or package</string>
+    <string name="xh_no_results">No matching apps</string>
+    <string name="xh_load_error">Could not load apps. Reopen routes to try again.</string>
+    <string name="xh_unavailable">App unavailable</string>
+    <string name="xh_sites_hint">Enter one domain per line. Subdomains are included. Site rules need a visible HTTP Host on port 80 or TLS SNI on port 443.</string>
+    <string name="xh_dpi_sites">Sites via DPI</string>
+    <string name="xh_xray_sites">Always via Xray</string>
+    <string name="xh_priority">Xray site rules take priority over DPI rules for apps and sites.</string>
+    <string name="xh_invalid">Enter a domain such as example.org without a URL or path.</string>
+    <string name="xh_limit">Each list can contain up to %1$d entries.</string>
+    <string name="xh_paste_limit">Text too long. Paste a shorter list in the highlighted field.</string>
+    <string name="xh_conflict">An Xray rule fully covers a DPI site. Check parent domains and network test hosts.</string>
+    <string name="xh_empty">Select an app or enter a site for DPI.</string>
+    <string name="xh_empty_sites">Enter a site for DPI.</string>
+    <string name="xh_apply">Apply</string>
+    <string name="xh_save_error">Could not save routes. Try again.</string>
+</resources>

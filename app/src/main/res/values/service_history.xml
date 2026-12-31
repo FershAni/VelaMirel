@@ -1,0 +1,5 @@
+<resources>
+    <string name="net_history_youtube_site">Site %1$d/%2$d</string>
+    <string name="net_history_youtube_previews">Thumbnails %1$d/%2$d</string>
+    <string name="net_history_youtube_video">At least one video server %1$d/%2$d</string>
+</resources>

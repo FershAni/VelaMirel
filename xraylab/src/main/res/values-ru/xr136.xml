@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_sources">Подписки</string>
+    <string name="xr_hide_sources">Скрыть подписки</string>
+    <string name="xr_add">Добавить</string>
+    <string name="xr_txt">Выбрать файл</string>
+    <string name="xr_unique">Уникальных профилей %1$d\nПовторов между источниками %2$d</string>
+    <string name="xr_source">%1$d · %2$s</string>
+    <string name="xr_local">Локальные профили</string>
+    <string name="xr_source_total">Профилей %1$d</string>
+    <string name="xr_all_profiles">Все профили</string>
+    <string name="xr_refresh_all">Обновить все</string>
+    <string name="xr_show_profiles">Профили</string>
+    <string name="xr_clear_all">Удалить все</string>
+    <string name="xr_remove_source">Удалить источник?</string>
+    <string name="xr_remove_info">Профили из других источников сохранятся, в том числе общие.</string>
+    <string name="xr_attempts">Попыток при последнем обновлении %1$d</string>
+    <string name="xr_retry_at">Последнее обновление не удалось. Фоновая попытка возможна с %1$s. Вручную можно повторить сейчас.</string>
+    <string name="xr_manager_result">Новых профилей %1$d\nПовторов при загрузке %2$d</string>
+    <string name="xr_failed_sources">Источников с ошибками %1$d</string>
+    <string name="xr_txt_skipped">Пропущено %1$d</string>
+    <string name="xr_manager_skipped">Пропущено без учёта повторов · %1$d</string>
+    <string name="xr_txt_happ">Ссылок Happ Crypt %1$d · Откройте их в Happ</string>
+    <string name="xr_close_preview">Закрыть</string>
+</resources>

@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "VelaMirel"
 include(":app")
+include(":xraylab")

@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Спасибо за помощь в улучшении **Vela Mirel**!
-        Перед отправкой убедитесь, что из лога не попали личные ключи `.conf` (приложение автоматически маскирует их при экспорте).
+        Удалите личные данные, адреса серверов, ссылки на подписки, QR-коды и ключи из текста, журналов и скриншотов.
   - type: input
     id: device
     attributes:
@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: "Версия Vela Mirel"
-      placeholder: "Из Настройки → О приложении (например, 1.0.0)"
+      placeholder: "Настройки → О программе (например, 1.1.0)"
     validations:
       required: true
   - type: input
@@ -39,6 +39,8 @@ body:
         - "WARP AWG"
         - "WARP AWG (свой .conf)"
         - "WARP MASQUE"
+        - "Xray (бета)"
+        - "Гибрид DPI + Xray (бета)"
         - "Только Telegram Прокси"
     validations:
       required: true

@@ -1,0 +1,13 @@
+<resources>
+    <string name="xr_probe_early_eof">TCP-соединение закрылось до получения данных.</string>
+    <string name="xr_probe_no_send">TCP-соединение установлено. Данные не отправлены.</string>
+    <string name="xr_probe_tls_timeout">Не удалось завершить рукопожатие TLS за отведённое время.</string>
+    <string name="xr_probe_no_reply_timeout">TCP-соединение установлено. Время ожидания данных истекло.</string>
+    <string name="xr_probe_write_closed">Не удалось отправить данные по закрытому соединению.</string>
+    <string name="xr_probe_quic_no_reply">Нет ответа от сервера QUIC.</string>
+    <string name="xr_probe_quic_no_reply_timeout">Истекло время ожидания ответа QUIC.</string>
+    <string name="xr_probe_quic_no_send">Данные по QUIC не отправлены.</string>
+    <string name="xr_probe_quic_closed">Соединение QUIC закрылось до получения данных.</string>
+    <string name="xr_probe_quic_failed">Не удалось подключиться по QUIC.</string>
+    <string name="xr_probe_quic_attempts">Попыток QUIC %1$d</string>
+</resources>

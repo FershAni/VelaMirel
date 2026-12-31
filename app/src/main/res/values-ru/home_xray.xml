@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_xray_mode">Xray</string>
+    <string name="home_xray_hybrid">DPI + Xray</string>
+    <string name="home_xray_starting">Запуск Xray…</string>
+    <string name="home_xray_stopping">Остановка Xray…</string>
+    <string name="home_xray_waiting">Ожидание Xray…</string>
+    <string name="home_xray_reconnecting">Переподключение Xray…</string>
+    <string name="home_xray_checking">Проверка Xray…</string>
+    <string name="home_xray_limited">Сбой проверки Xray</string>
+    <string name="home_xray_verified">Связь через Xray подтверждена</string>
+    <string name="home_xray_tile_stop">%1$s. Отключить Xray</string>
+    <string name="home_xray_stop_first">Сначала отключите Xray кнопкой на главной.</string>
+</resources>

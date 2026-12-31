@@ -4,7 +4,11 @@
 //! by bridging a genuine `tokio_rustls` TLS `ClientHello` across an in-memory `tokio::io::duplex`
 //! pipe, preventing synthetic SYN-ACK/101 false positives and catching mid-stream 16 KiB TSPU cuts.
 
+mod body;
+
+use self::body::BodyCounter;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
@@ -47,6 +51,8 @@ pub enum NetworkDiagnosis {
     TspuThrottled16Kb,
     TspuHardBlock,
     RegionalWhitelist,
+    DnsFailed,
+    CheckIncomplete,
     Offline,
 }
 
@@ -59,6 +65,8 @@ impl NetworkDiagnosis {
             Self::TspuThrottled16Kb => "tspu_throttled_16kb",
             Self::TspuHardBlock => "tspu_hard_block",
             Self::RegionalWhitelist => "regional_whitelist",
+            Self::DnsFailed => "dns_failed",
+            Self::CheckIncomplete => "check_incomplete",
             Self::Offline => "offline",
         }
     }
@@ -125,6 +133,7 @@ pub struct ProbeOutcome {
     pub success: bool,
     pub pq_tls_ok: bool,
     pub winning_addr: Option<SocketAddr>,
+    pub winning_group_idx: usize,
     pub http_status: u16,
     pub body_bytes: usize,
     pub handshake_ms: u32,
@@ -133,6 +142,49 @@ pub struct ProbeOutcome {
     pub pump_rx_bytes: usize,
     pub init_rx_hex: String,
     pub error: &'static str,
+}
+
+impl ProbeOutcome {
+    fn inconclusive_http(&self) -> bool {
+        matches!(self.http_status, 408 | 429 | 500..=599)
+            || matches!(self.error, "short_body_complete" | "invalid_http_framing")
+    }
+
+    // Slow but complete responses, HTTP statuses and local setup errors do
+    // not prove a broken transfer. A transport failure still needs a control.
+    fn failed_transfer(&self) -> bool {
+        !self.success
+            && (self.http_status == 0 || (200..300).contains(&self.http_status))
+            && matches!(
+                self.error,
+                "blackhole_timeout" | "conn_reset" | "zero_eof" | "timeout_connect"
+                    | "timeout_tls_hs" | "timeout_http_hdr" | "timeout_body_16kb"
+                    | "short_body_truncated"
+            )
+    }
+
+    pub(crate) fn partial_payload(&self, minimum: usize) -> bool {
+        (200..300).contains(&self.http_status)
+            && !self.inconclusive_http()
+            && (8 * 1024..minimum).contains(&self.body_bytes)
+    }
+}
+
+#[derive(Default)]
+struct FailureEvidence {
+    best_rx_bytes: usize,
+    partial_payload: bool,
+    inconclusive_status: Option<u16>,
+}
+
+impl FailureEvidence {
+    fn observe(&mut self, out: &ProbeOutcome, minimum: usize) {
+        self.best_rx_bytes = self.best_rx_bytes.max(out.body_bytes);
+        self.partial_payload |= out.partial_payload(minimum);
+        if out.inconclusive_http() && self.inconclusive_status != Some(429) {
+            self.inconclusive_status = Some(out.http_status);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,8 +207,21 @@ const PROBE_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PROBE_DNS_CACHE_MAX: usize = 64;
 const MAX_CUSTOM_PROBE_DOMAINS: usize = 24;
 
-static PROBE_DNS_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct ProbeDnsCache {
+    generation: u64,
+    entries: HashMap<String, (Instant, Vec<SocketAddr>)>,
+}
+
+impl ProbeDnsCache {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+}
+
+static PROBE_DNS_CACHE: LazyLock<parking_lot::Mutex<ProbeDnsCache>> =
+    LazyLock::new(|| parking_lot::Mutex::new(ProbeDnsCache::default()));
 
 /// Per-domain result returned by custom strategy probing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,37 +318,60 @@ async fn resolve_probe_host_cached(
     host: &str,
     dns_resolver: Option<&SmartDnsResolver>,
     timeout: Duration,
+    generation: u64,
 ) -> Vec<SocketAddr> {
     let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    {
-        let cache = PROBE_DNS_CACHE.lock();
-        if let Some((ts, cached)) = cache.get(&key)
-            && ts.elapsed() < PROBE_DNS_CACHE_TTL
-        {
-            return cached.clone();
-        }
-    }
     let target = ProbeTarget {
         host: key.clone(),
         path: "/".to_owned(),
         addrs: Vec::new(),
         min_body_bytes: 0,
     };
-    let addrs = resolve_target_addrs(&target, dns_resolver, timeout).await;
+    resolve_cached_probe_dns(
+        &PROBE_DNS_CACHE,
+        generation,
+        key,
+        resolve_target_addrs(&target, dns_resolver, timeout),
+    )
+    .await
+}
+
+async fn resolve_cached_probe_dns(
+    cache: &parking_lot::Mutex<ProbeDnsCache>,
+    generation: u64,
+    key: String,
+    resolve: impl Future<Output = Vec<SocketAddr>>,
+) -> Vec<SocketAddr> {
+    {
+        let cache = cache.lock();
+        if cache.generation != generation {
+            return Vec::new();
+        }
+        if let Some((ts, cached)) = cache.entries.get(&key)
+            && ts.elapsed() < PROBE_DNS_CACHE_TTL
+        {
+            return cached.clone();
+        }
+    }
+    let addrs = resolve.await;
+    let mut cache = cache.lock();
+    if cache.generation != generation {
+        return Vec::new();
+    }
+    let entries = &mut cache.entries;
     if !addrs.is_empty() {
-        let mut cache = PROBE_DNS_CACHE.lock();
-        if cache.len() >= PROBE_DNS_CACHE_MAX {
-            cache.retain(|_, (ts, _)| ts.elapsed() < PROBE_DNS_CACHE_TTL);
-            if cache.len() >= PROBE_DNS_CACHE_MAX
-                && let Some(oldest_key) = cache
+        if entries.len() >= PROBE_DNS_CACHE_MAX {
+            entries.retain(|_, (ts, _)| ts.elapsed() < PROBE_DNS_CACHE_TTL);
+            if entries.len() >= PROBE_DNS_CACHE_MAX
+                && let Some(oldest_key) = entries
                     .iter()
                     .min_by_key(|(_, (ts, _))| *ts)
                     .map(|(k, _)| k.clone())
             {
-                cache.remove(&oldest_key);
+                entries.remove(&oldest_key);
             }
         }
-        cache.insert(key, (Instant::now(), addrs.clone()));
+        entries.insert(key, (Instant::now(), addrs.clone()));
     }
     addrs
 }
@@ -320,7 +408,8 @@ pub async fn probe_custom_dsl_strategy(
     tls_client: Arc<ClientConfig>,
     timeout_ms: u64,
 ) -> CustomStrategyProbeReport {
-    probe_custom_dsl_fast(raw_args, is_mobile, dns_resolver, tls_client, timeout_ms).await
+    let dns_generation = PROBE_DNS_CACHE.lock().generation;
+    probe_custom_dsl_fast(raw_args, is_mobile, dns_resolver, tls_client, timeout_ms, dns_generation).await
 }
 
 fn append_observed_ggc_hosts(
@@ -351,6 +440,7 @@ pub async fn probe_custom_dsl_strategy_with_domains(
     timeout_ms: u64,
 ) -> CustomStrategyProbeReport {
     let mut clean_domains = sanitize_probe_domains(domains);
+    let dns_generation = PROBE_DNS_CACHE.lock().generation;
     if clean_domains.is_empty() {
         return probe_custom_dsl_fast(
             raw_args,
@@ -358,6 +448,7 @@ pub async fn probe_custom_dsl_strategy_with_domains(
             dns_resolver.as_deref(),
             tls_client,
             timeout_ms,
+            dns_generation,
         )
         .await;
     }
@@ -422,7 +513,7 @@ pub async fn probe_custom_dsl_strategy_with_domains(
             let addrs = if dns_rem < Duration::from_millis(100) {
                 Vec::new()
             } else {
-                resolve_probe_host_cached(&host, resolver.as_deref(), dns_rem).await
+                resolve_probe_host_cached(&host, resolver.as_deref(), dns_rem, dns_generation).await
             };
             (idx, host, addrs)
         });
@@ -584,6 +675,7 @@ async fn probe_custom_dsl_fast(
     dns_resolver: Option<&SmartDnsResolver>,
     tls_client: Arc<ClientConfig>,
     timeout_ms: u64,
+    dns_generation: u64,
 ) -> CustomStrategyProbeReport {
     let mut parsed = match vela_dpi::parse_byedpi_strategy(raw_args) {
         Ok(p) => p,
@@ -614,7 +706,8 @@ async fn probe_custom_dsl_fast(
     let t_start = Instant::now();
     let total_budget = Duration::from_millis(timeout_ms.clamp(2_000, 25_000));
     let dns_budget = total_budget.min(Duration::from_millis(2_800));
-    let addrs = resolve_probe_host_cached("www.youtube.com", dns_resolver, dns_budget).await;
+    let addrs =
+        resolve_probe_host_cached("www.youtube.com", dns_resolver, dns_budget, dns_generation).await;
     if addrs.is_empty() {
         return CustomStrategyProbeReport {
             ok: false,
@@ -671,7 +764,7 @@ async fn probe_custom_dsl_fast(
         let gv_addrs = if gv_dns_budget < Duration::from_millis(100) {
             Vec::new()
         } else {
-            resolve_probe_host_cached("redirector.googlevideo.com", dns_resolver, gv_dns_budget)
+            resolve_probe_host_cached("redirector.googlevideo.com", dns_resolver, gv_dns_budget, dns_generation)
                 .await
         };
         let phase2_budget = total_budget
@@ -1039,12 +1132,116 @@ pub(crate) fn build_full_winning_cascade(
     full
 }
 
+async fn resolve_screening_dns<Retry>(
+    cancel_rx: &mut watch::Receiver<bool>,
+    primary: impl Future<Output = Vec<SocketAddr>>,
+    control: impl Future<Output = Vec<SocketAddr>>,
+    retry_primary: impl FnOnce() -> Retry,
+) -> Option<(Vec<SocketAddr>, Vec<SocketAddr>)>
+where
+    Retry: Future<Output = Vec<SocketAddr>>,
+{
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => None,
+        resolved = async {
+            let (mut primary, control) = tokio::join!(primary, control);
+            if primary.is_empty() && !control.is_empty() {
+                primary = retry_primary().await;
+            }
+            (primary, control)
+        } => Some(resolved),
+    }
+}
+
 pub async fn run_deterministic_canary_screening(
     cfg: &ProbeConfig,
     store: &mut TripletStore,
     tls_client: Arc<ClientConfig>,
     dns_resolver: Option<&SmartDnsResolver>,
+    cancel_rx: watch::Receiver<bool>,
+) -> ScreeningResult {
+    screen_inner(cfg, store, tls_client, dns_resolver, cancel_rx, None).await
+}
+
+type PendingControl = tokio::sync::oneshot::Receiver<Vec<SocketAddr>>;
+
+async fn resolve_dpi_dns<Retry: Future<Output = Vec<SocketAddr>>>(
+    cancel_rx: &mut watch::Receiver<bool>,
+    primary: impl Future<Output = Vec<SocketAddr>>,
+    deferred: &mut Option<PendingControl>,
+    retry: impl FnOnce() -> Retry,
+) -> Option<(Vec<SocketAddr>, Vec<SocketAddr>)> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    let addresses = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return None,
+        addresses = primary => addresses,
+    };
+    if !addresses.is_empty() {
+        return Some((addresses, Vec::new()));
+    }
+    // The usual single retry requires a successful control lookup. Consume
+    // exactly the outstanding lookup, never start another one.
+    let rx = deferred.take()?;
+    resolve_screening_dns(
+        cancel_rx,
+        std::future::ready(addresses),
+        async { rx.await.unwrap_or_default() },
+        retry,
+    )
+    .await
+}
+
+// Keep both futures in the caller's task. A cache hit or a cancelled scan
+// drops the pending lookup immediately, without a detached resolver task.
+async fn drive_control_dns<T, F: Future<Output = T>>(
+    lookup: impl Future<Output = Vec<SocketAddr>>,
+    screen: impl FnOnce(PendingControl) -> F,
+) -> T {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let work = screen(rx);
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => result,
+        addresses = lookup => {
+            let _ = tx.send(addresses);
+            work.await
+        }
+    }
+}
+
+pub(super) async fn screen_for_session(
+    cfg: &ProbeConfig,
+    store: &mut TripletStore,
+    tls_client: Arc<ClientConfig>,
+    dns_resolver: Option<&SmartDnsResolver>,
+    cancel_rx: watch::Receiver<bool>,
+    overlap: bool,
+) -> ScreeningResult {
+    if overlap {
+        let control = resolve_target_addrs(&cfg.control_target, dns_resolver, Duration::from_millis(1_500));
+        drive_control_dns(control, |rx| {
+            screen_inner(cfg, store, tls_client, dns_resolver, cancel_rx, Some(rx))
+        }).await
+    } else {
+        run_deterministic_canary_screening(cfg, store, tls_client, dns_resolver, cancel_rx).await
+    }
+}
+
+async fn screen_inner(
+    cfg: &ProbeConfig,
+    store: &mut TripletStore,
+    tls_client: Arc<ClientConfig>,
+    dns_resolver: Option<&SmartDnsResolver>,
     mut cancel_rx: watch::Receiver<bool>,
+    mut deferred: Option<PendingControl>,
 ) -> ScreeningResult {
     let start = Instant::now();
     let deadline = Duration::from_millis(cfg.hard_cap_ms.min(TOTAL_RESCUE_HARD_CAP_MS));
@@ -1052,35 +1249,34 @@ pub async fn run_deterministic_canary_screening(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
 
-    if *cancel_rx.borrow() {
-        return cancelled_result(cfg, start.elapsed().as_millis() as u64);
-    }
+    let dns_start = Instant::now();
+    let primary = resolve_target_addrs(&cfg.primary_target, dns_resolver, Duration::from_millis(3_200));
+    let retry = || resolve_target_addrs(&cfg.primary_target, dns_resolver, Duration::from_millis(1_500));
+    let resolved = if deferred.is_some() {
+        resolve_dpi_dns(&mut cancel_rx, primary, &mut deferred, retry).await
+    } else {
+        resolve_screening_dns(
+            &mut cancel_rx,
+            primary,
+            resolve_target_addrs(&cfg.control_target, dns_resolver, Duration::from_millis(1_500)),
+            retry,
+        ).await
+    };
+    let Some((primary_addrs, control_addrs)) = resolved else {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        emit_log(0, &format!("autopilot: cancelled during DNS elapsed={elapsed_ms}ms"));
+        return cancelled_result(cfg, elapsed_ms);
+    };
 
-    // Resolve target addresses via protected DoH (:443) before falling back to system DNS
-    let mut primary_addrs =
-        resolve_target_addrs(&cfg.primary_target, dns_resolver, Duration::from_millis(3_200)).await;
-    let control_addrs =
-        resolve_target_addrs(&cfg.control_target, dns_resolver, Duration::from_millis(1_500)).await;
-    if primary_addrs.is_empty() && !control_addrs.is_empty() && !*cancel_rx.borrow() {
-        primary_addrs =
-            resolve_target_addrs(&cfg.primary_target, dns_resolver, Duration::from_millis(1_500)).await;
-    }
-
-    let ips_preview: Vec<String> = primary_addrs
-        .iter()
-        .take(4)
-        .map(|a| a.ip().to_string())
-        .collect();
     emit_log(
         0,
         &format!(
-            "autopilot: start net={} isp={} mobile={} primary_ips={} ips=[{}] control_ips={}",
-            cfg.network_key,
-            cfg.isp_asn,
+            "autopilot: start transport={} mobile={} primary_ips={} control_ips={} dns_elapsed={}ms",
+            crate::quality_scope::public_tag(&cfg.isp_asn),
             cfg.is_mobile,
             primary_addrs.len(),
-            ips_preview.join(","),
-            control_addrs.len()
+            if deferred.is_some() { "deferred".to_owned() } else { control_addrs.len().to_string() },
+            dns_start.elapsed().as_millis(),
         ),
     );
 
@@ -1093,15 +1289,15 @@ pub async fn run_deterministic_canary_screening(
     }
 
     if primary_addrs.is_empty() && control_addrs.is_empty() {
-        emit_log(2, "autopilot: offline (no resolved primary/control IPs)");
+        emit_log(2, "autopilot: dns_failed (no resolved primary/control IPs)");
         let fallback_cascade = cfg.preferred_preset.build_cascade();
         let fallback_dsl = vela_dpi::format_cascade_as_dsl(&fallback_cascade);
         return ScreeningResult {
-            diagnosis: NetworkDiagnosis::Offline,
+            diagnosis: NetworkDiagnosis::DnsFailed,
             winning_preset: cfg.preferred_preset,
             winning_cascade: fallback_cascade,
             synthesized_args: fallback_dsl,
-            tspu_profile: "offline".to_owned(),
+            tspu_profile: "dns_failed".to_owned(),
             score_bps: 0,
             handshake_ms: 0,
             probe_rx_bytes: 0,
@@ -1112,14 +1308,15 @@ pub async fn run_deterministic_canary_screening(
         };
     }
 
+    let mut evidence = FailureEvidence::default();
+    let mut pending_cache_miss = None;
     // 1. Check persisted triplet cache first (~300-800 ms verified fast-path) unless `force_rescan`
     if !cfg.force_rescan
         && let Some(cached) = store.lookup(&cfg.network_key, &cfg.isp_asn)
         && (!primary_addrs.is_empty() || cached.verified_yt_proxy_v4.is_some())
         && start.elapsed() + Duration::from_millis(CACHE_FASTPATH_TIMEOUT_MS) <= deadline
     {
-        let cached_groups =
-            build_full_winning_cascade(cached.preset, vec![cached.genome.clone()]);
+        let cached_groups = cached.restored_cascade();
         let runtime_cfg = DpiRuntimeConfig::with_custom_groups(
             cached.preset,
             cfg.is_mobile,
@@ -1146,20 +1343,46 @@ pub async fn run_deterministic_canary_screening(
         };
 
         if let Some(out) = outcome {
-            if out.success {
-                let score = compute_strategy_score(out.body_bytes, out.total_ms, out.handshake_ms);
+            if *cancel_rx.borrow() {
+                return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+            }
+            const CACHE_HIT_MIN_SCORE_BPS: u64 = 16_384;
+            const CACHE_HIT_MAX_HS_MS: u32 = 2_200;
+            let score = if out.success {
+                compute_strategy_score(out.body_bytes, out.total_ms, out.handshake_ms)
+            } else {
+                0
+            };
+            let won_on_backup_ip = out.winning_addr.is_some()
+                && fastpath_addrs.first().copied() != out.winning_addr;
+            let cache_hit_healthy = out.success
+                && (won_on_backup_ip
+                    || (score >= CACHE_HIT_MIN_SCORE_BPS && out.handshake_ms <= CACHE_HIT_MAX_HS_MS));
+            if cache_hit_healthy {
+                let effective_groups = if out.winning_group_idx > 0
+                    && out.winning_group_idx < cached_groups.len()
+                {
+                    let promoted = cached_groups[out.winning_group_idx].clone();
+                    emit_log(
+                        0,
+                        &format!(
+                            "autopilot: cache hit promoted group[{}] ({}) over {}",
+                            out.winning_group_idx, promoted.label, cached.genome.label
+                        ),
+                    );
+                    build_full_winning_cascade(cached.preset, vec![promoted])
+                } else {
+                    cached_groups
+                };
+                let win_label = effective_groups[0].label.clone();
                 emit_log(
                     0,
                     &format!(
-                        "autopilot: cache hit label={} rx={}B hs={}ms bps={score} yt_proxy={:?}",
-                        cached.genome.label, out.body_bytes, out.handshake_ms, cached.verified_yt_proxy_v4
+                        "autopilot: cache hit label={win_label} rx={}B hs={}ms bps={score} yt_proxy={:?}",
+                        out.body_bytes, out.handshake_ms, cached.verified_yt_proxy_v4
                     ),
                 );
-                let cached_dsl = if !cached.synthesized_dsl.is_empty() {
-                    cached.synthesized_dsl.clone()
-                } else {
-                    vela_dpi::format_cascade_as_dsl(&cached_groups)
-                };
+                let cached_dsl = vela_dpi::format_cascade_as_dsl(&effective_groups);
                 let cached_profile = if !cached.tspu_signature.is_empty() {
                     cached.tspu_signature.clone()
                 } else {
@@ -1169,19 +1392,21 @@ pub async fn run_deterministic_canary_screening(
                     network_key: cfg.network_key.clone(),
                     isp_asn: cfg.isp_asn.clone(),
                     preset: cached.preset,
-                    genome: cached_groups[0].clone(),
+                    genome: effective_groups[0].clone(),
                     score_bps: score,
                     handshake_ms: out.handshake_ms,
                     updated_epoch_ms: epoch_ms,
+                    quality: Default::default(),
                     consecutive_failures: 0,
                     verified_yt_proxy_v4: cached.verified_yt_proxy_v4,
                     synthesized_dsl: cached_dsl.clone(),
+                    backups: Some(effective_groups[1..].to_vec()),
                     tspu_signature: cached_profile.clone(),
                 });
                 return ScreeningResult {
                     diagnosis: NetworkDiagnosis::DpiBypassActive,
                     winning_preset: cached.preset,
-                    winning_cascade: cached_groups,
+                    winning_cascade: effective_groups,
                     synthesized_args: cached_dsl,
                     tspu_profile: cached_profile,
                     score_bps: score,
@@ -1193,14 +1418,24 @@ pub async fn run_deterministic_canary_screening(
                     verified_youtube_proxy_v4: cached.verified_yt_proxy_v4,
                 };
             } else {
+                let reason = if out.success { "degraded_cache_hit" } else { out.error };
                 emit_log(
                     1,
                     &format!(
-                        "autopilot: cache miss label={} http={} rx={}B ms={} err={}",
-                        cached.genome.label, out.http_status, out.body_bytes, out.total_ms, out.error
+                        "autopilot: cache miss label={} http={} rx={}B hs={}ms bps={score} ms={} err={reason}",
+                        cached.genome.label, out.http_status, out.body_bytes, out.handshake_ms, out.total_ms
                     ),
                 );
-                store.record_failure(&cached.network_key, &cached.isp_asn, &cached.genome.label);
+                // A short complete page or server outage does not disprove a cached strategy.
+                if out.inconclusive_http() {
+                    evidence.observe(&out, cfg.primary_target.min_body_bytes);
+                } else if out.failed_transfer()
+                    && store.lookup_exact(&cfg.network_key, &cfg.isp_asn).is_some()
+                {
+                    // A suggestion borrowed from another network must never
+                    // penalize that network or an unrelated local entry.
+                    pending_cache_miss = Some(cached.genome.label);
+                }
             }
         } else {
             emit_log(
@@ -1211,11 +1446,19 @@ pub async fn run_deterministic_canary_screening(
         }
     }
 
+    // Commit only after another candidate transferred enough data or an
+    // independent HTTPS control succeeded. A later success resets this streak.
+    let confirm_cache_miss = |store: &mut TripletStore| {
+        if let Some(label) = &pending_cache_miss {
+            store.record_failure(&cfg.network_key, &cfg.isp_asn, label);
+            emit_log(1, &format!("autopilot: confirmed cache miss label={label}"));
+        }
+    };
+
     // 2. Bounded parallel canary wave across curated DPI cascades + concurrent ICMP TTL probe
     let candidates = curated_candidate_cascades(cfg.preferred_preset, cfg.is_mobile);
     let mut best_win: Option<(ProbeCandidate, ProbeOutcome, u64, u64)> = None;
     let mut all_observations: Vec<(ProbeCandidate, ProbeOutcome, u64, u64)> = Vec::new();
-    let mut best_rx_bytes: usize = 0;
 
     let mut ttl_probe_task = primary_addrs.first().map(|addr| {
         let ip = addr.ip();
@@ -1233,6 +1476,9 @@ pub async fn run_deterministic_canary_screening(
     if !primary_addrs.is_empty() {
         let mut global_idx = 0usize;
         for wave in candidates.chunks(WAVE_CONCURRENCY) {
+            if evidence.inconclusive_status == Some(429) {
+                break;
+            }
             if *cancel_rx.borrow() {
                 emit_log(
                     0,
@@ -1362,7 +1608,7 @@ pub async fn run_deterministic_canary_screening(
                                 lbl, out.success, out.pq_tls_ok, out.http_status, out.body_bytes, out.init_rx_bytes, out.pump_rx_bytes, out.total_ms, out.error, hex_suffix
                             ),
                         );
-                        best_rx_bytes = best_rx_bytes.max(out.body_bytes);
+                        evidence.observe(&out, cfg.primary_target.min_body_bytes);
                         if out.success {
                             let score =
                                 compute_strategy_score(out.body_bytes, out.total_ms, out.handshake_ms);
@@ -1386,9 +1632,18 @@ pub async fn run_deterministic_canary_screening(
                             if replace {
                                 best_win = Some((cand.clone(), out.clone(), score, rank_score));
                             }
+                            let is_flowseal_clean = cand
+                                .groups
+                                .first()
+                                .is_some_and(|g| g.split_mode == SplitMode::FlowsealMultiRecSplit);
                             all_observations.push((cand, out.clone(), score, rank_score));
                             if out.pq_tls_ok && grace_deadline.is_none() {
-                                grace_deadline = Some(Instant::now() + Duration::from_millis(450));
+                                let grace_ms = if cfg.is_mobile && is_flowseal_clean {
+                                    850
+                                } else {
+                                    450
+                                };
+                                grace_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
                             }
                         } else {
                             all_observations.push((cand, out, 0, 0));
@@ -1417,19 +1672,27 @@ pub async fn run_deterministic_canary_screening(
         None => None,
     };
 
+    if *cancel_rx.borrow() {
+        emit_log(
+            0,
+            &format!("autopilot: cancelled elapsed={}ms", start.elapsed().as_millis()),
+        );
+        return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+    }
     if let Some((winner, out, score, _rank)) = best_win {
-        let (win_preset, full_cascade, synthesized_args, tspu_profile) =
+        let (win_preset, full_cascade, synthesized_args, tspu_profile, score, hs, rx) =
             if let Some(synth) = crate::synthesizer::analyze_and_synthesize(
                 &all_observations,
                 measured_in_ttl,
                 winner.preset,
                 cfg.is_mobile,
             ) {
-                (synth.preset, synth.cascade, synth.dsl_args, synth.tspu_profile)
+                (synth.preset, synth.cascade, synth.dsl_args, synth.tspu_profile,
+                 synth.score_bps, synth.handshake_ms, synth.probe_rx_bytes)
             } else {
                 let c = build_full_winning_cascade(winner.preset, winner.groups);
                 let dsl = vela_dpi::format_cascade_as_dsl(&c);
-                (winner.preset, c, dsl, "direct_win".to_owned())
+                (winner.preset, c, dsl, "direct_win".to_owned(), score, out.handshake_ms, out.body_bytes)
             };
         emit_log(
             0,
@@ -1438,18 +1701,21 @@ pub async fn run_deterministic_canary_screening(
                 full_cascade[0].label,
                 win_preset.as_str(),
                 full_cascade.len(),
-                out.body_bytes,
-                out.handshake_ms
+                rx,
+                hs
             ),
         );
+        confirm_cache_miss(store);
         store.record_success(StrategyTripletRecord {
             network_key: cfg.network_key.clone(),
             isp_asn: cfg.isp_asn.clone(),
             preset: win_preset,
             genome: full_cascade[0].clone(),
+            backups: Some(full_cascade[1..].to_vec()),
             score_bps: score,
-            handshake_ms: out.handshake_ms,
+            handshake_ms: hs,
             updated_epoch_ms: epoch_ms,
+            quality: Default::default(),
             consecutive_failures: 0,
             verified_yt_proxy_v4: None,
             synthesized_dsl: synthesized_args.clone(),
@@ -1462,8 +1728,8 @@ pub async fn run_deterministic_canary_screening(
             synthesized_args,
             tspu_profile,
             score_bps: score,
-            handshake_ms: out.handshake_ms,
-            probe_rx_bytes: out.body_bytes,
+            handshake_ms: hs,
+            probe_rx_bytes: rx,
             recommend_warp: false,
             from_cache: false,
             elapsed_ms: start.elapsed().as_millis() as u64,
@@ -1471,20 +1737,27 @@ pub async fn run_deterministic_canary_screening(
         };
     }
 
-    if *cancel_rx.borrow() {
-        emit_log(
-            0,
-            &format!("autopilot: cancelled elapsed={}ms", start.elapsed().as_millis()),
-        );
-        return cancelled_result(cfg, start.elapsed().as_millis() as u64);
-    }
-
     // 3. All direct DPI strategies failed: verify domestic control before Smart-DNS rescue / diagnosis
-    let control_ok = if !control_addrs.is_empty() && start.elapsed() < deadline {
-        let ctrl_budget = deadline
-            .saturating_sub(start.elapsed())
-            .min(Duration::from_millis(CONTROL_TIMEOUT_MS));
-        probe_control_https_once(
+    let control_addrs = if let Some(rx) = deferred {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return cancelled_result(cfg, start.elapsed().as_millis() as u64),
+            addresses = rx => addresses.unwrap_or_default(),
+        }
+    } else {
+        control_addrs
+    };
+    let ctrl_budget = deadline
+        .saturating_sub(start.elapsed())
+        .min(Duration::from_millis(CONTROL_TIMEOUT_MS));
+    let control = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            emit_log(0, &format!("autopilot: cancelled during control HTTPS elapsed={elapsed_ms}ms"));
+            return cancelled_result(cfg, elapsed_ms);
+        }
+        result = check_control_https(
             &control_addrs,
             &cfg.control_target.host,
             &cfg.control_target.path,
@@ -1492,19 +1765,22 @@ pub async fn run_deterministic_canary_screening(
             cfg.is_mobile,
             Arc::clone(&tls_client),
             ctrl_budget,
-        )
-        .await
-    } else {
-        false
+        ) => result,
     };
+    let control_ok = control == ControlCheck::Verified;
 
     // 3b. YouTube Smart-DNS SNI-Proxy Rescue if direct paths failed and network is online (`control_ok`)
     if control_ok
+        && evidence.inconclusive_status.is_none()
         && let Some(resolver) = dns_resolver
         && start.elapsed() + Duration::from_millis(6_000) <= deadline
         && !*cancel_rx.borrow()
     {
-        let proxies = resolver.discover_youtube_sni_proxies(cfg.is_mobile).await;
+        // Keep the nested DNS transports out of the main screening future.
+        let discovery = Box::pin(resolver.discover_youtube_sni_proxies(cfg.is_mobile));
+        let Some(proxies) = await_proxy_step(&mut cancel_rx, discovery).await else {
+            return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+        };
         let preview: Vec<String> = proxies
             .iter()
             .map(|(h, ip)| format!("{h}={ip}"))
@@ -1523,6 +1799,9 @@ pub async fn run_deterministic_canary_screening(
                 .min(Duration::from_millis(4_200));
             let mut proxy_handles = AbortHandlesOnDrop(Vec::new());
             for (provider, proxy_ip) in proxies.into_iter().take(3) {
+                if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
+                    return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+                }
                 let host = cfg.primary_target.host.clone();
                 let path = cfg.primary_target.path.clone();
                 let min_bytes = cfg.primary_target.min_body_bytes;
@@ -1545,28 +1824,26 @@ pub async fn run_deterministic_canary_screening(
                 }));
             }
             let mut proxy_win: Option<(String, Ipv4Addr, ProbeOutcome, u64)> = None;
-            let handles = std::mem::take(&mut proxy_handles.0);
-            let mut remaining_guard = AbortHandlesOnDrop(handles);
-            while !remaining_guard.0.is_empty() {
-                if *cancel_rx.borrow() {
-                    return cancelled_result(cfg, start.elapsed().as_millis() as u64);
-                }
-                let h = remaining_guard.0.remove(0);
-                if let Ok((provider, proxy_ip, out)) = h.await {
-                    best_rx_bytes = best_rx_bytes.max(out.body_bytes);
-                    if out.success {
-                        let score =
-                            compute_strategy_score(out.body_bytes, out.total_ms, out.handshake_ms);
-                        if proxy_win
-                            .as_ref()
-                            .is_none_or(|(_, _, _, prev_score)| score > *prev_score)
-                        {
-                            proxy_win = Some((provider, proxy_ip, out, score));
-                        }
+            let Some(results) = await_proxy_step(&mut cancel_rx, proxy_handles.collect()).await else {
+                return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+            };
+            for (provider, proxy_ip, out) in results {
+                evidence.observe(&out, cfg.primary_target.min_body_bytes);
+                if out.success {
+                    let score =
+                        compute_strategy_score(out.body_bytes, out.total_ms, out.handshake_ms);
+                    if proxy_win
+                        .as_ref()
+                        .is_none_or(|(_, _, _, prev_score)| score > *prev_score)
+                    {
+                        proxy_win = Some((provider, proxy_ip, out, score));
                     }
                 }
             }
             if let Some((provider, proxy_ip, out, score)) = proxy_win {
+                if *cancel_rx.borrow() {
+                    return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+                }
                 emit_log(
                     0,
                     &format!(
@@ -1582,14 +1859,17 @@ pub async fn run_deterministic_canary_screening(
                 let win_cascade = win_preset.build_cascade();
                 let win_dsl = vela_dpi::format_cascade_as_dsl(&win_cascade);
                 let win_sig = "smartdns_proxy".to_owned();
+                confirm_cache_miss(store);
                 store.record_success(StrategyTripletRecord {
                     network_key: cfg.network_key.clone(),
                     isp_asn: cfg.isp_asn.clone(),
                     preset: win_preset,
                     genome: win_cascade[0].clone(),
+                    backups: Some(win_cascade[1..].to_vec()),
                     score_bps: score,
                     handshake_ms: out.handshake_ms,
                     updated_epoch_ms: epoch_ms,
+                    quality: Default::default(),
                     consecutive_failures: 0,
                     verified_yt_proxy_v4: Some(proxy_ip),
                     synthesized_dsl: win_dsl.clone(),
@@ -1613,24 +1893,26 @@ pub async fn run_deterministic_canary_screening(
         }
     }
 
-    let (diagnosis, recommend_warp) = if !control_ok && best_rx_bytes == 0 {
-        (NetworkDiagnosis::Offline, false)
-    } else if best_rx_bytes >= 8 * 1024 && best_rx_bytes < cfg.primary_target.min_body_bytes {
-        (NetworkDiagnosis::TspuThrottled16Kb, true)
-    } else if control_ok && primary_addrs.is_empty() {
-        (NetworkDiagnosis::RegionalWhitelist, true)
-    } else {
-        (NetworkDiagnosis::TspuHardBlock, true)
-    };
+    if *cancel_rx.borrow() {
+        return cancelled_result(cfg, start.elapsed().as_millis() as u64);
+    }
+    if control_ok && !primary_addrs.is_empty() && evidence.inconclusive_status.is_none() {
+        confirm_cache_miss(store);
+    }
+    let (diagnosis, recommend_warp) =
+        diagnose_failed_screening(primary_addrs.is_empty(), control, &evidence);
+    let control_attempted = control.attempted();
+    let best_rx_bytes = evidence.best_rx_bytes;
 
     emit_log(
         2,
         &format!(
-            "autopilot: no DPI winner -> diag={} control_ok={} best_rx={}B recommend_warp={recommend_warp} elapsed={}ms",
+            "autopilot: no DPI winner -> diag={} control_ok={} control_attempted={control_attempted} best_rx={}B recommend_warp={recommend_warp} elapsed={}ms control={control:?} inconclusive_http={:?}",
             diagnosis.as_str(),
             control_ok,
             best_rx_bytes,
-            start.elapsed().as_millis()
+            start.elapsed().as_millis(),
+            evidence.inconclusive_status
         ),
     );
 
@@ -1691,7 +1973,36 @@ impl<T> Drop for AbortOnDropHandle<T> {
     }
 }
 
+// The coordinator owns the sender for the lifetime of a scan. A closed
+// channel cancels the operation just like the other screening phases.
+async fn await_proxy_step<T>(
+    cancel_rx: &mut watch::Receiver<bool>,
+    step: impl Future<Output = T>,
+) -> Option<T> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => None,
+        value = step => Some(value),
+    }
+}
+
 struct AbortHandlesOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortHandlesOnDrop<T> {
+    async fn collect(mut self) -> Vec<T> {
+        let mut results = Vec::with_capacity(self.0.len());
+        // Keep even the currently awaited task inside the abort guard.
+        for handle in &mut self.0 {
+            if let Ok(result) = handle.await {
+                results.push(result);
+            }
+        }
+        results
+    }
+}
 
 impl<T> Drop for AbortHandlesOnDrop<T> {
     fn drop(&mut self) {
@@ -1711,26 +2022,55 @@ pub async fn probe_control_https_once(
     tls_client: Arc<ClientConfig>,
     timeout_budget: Duration,
 ) -> bool {
-    let t0 = Instant::now();
+    check_control_https(
+        target_addrs, host, path, min_body_bytes, is_mobile, tls_client, timeout_budget,
+    ).await == ControlCheck::Verified
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlCheck {
+    MissingDns,
+    Skipped,
+    NoRoute,
+    Inconclusive,
+    Verified,
+}
+
+impl ControlCheck {
+    fn attempted(self) -> bool {
+        !matches!(self, Self::MissingDns | Self::Skipped)
+    }
+}
+
+// Both attempts live inside the screening future. Returning a winner or cancelling
+// the scan drops the other socket immediately, including during TLS negotiation.
+async fn check_control_https(
+    target_addrs: &[SocketAddr],
+    host: &str,
+    path: &str,
+    min_body_bytes: usize,
+    is_mobile: bool,
+    tls_client: Arc<ClientConfig>,
+    timeout_budget: Duration,
+) -> ControlCheck {
+    let Some(&first) = target_addrs.first() else {
+        return ControlCheck::MissingDns;
+    };
+    if timeout_budget < Duration::from_millis(250) {
+        return ControlCheck::Skipped;
+    }
     let Ok(server_name) = ServerName::try_from(host.to_owned()) else {
-        return false;
+        return ControlCheck::Skipped;
     };
     let clean_path = if path.starts_with('/') { path } else { "/" };
     let connector = TlsConnector::from(tls_client);
-    let mut last_status = 0u16;
-    let mut last_rx = 0usize;
-    let mut last_err = "no_addrs";
-
-    for &addr in target_addrs.iter().take(2) {
-        let rem = timeout_budget.saturating_sub(t0.elapsed());
-        if rem < Duration::from_millis(250) {
-            last_err = "timeout";
-            break;
-        }
-        let attempt = tokio::time::timeout(rem, async {
+    let deadline = tokio::time::Instant::now() + timeout_budget;
+    let attempt = async |addr: SocketAddr, slot: u8| {
+        let start = Instant::now();
+        let result = tokio::time::timeout_at(deadline, async {
             let tcp = connect_protected_tcp(
                 addr,
-                rem.min(Duration::from_millis(1_800)),
+                Duration::from_millis(1_800),
                 ConnectedSocketOptions {
                     is_mobile,
                     apply_window_clamp_443: false,
@@ -1740,18 +2080,22 @@ pub async fn probe_control_https_once(
                 },
             )
             .await
-            .map_err(|_| (0u16, 0usize, "tcp_connect"))?;
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::NotConnected => "no_route",
+                std::io::ErrorKind::TimedOut => "connect_timeout",
+                _ => "tcp_connect",
+            })?;
             let mut tls = connector
                 .connect(server_name.clone(), tcp)
                 .await
-                .map_err(|_| (0u16, 0usize, "tls_handshake"))?;
+                .map_err(|_| "tls_handshake")?;
             let req = format!(
                 "GET {clean_path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: VelaMirel/1.0\r\n\r\n"
             );
             tls.write_all(req.as_bytes())
                 .await
-                .map_err(|_| (0u16, 0usize, "http_write"))?;
-            tls.flush().await.map_err(|_| (0u16, 0usize, "http_flush"))?;
+                .map_err(|_| "http_write")?;
+            tls.flush().await.map_err(|_| "http_flush")?;
 
             let mut raw = Vec::with_capacity(2048);
             let mut buf = [0u8; 4096];
@@ -1769,7 +2113,7 @@ pub async fn probe_control_https_once(
                         status = parse_http_status(&raw[..hdr_end]);
                         body_len = body_len.saturating_add(raw.len().saturating_sub(hdr_end));
                     } else if raw.len() > 16 * 1024 {
-                        return Err((0u16, 0usize, "hdr_overflow"));
+                        return Err("hdr_overflow");
                     }
                 } else {
                     body_len = body_len.saturating_add(n);
@@ -1779,48 +2123,63 @@ pub async fn probe_control_https_once(
                 }
             }
             if !header_done {
-                return Err((0u16, 0usize, "no_http_header"));
+                return Err("no_http_header");
             }
-            Ok::<(u16, usize), (u16, usize, &'static str)>((status, body_len))
-        })
-        .await;
+            Ok::<_, &'static str>((status, body_len))
+        }).await;
+        let (verdict, status, body_len, err) = match result {
+            Ok(Ok((status, bytes))) if (200..400).contains(&status) && bytes >= min_body_bytes =>
+                (ControlCheck::Verified, status, bytes, ""),
+            Ok(Ok((status, bytes))) =>
+                (ControlCheck::Inconclusive, status, bytes, "http_status_or_short_body"),
+            Ok(Err("no_route")) => (ControlCheck::NoRoute, 0, 0, "no_route"),
+            Ok(Err(err)) => (ControlCheck::Inconclusive, 0, 0, err),
+            Err(_) => (ControlCheck::Inconclusive, 0, 0, "timeout"),
+        };
+        let ok = verdict == ControlCheck::Verified;
+        emit_log(if ok { 0 } else { 1 }, &format!(
+            "autopilot: control host={host} ok={ok} http={status} rx={body_len}B ms={} err={err} slot={slot} ipv6={}",
+            start.elapsed().as_millis(), addr.is_ipv6(),
+        ));
+        verdict
+    };
 
-        match attempt {
-            Ok(Ok((status, body_len))) => {
-                last_status = status;
-                last_rx = body_len;
-                let ok = (200..400).contains(&status) && body_len >= min_body_bytes;
-                if ok {
-                    emit_log(
-                        0,
-                        &format!(
-                            "autopilot: control host={host} ok=true http={status} rx={body_len}B ms={} err=",
-                            t0.elapsed().as_millis()
-                        ),
-                    );
-                    return true;
-                }
-                last_err = "http_status_or_short_body";
-            }
-            Ok(Err((status, body_len, err))) => {
-                last_status = status;
-                last_rx = body_len;
-                last_err = err;
-            }
-            Err(_) => {
-                last_err = "timeout";
-            }
-        }
+    let primary = attempt(first, 1);
+    let Some(&second) = target_addrs.iter().find(|&&addr| addr != first) else {
+        return primary.await;
+    };
+    tokio::pin!(primary);
+    let delay = Duration::from_millis(350).min(timeout_budget / 3);
+    let first_result = tokio::select! {
+        biased;
+        result = &mut primary => Some(result),
+        _ = tokio::time::sleep(delay) => None,
+    };
+    if first_result == Some(ControlCheck::Verified) || tokio::time::Instant::now() >= deadline {
+        return first_result.unwrap_or(ControlCheck::Inconclusive);
     }
 
-    emit_log(
-        1,
-        &format!(
-            "autopilot: control host={host} ok=false http={last_status} rx={last_rx}B ms={} err={last_err}",
-            t0.elapsed().as_millis()
-        ),
-    );
-    false
+    let backup = attempt(second, 2);
+    tokio::pin!(backup);
+    let (a, b) = if let Some(result) = first_result {
+        (result, backup.await)
+    } else {
+        tokio::select! {
+            result = &mut primary => {
+                if result == ControlCheck::Verified { return result; }
+                (result, backup.await)
+            }
+            result = &mut backup => {
+                if result == ControlCheck::Verified { return result; }
+                (primary.await, result)
+            }
+        }
+    };
+    match (a, b) {
+        (ControlCheck::Verified, _) | (_, ControlCheck::Verified) => ControlCheck::Verified,
+        (ControlCheck::NoRoute, ControlCheck::NoRoute) => ControlCheck::NoRoute,
+        _ => ControlCheck::Inconclusive,
+    }
 }
 
 /// Executes a single genuine TLS 1.3/1.2 + HTTP Range probe driven through `vela_dpi::establish_desynced_upstream`.
@@ -1863,6 +2222,7 @@ pub async fn probe_tls_range_once(
                 success: false,
                 pq_tls_ok: false,
                 winning_addr: None,
+                winning_group_idx: 0,
                 http_status: progress.http_status.load(Ordering::Relaxed),
                 body_bytes: progress.body_bytes.load(Ordering::Relaxed),
                 handshake_ms: if hs > 0 {
@@ -2006,6 +2366,7 @@ async fn run_probe_inner(
     };
     progress.stage.store(1, Ordering::Relaxed);
     let winning_addr = established.stream.peer_addr().ok();
+    let winning_group_idx = established.winning_group_idx;
 
     let mut pending_clamp = established.pending_window_release;
     let initial_rx_len = established.initial_server_bytes.len();
@@ -2121,57 +2482,59 @@ async fn run_probe_inner(
     }
 
     let mut raw_head = Vec::with_capacity(2048);
-    let mut header_done = false;
-    let mut http_status: u16 = 0;
-    let mut body_bytes: usize = 0;
+    let mut body: Option<BodyCounter> = None;
+    let mut http_status = 0u16;
     let mut chunk = [0u8; 8192];
 
-    loop {
-        match tls_stream.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if !header_done {
-                    raw_head.extend_from_slice(&chunk[..n]);
-                    if let Some(hdr_end) = find_header_end(&raw_head) {
-                        header_done = true;
-                        http_status = parse_http_status(&raw_head[..hdr_end]);
-                        body_bytes = body_bytes.saturating_add(raw_head.len().saturating_sub(hdr_end));
-                        progress.http_status.store(http_status, Ordering::Relaxed);
-                        progress.body_bytes.store(body_bytes, Ordering::Relaxed);
-                        progress.stage.store(3, Ordering::Relaxed);
-                    } else if raw_head.len() > 16 * 1024 {
-                        return ProbeOutcome {
-                            success: false,
-                            http_status: 0,
-                            body_bytes: 0,
-                            handshake_ms,
-                            total_ms: t0.elapsed().as_millis() as u64,
-                            error: "http_header_overflow",
-                            ..ProbeOutcome::default()
-                        };
-                    }
-                } else {
-                    body_bytes = body_bytes.saturating_add(n);
-                    progress.body_bytes.store(body_bytes, Ordering::Relaxed);
-                }
-
-                if header_done && !(200..300).contains(&http_status) {
-                    break;
-                }
-                if header_done && body_bytes >= min_body_bytes {
-                    break;
-                }
+    while let Ok(n) = tls_stream.read(&mut chunk).await {
+        if n == 0 {
+            // Only a clean TLS EOF ends close-delimited HTTP. A read error
+            // or an unfinished fixed/chunked body still means truncation.
+            if let Some(counter) = &mut body {
+                counter.on_clean_eof();
             }
-            Err(_) => break,
+            break;
+        }
+        let counter = if let Some(counter) = &mut body {
+            counter.feed(&chunk[..n]);
+            counter
+        } else {
+            raw_head.extend_from_slice(&chunk[..n]);
+            let Some(end) = find_header_end(&raw_head) else {
+                if raw_head.len() > 16 * 1024 {
+                    return err_outcome_with_progress(t0, &progress, "http_header_overflow");
+                }
+                continue;
+            };
+            http_status = parse_http_status(&raw_head[..end]);
+            progress.http_status.store(http_status, Ordering::Relaxed);
+            let counter = body.insert(BodyCounter::new(&raw_head[..end]));
+            counter.feed(&raw_head[end..]);
+            counter
+        };
+        progress.body_bytes.store(counter.bytes, Ordering::Relaxed);
+        progress.stage.store(3, Ordering::Relaxed);
+        if !(200..300).contains(&http_status)
+            || counter.invalid()
+            || counter.complete()
+            || counter.bytes >= min_body_bytes
+        {
+            break;
         }
     }
 
+    let body_bytes = body.as_ref().map_or(0, |b| b.bytes);
     let status_ok = (200..300).contains(&http_status);
-    let success = status_ok && body_bytes >= min_body_bytes;
+    let invalid = body.as_ref().is_some_and(BodyCounter::invalid);
+    let success = status_ok && !invalid && body_bytes >= min_body_bytes;
     let error = if success {
         ""
     } else if !status_ok {
         "http_non_2xx"
+    } else if invalid {
+        "invalid_http_framing"
+    } else if body.as_ref().is_some_and(BodyCounter::complete) {
+        "short_body_complete"
     } else {
         "short_body_truncated"
     };
@@ -2180,6 +2543,7 @@ async fn run_probe_inner(
         success,
         pq_tls_ok: false,
         winning_addr: if success { winning_addr } else { None },
+        winning_group_idx,
         http_status,
         body_bytes,
         handshake_ms,
@@ -2188,6 +2552,29 @@ async fn run_probe_inner(
         pump_rx_bytes: progress.pump_rx_bytes.load(Ordering::Relaxed),
         init_rx_hex: progress.init_rx_preview.lock().clone(),
         error,
+    }
+}
+
+fn diagnose_failed_screening(
+    primary_dns_missing: bool,
+    control: ControlCheck,
+    evidence: &FailureEvidence,
+) -> (NetworkDiagnosis, bool) {
+    // Missing addresses and an expired probe budget do not establish filtering.
+    if primary_dns_missing {
+        return (NetworkDiagnosis::DnsFailed, false);
+    }
+    if evidence.partial_payload {
+        return (NetworkDiagnosis::TspuThrottled16Kb, true);
+    }
+    if evidence.inconclusive_status.is_some() {
+        return (NetworkDiagnosis::CheckIncomplete, false);
+    }
+    match control {
+        ControlCheck::MissingDns => (NetworkDiagnosis::DnsFailed, false),
+        ControlCheck::NoRoute if evidence.best_rx_bytes == 0 => (NetworkDiagnosis::Offline, false),
+        ControlCheck::Verified => (NetworkDiagnosis::TspuHardBlock, true),
+        _ => (NetworkDiagnosis::CheckIncomplete, false),
     }
 }
 
@@ -2229,6 +2616,7 @@ fn err_outcome_with_progress(
         success: false,
         pq_tls_ok: false,
         winning_addr: None,
+        winning_group_idx: 0,
         http_status: progress.http_status.load(Ordering::Relaxed),
         body_bytes: progress.body_bytes.load(Ordering::Relaxed),
         handshake_ms: t0.elapsed().as_millis().min(u32::MAX as u128) as u32,
@@ -2280,13 +2668,31 @@ async fn resolve_target_addrs(
     if let Some(resolver) = dns_resolver
         && let Ok(v4s) = tokio::time::timeout(timeout, resolver.resolve_diverse_ipv4_addrs(&target.host)).await
     {
-        let addrs: Vec<SocketAddr> = v4s
+        let mut addrs: Vec<SocketAddr> = v4s
             .into_iter()
             .filter(|ip| !is_sinkhole_ip(IpAddr::V4(*ip)))
             .take(6)
             .map(|ip| SocketAddr::new(IpAddr::V4(ip), 443))
             .collect();
         if !addrs.is_empty() {
+            if target.addrs.is_empty() && target.host.eq_ignore_ascii_case("www.youtube.com") {
+                let mut clean_addrs: Vec<SocketAddr> = Vec::new();
+                let mut ru_addrs: Vec<SocketAddr> = Vec::new();
+                for sa in addrs {
+                    if matches!(sa.ip(), IpAddr::V4(v4) if vela_dns::is_ru_throttled_google_gfe_ipv4(v4)) {
+                        ru_addrs.push(sa);
+                    } else {
+                        clean_addrs.push(sa);
+                    }
+                }
+                if clean_addrs.is_empty() {
+                    for &fb in vela_dns::CLEAN_EU_GOOGLE_GFE_FALLBACK_V4.iter().take(3) {
+                        clean_addrs.push(SocketAddr::new(IpAddr::V4(fb), 443));
+                    }
+                }
+                clean_addrs.extend(ru_addrs.into_iter().take(2));
+                addrs = clean_addrs;
+            }
             return addrs;
         }
     }
@@ -2364,6 +2770,217 @@ fn is_sinkhole_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handover_cancels_pending_proxy_discovery_and_closed_channel_skips_work() {
+        let (cancel, mut rx) = watch::channel(false);
+        let (finished, reply) = tokio::sync::oneshot::channel::<()>();
+        let discovery = await_proxy_step(&mut rx, reply);
+        tokio::pin!(discovery);
+        std::future::poll_fn(|cx| {
+            assert!(discovery.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        cancel.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), discovery).await.unwrap().is_none());
+        assert!(finished.send(()).is_err());
+
+        let (sender, mut rx) = watch::channel(false);
+        assert_eq!(await_proxy_step(&mut rx, async { 1 }).await, Some(1));
+        drop(sender);
+        assert!(await_proxy_step(&mut rx, async { panic!("stale discovery started") }).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn handover_aborts_current_and_remaining_proxy_tasks() {
+        let (cancel, mut rx) = watch::channel(false);
+        let (live, mut released) = tokio::sync::mpsc::channel::<()>(1);
+        let mut probes = AbortHandlesOnDrop(Vec::new());
+        for _ in 0..3 {
+            let guard = live.clone();
+            probes.0.push(tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }));
+        }
+        drop(live);
+        let awaiting = await_proxy_step(&mut rx, probes.collect());
+        tokio::pin!(awaiting);
+        std::future::poll_fn(|cx| {
+            assert!(awaiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        cancel.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(awaiting.await.is_none());
+            assert!(released.recv().await.is_none());
+        }).await.expect("a detached proxy task survived the network switch");
+    }
+
+    #[tokio::test]
+    async fn dpi_dns_primary_does_not_wait_for_pending_control() {
+        let (_cancel, mut rx) = watch::channel(false);
+        let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+        let run = drive_control_dns(
+            async move {
+                let _guard = guard;
+                ready.send(()).unwrap();
+                std::future::pending().await
+            },
+            |control| async move {
+                let mut deferred = Some(control);
+                let (primary, _) = resolve_dpi_dns(
+                    &mut rx,
+                    async { wait.await.unwrap(); vec![addr] },
+                    &mut deferred,
+                    || async { panic!("unexpected retry") },
+                ).await.unwrap();
+                assert!(deferred.is_some());
+                primary
+            },
+        );
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), run).await.unwrap(), [addr]);
+        assert!(dropped.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dpi_dns_fallback_uses_original_control_result_and_one_retry() {
+        let (_cancel, mut rx) = watch::channel(false);
+        let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let backup: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        for control_ok in [true, false] {
+            let control = if control_ok { vec![backup] } else { Vec::new() };
+            let (primary, used) = drive_control_dns(
+                std::future::ready(control.clone()),
+                |pending| async {
+                    let mut deferred = Some(pending);
+                    let result = resolve_dpi_dns(
+                        &mut rx, std::future::ready(Vec::new()), &mut deferred,
+                        || async { assert!(control_ok); vec![addr] },
+                    ).await.unwrap();
+                    assert!(deferred.is_none());
+                    result
+                },
+            ).await;
+            assert_eq!(used, control);
+            assert_eq!(primary, if control_ok { vec![addr] } else { Vec::new() });
+        }
+    }
+
+    #[tokio::test]
+    async fn dpi_dns_handover_drops_pending_control_and_primary_or_retry() {
+        for waiting_on_primary in [true, false] {
+            let (cancel, mut rx) = watch::channel(false);
+            let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+            let result = drive_control_dns(
+                async move {
+                    let _guard = guard;
+                    cancel.send(true).unwrap();
+                    std::future::pending().await
+                },
+                |control| async move {
+                    resolve_dpi_dns(
+                        &mut rx,
+                        async {
+                            if waiting_on_primary { std::future::pending().await } else { Vec::new() }
+                        },
+                        &mut Some(control),
+                        || async { panic!("retry after cancellation") },
+                    ).await
+                },
+            );
+            assert!(tokio::time::timeout(Duration::from_secs(1), result).await.unwrap().is_none());
+            assert!(dropped.await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn handover_cancels_pending_initial_dns() {
+        let (cancel, mut rx) = watch::channel(false);
+        let result = resolve_screening_dns(
+            &mut rx,
+            std::future::pending(),
+            std::future::pending(),
+            || async { panic!("retry started before initial DNS finished") },
+        );
+        tokio::pin!(result);
+        std::future::poll_fn(|cx| {
+            assert!(result.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancel.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), result).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn handover_cancels_pending_dns_retry() {
+        let (cancel, mut rx) = watch::channel(false);
+        let started = std::cell::Cell::new(false);
+        let result = resolve_screening_dns(
+            &mut rx,
+            async { Vec::new() },
+            async { vec!["192.0.2.1:443".parse().unwrap()] },
+            || {
+                started.set(true);
+                std::future::pending()
+            },
+        );
+        tokio::pin!(result);
+        std::future::poll_fn(|cx| {
+            assert!(result.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancel.send(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), result).await.unwrap().is_none());
+        assert!(started.get());
+    }
+
+    #[tokio::test]
+    async fn late_dns_reply_cannot_repopulate_cache_after_handover() {
+        let cache = parking_lot::Mutex::new(ProbeDnsCache::default());
+        let host = "probe.example".to_owned();
+        let old_generation = cache.lock().generation;
+        let (reply, pending) = tokio::sync::oneshot::channel();
+        let old = resolve_cached_probe_dns(&cache, old_generation, host.clone(), async {
+            pending.await.unwrap()
+        });
+        tokio::pin!(old);
+        std::future::poll_fn(|cx| {
+            assert!(old.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cache.lock().clear();
+        let current_generation = cache.lock().generation;
+        let current = vec!["192.0.2.2:443".parse().unwrap()];
+        assert_eq!(
+            resolve_cached_probe_dns(&cache, current_generation, host.clone(), async {
+                current.clone()
+            })
+            .await,
+            current
+        );
+        reply.send(vec!["192.0.2.1:443".parse().unwrap()]).unwrap();
+        assert!(old.await.is_empty());
+        assert!(
+            resolve_cached_probe_dns(&cache, old_generation, host.clone(), async {
+                panic!("query from the previous network should not resolve")
+            })
+            .await
+            .is_empty()
+        );
+        assert_eq!(
+            resolve_cached_probe_dns(&cache, current_generation, host, async {
+                panic!("current DNS answer was overwritten")
+            })
+            .await,
+            current
+        );
+    }
     use ring::rand::SystemRandom;
     use ring::signature::{ED25519, Ed25519KeyPair, KeyPair};
     use rustls::DigitallySignedStruct;
@@ -2548,7 +3165,7 @@ mod tests {
         let tls_client = make_test_client_config();
         let dpi_cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, false);
 
-        // 16 KiB TSPU-cut server MUST FAIL the 24 KiB byte-level verification
+        // A complete 16 KiB page fails the 24 KiB gate without proving a cut.
         let cut_outcome = probe_tls_range_once(
             &[truncated_srv],
             "i.ytimg.com",
@@ -2561,6 +3178,8 @@ mod tests {
         .await;
         assert!(!cut_outcome.success, "16 KiB stream must fail 24 KiB gate");
         assert_eq!(cut_outcome.body_bytes, 16 * 1024);
+        assert_eq!(cut_outcome.error, "short_body_complete");
+        assert!(!cut_outcome.partial_payload(CANARY_MIN_BODY_BYTES));
 
         // Full screening against healthy 28 KiB server wins and saves into TripletStore
         let mut store = TripletStore::new();
@@ -2600,7 +3219,12 @@ mod tests {
         assert!(res1.probe_rx_bytes >= CANARY_MIN_BODY_BYTES);
         assert_eq!(store.entry_count(), 1);
 
-        // Second screening uses fast-path cache
+        // Second screening uses the fast path after a cold store reload.
+        let mut store = TripletStore::deserialize(&store.serialize());
+        let saved = store.lookup_exact(&probe_cfg.network_key, &probe_cfg.isp_asn).unwrap();
+        assert_eq!(saved.restored_cascade(), res1.winning_cascade);
+        assert_eq!(saved.score_bps, res1.score_bps);
+        assert_eq!(saved.handshake_ms, res1.handshake_ms);
         let res2 =
             run_deterministic_canary_screening(&probe_cfg, &mut store, tls_client, None, rx).await;
         assert_eq!(res2.diagnosis, NetworkDiagnosis::DpiBypassActive);
@@ -2609,7 +3233,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn control_ok_and_primary_16kb_throttle_recommends_warp_rescue() {
-        let throttled_srv = spawn_mock_tls_server(14 * 1024, false).await;
+        // Announce a full payload, then cut it off. A complete 14 KiB response
+        // is not evidence that the network interrupted a larger transfer.
+        let throttled_srv = spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 28672\r\nConnection: close\r\n\r\n",
+            14 * 1024, false,
+        ).await;
         let control_srv = spawn_mock_tls_server(512, false).await;
         let tls_client = make_test_client_config();
         let mut store = TripletStore::new();
@@ -2642,10 +3271,11 @@ mod tests {
     }
 
     async fn spawn_mock_tls_raw_response_server(
-        headers: &'static str,
+        headers: impl Into<String>,
         body_bytes: usize,
         stall_after_send: bool,
     ) -> SocketAddr {
+        let headers: Arc<str> = Arc::from(headers.into());
         let (cert, key) = make_self_signed_ed25519_cert();
         #[expect(deprecated, reason = "ring test server")]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -2664,6 +3294,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let acc = acceptor.clone();
+                let headers = Arc::clone(&headers);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acc.accept(tcp).await else {
                         return;
@@ -2684,6 +3315,153 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn control_backup_survives_stalled_first_tls() {
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = stalled.local_addr().unwrap();
+        let healthy = spawn_mock_tls_server(512, false).await;
+        let addresses = [first, first, healthy];
+        let probe = probe_control_https_once(
+            &addresses, "ya.ru", "/", 128, false, make_test_client_config(),
+            Duration::from_millis(1200),
+        );
+        let drain = async {
+            let (mut socket, _) = stalled.accept().await.unwrap();
+            let mut hello = Vec::new();
+            socket.read_to_end(&mut hello).await.unwrap();
+            assert!(!hello.is_empty());
+        };
+        let (ok, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(probe, drain)
+        }).await.expect("the unused TLS connection must close");
+        assert!(ok, "a stalled handshake must not starve the healthy address");
+    }
+
+    #[tokio::test]
+    async fn control_and_server_error_do_not_imply_16k_filtering() {
+        let unavailable = spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 14336\r\nConnection: close\r\n\r\n",
+            14 * 1024, false,
+        ).await;
+        let healthy = spawn_mock_tls_server(512, false).await;
+        let mut cfg = ProbeConfig::production_default("wifi_test", "wifi", false, DpiProfilePreset::AutoBalanced);
+        cfg.primary_target.addrs = vec![spawn_mock_tls_server(28 * 1024, false).await];
+        cfg.control_target.addrs = vec![healthy];
+        let (_tx, rx) = watch::channel(false);
+        let mut store = TripletStore::new();
+        let warm = run_deterministic_canary_screening(
+            &cfg, &mut store, make_test_client_config(), None, rx.clone(),
+        ).await;
+        assert_eq!(warm.diagnosis, NetworkDiagnosis::DpiBypassActive);
+        let saved = store.lookup_exact("wifi_test", "wifi").unwrap().clone();
+        cfg.primary_target.addrs = vec![unavailable];
+        let res = run_deterministic_canary_screening(
+            &cfg, &mut store, make_test_client_config(), None, rx,
+        ).await;
+        assert_eq!(res.diagnosis, NetworkDiagnosis::CheckIncomplete);
+        assert!(!res.recommend_warp);
+        assert_eq!(store.lookup_exact("wifi_test", "wifi"), Some(&saved));
+    }
+
+    #[tokio::test]
+    async fn control_skips_exhausted_budget_and_distinguishes_server_errors() {
+        let error = spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 0, false,
+        ).await;
+        let healthy = spawn_mock_tls_server(1024, false).await;
+        let check = async |addresses: &[SocketAddr], ms: u64| {
+            check_control_https(addresses, "ya.ru", "/", 0, true,
+                make_test_client_config(), Duration::from_millis(ms)).await
+        };
+        assert_eq!(check(&[], 1000).await, ControlCheck::MissingDns);
+        assert_eq!(check(&[healthy], 200).await, ControlCheck::Skipped);
+        assert_eq!(check(&[error], 1000).await, ControlCheck::Inconclusive);
+        assert_eq!(check(&[error, healthy], 1000).await, ControlCheck::Verified);
+    }
+
+    #[tokio::test]
+    async fn handover_drops_both_control_tls_sockets() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = ProbeConfig::production_default("cell_test", "mobile", true, DpiProfilePreset::MobileLte);
+        cfg.primary_target.host = "127.0.0.1".into();
+        cfg.control_target.addrs = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
+        let (cancel, rx) = watch::channel(false);
+        let mut store = TripletStore::new();
+        let probe = run_deterministic_canary_screening(&cfg, &mut store, make_test_client_config(), None, rx);
+        let handover = async {
+            let mut sockets = Vec::new();
+            for listener in [first, second] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_u8().await.unwrap();
+                sockets.push(socket);
+            }
+            cancel.send(true).unwrap();
+            for mut socket in sockets {
+                socket.read_to_end(&mut Vec::new()).await.unwrap();
+            }
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(probe, handover)
+        }).await.expect("both control sockets must close on handover");
+        assert_eq!(res.diagnosis, NetworkDiagnosis::Idle);
+        assert_eq!(store.entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn clean_tls_eof_completes_only_close_delimited_http() {
+        let cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, false);
+        for (headers, complete) in [
+            ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 28672\r\nConnection: close\r\n\r\n", false),
+        ] {
+            let server = spawn_mock_tls_raw_response_server(headers, 14 * 1024, false).await;
+            let out = probe_tls_range_once(
+                &[server], "www.youtube.com", "/", CANARY_MIN_BODY_BYTES, &cfg,
+                make_test_client_config(), Duration::from_secs(2),
+            ).await;
+            assert_eq!(out.body_bytes, 14 * 1024);
+            assert_eq!(out.error, if complete { "short_body_complete" } else { "short_body_truncated" });
+            assert_eq!(out.failed_transfer(), !complete);
+            assert_eq!(out.partial_payload(CANARY_MIN_BODY_BYTES), !complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_short_page_does_not_wait_for_socket_close() {
+        let server = spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\n\r\n", 12 * 1024, true,
+        ).await;
+        let cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, false);
+        let out = probe_tls_range_once(
+            &[server], "www.youtube.com", "/", CANARY_MIN_BODY_BYTES, &cfg,
+            make_test_client_config(), Duration::from_secs(1),
+        ).await;
+        assert_eq!(out.error, "short_body_complete");
+        assert!(!out.success);
+        let mut evidence = FailureEvidence::default();
+        evidence.observe(&out, CANARY_MIN_BODY_BYTES);
+        assert_eq!(diagnose_failed_screening(false, ControlCheck::Verified, &evidence),
+            (NetworkDiagnosis::CheckIncomplete, false));
+    }
+
+    #[tokio::test]
+    async fn complete_chunked_page_counts_payload_without_headers_or_trailers() {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3000\r\n{}\r\n0\r\n\r\n",
+            "x".repeat(12 * 1024),
+        );
+        let server = spawn_mock_tls_raw_response_server(wire, 0, true).await;
+        let cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, false);
+        let out = probe_tls_range_once(
+            &[server], "www.youtube.com", "/", CANARY_MIN_BODY_BYTES, &cfg,
+            make_test_client_config(), Duration::from_secs(1),
+        ).await;
+        assert_eq!(out.error, "short_body_complete");
+        assert_eq!(out.body_bytes, 12 * 1024);
+        assert!(!out.partial_payload(CANARY_MIN_BODY_BYTES));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2789,6 +3567,42 @@ mod tests {
         assert!(!res.recommend_warp);
     }
 
+    #[tokio::test]
+    async fn handover_cancels_pending_control_https_and_closes_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg =
+            ProbeConfig::production_default("wifi", "", false, DpiProfilePreset::AutoBalanced);
+        // The resolver filters loopback from hostname lookups. An explicit control fixture
+        // address bypasses that filter, leaving only the control HTTPS probe to run.
+        cfg.primary_target.host = "127.0.0.1".into();
+        cfg.control_target.addrs = vec![listener.local_addr().unwrap()];
+        let mut store = TripletStore::new();
+        let (cancel, rx) = watch::channel(false);
+        let check_socket = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut handshake = [0; 1];
+            socket.read_exact(&mut handshake).await.unwrap();
+            cancel.send(true).unwrap();
+            let mut remaining = Vec::new();
+            socket.read_to_end(&mut remaining).await.unwrap();
+        };
+        let screening = run_deterministic_canary_screening(
+            &cfg,
+            &mut store,
+            make_test_client_config(),
+            None,
+            rx,
+        );
+
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(screening, check_socket)
+        })
+        .await
+        .expect("handover must close the stalled control socket before its deadline");
+        assert_eq!(res.diagnosis, NetworkDiagnosis::Idle);
+        assert!(!res.recommend_warp);
+    }
+
     #[test]
     fn fake_winner_chameleon_builds_four_group_fake_cascade_and_mobile_preset() {
         let mobile_cands = curated_candidate_cascades(DpiProfilePreset::AutoBalanced, true);
@@ -2803,11 +3617,7 @@ mod tests {
         assert!(full.iter().all(|g| g.uses_fake()));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn force_rescan_bypasses_cached_triplet_fast_path() {
-        let healthy_srv = spawn_mock_tls_server(28 * 1024, false).await;
-        let control_srv = spawn_mock_tls_server(512, false).await;
-        let tls_client = make_test_client_config();
+    fn seeded_store() -> TripletStore {
         let mut store = TripletStore::new();
         store.record_success(StrategyTripletRecord {
             network_key: "wifi_force".into(),
@@ -2817,11 +3627,86 @@ mod tests {
             score_bps: 1_000_000,
             handshake_ms: 50,
             updated_epoch_ms: 1_000,
+            quality: Default::default(),
             consecutive_failures: 0,
             verified_yt_proxy_v4: None,
             synthesized_dsl: String::new(),
+            backups: None,
             tspu_signature: String::new(),
         });
+        store
+    }
+
+    #[test]
+    fn ambiguous_responses_and_local_errors_are_not_transfer_failures() {
+        for error in ["short_body_complete", "invalid_http_framing", "http_non_2xx",
+            "bridge_write_failed", "desync_connect_failed", "invalid_sni"] {
+            assert!(!ProbeOutcome { error, ..Default::default() }.failed_transfer());
+        }
+        assert!(ProbeOutcome { error: "conn_reset", ..Default::default() }.failed_transfer());
+        assert!(!ProbeOutcome {
+            error: "timeout_body_16kb", http_status: 503, ..Default::default()
+        }.failed_transfer());
+    }
+
+    #[tokio::test]
+    async fn cached_transfer_cut_needs_confirmed_connectivity_before_penalty() {
+        let mut cfg = ProbeConfig::production_default("wifi_force", "AS12389", false, DpiProfilePreset::AutoBalanced);
+        cfg.primary_target.addrs = vec![spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 28672\r\n\r\n", 14 * 1024, false,
+        ).await];
+        cfg.control_target.addrs = vec![spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", 0, false,
+        ).await];
+        let mut store = seeded_store();
+        let before = store.serialize();
+        let (_tx, rx) = watch::channel(false);
+        let first = run_deterministic_canary_screening(
+            &cfg, &mut store, make_test_client_config(), None, rx.clone(),
+        ).await;
+        assert_eq!(first.probe_rx_bytes, 14 * 1024);
+        assert_eq!(store.serialize(), before);
+
+        cfg.control_target.addrs = vec![spawn_mock_tls_server(512, false).await];
+        let second = run_deterministic_canary_screening(
+            &cfg, &mut store, make_test_client_config(), None, rx,
+        ).await;
+        assert_eq!(second.diagnosis, NetworkDiagnosis::TspuThrottled16Kb);
+        assert_eq!(store.lookup_exact("wifi_force", "AS12389").unwrap().consecutive_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn handover_during_control_discards_pending_cache_miss() {
+        let mut cfg = ProbeConfig::production_default("wifi_force", "AS12389", false, DpiProfilePreset::AutoBalanced);
+        cfg.primary_target.addrs = vec![spawn_mock_tls_raw_response_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 28672\r\n\r\n", 14 * 1024, false,
+        ).await];
+        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.control_target.addrs = vec![control.local_addr().unwrap()];
+        let mut store = seeded_store();
+        let before = store.serialize();
+        let (cancel, rx) = watch::channel(false);
+        let handover = async {
+            let (mut stream, _) = control.accept().await.unwrap();
+            stream.read_u8().await.unwrap();
+            cancel.send(true).unwrap();
+        };
+        let screening = run_deterministic_canary_screening(
+            &cfg, &mut store, make_test_client_config(), None, rx,
+        );
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(screening, handover)
+        }).await.expect("screening should reach the control");
+        assert_eq!(res.diagnosis, NetworkDiagnosis::Idle);
+        assert_eq!(store.serialize(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn force_rescan_bypasses_cached_triplet_fast_path() {
+        let healthy_srv = spawn_mock_tls_server(28 * 1024, false).await;
+        let control_srv = spawn_mock_tls_server(512, false).await;
+        let tls_client = make_test_client_config();
+        let mut store = seeded_store();
         let (_tx, rx) = watch::channel(false);
         let mut cfg = ProbeConfig::production_default("wifi_force", "AS12389", false, DpiProfilePreset::AutoBalanced);
         cfg.force_rescan = true;
@@ -2833,6 +3718,21 @@ mod tests {
         assert!(!res.from_cache);
         assert!(!res.synthesized_args.is_empty());
         assert!(vela_dpi::parse_byedpi_strategy(&res.synthesized_args).is_ok());
+    }
+
+    #[test]
+    fn missing_dns_or_unrun_control_never_implies_whitelist_or_offline() {
+        use NetworkDiagnosis::*;
+        let evidence = FailureEvidence::default();
+        for control in [ControlCheck::Verified, ControlCheck::NoRoute, ControlCheck::Skipped] {
+            assert_eq!(diagnose_failed_screening(true, control, &evidence), (DnsFailed, false));
+        }
+        let classify = |control| diagnose_failed_screening(false, control, &evidence);
+        assert_eq!(classify(ControlCheck::MissingDns), (DnsFailed, false));
+        assert_eq!(classify(ControlCheck::Skipped), (CheckIncomplete, false));
+        assert_eq!(classify(ControlCheck::Inconclusive), (CheckIncomplete, false));
+        assert_eq!(classify(ControlCheck::NoRoute), (Offline, false));
+        assert_eq!(classify(ControlCheck::Verified), (TspuHardBlock, true));
     }
 
     #[test]

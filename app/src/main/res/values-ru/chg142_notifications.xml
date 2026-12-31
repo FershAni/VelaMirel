@@ -1,0 +1,15 @@
+<resources>
+    <string name="notice_vpn_running">VPN запущен · %1$s</string>
+    <string name="notice_offline">Нет сети · VPN остаётся включён</string>
+    <string name="notice_offline_waiting">Нет сети · Ожидание подключения</string>
+    <string name="notice_traffic_pending">Ожидание статистики трафика</string>
+    <string name="notice_proxy_starting">Запуск прокси</string>
+    <string name="notice_stop_both">Остановить оба прокси</string>
+    <string name="notice_stop_socks">Остановить SOCKS5</string>
+    <string name="notice_stop_telegram">Остановить Telegram Прокси</string>
+    <string name="notice_stop_proxies">Остановить прокси</string>
+    <string name="tile_stop_xray">Xray · остановить</string>
+    <string name="tile_legacy_xray_stop">Остановить · %1$s</string>
+    <string name="tile_permission_hint">Откройте Vela Mirel, чтобы разрешить VPN</string>
+    <string name="tile_start_failed">Не удалось запустить VPN. Откройте Vela Mirel.</string>
+</resources>

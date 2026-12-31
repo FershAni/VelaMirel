@@ -1,0 +1,5 @@
+<resources>
+    <string name="xr_permission_denied">VPN permission was not granted. Allow the connection in Android.</string>
+    <string name="xr_permission_failed">Could not open the VPN permission request. Try again.</string>
+    <string name="xr_permission_retry">Request permission again</string>
+</resources>

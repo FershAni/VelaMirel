@@ -47,9 +47,11 @@ class VelaProxyForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceCreated = true
         val appCtx = applicationContext
         serviceScope.launch {
             VelaNative.initLogFile(appCtx)
+            VelaLifecycleLog.recordPreviousExit(appCtx)
             VelaNative.ensureLoaded()
         }
     }
@@ -67,9 +69,11 @@ class VelaProxyForegroundService : Service() {
             tgRunning = curTg.running,
             tgPort = curTg.listenPort,
         )
+        pendingForegroundStart = false
 
         if (action == ACTION_STOP_ALL) {
             stoppedExplicitly = true
+            VelaBootReceiver.cancelProxyStartup()
             VelaDpiProxyController.setDesiredRunning(appCtx, false)
             VelaTelegramProxyController.setDesiredRunning(appCtx, false)
             VelaKeepAliveReceiver.cancelProxyHeartbeat(appCtx)
@@ -79,8 +83,7 @@ class VelaProxyForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val vpnUp = VelaVpnService.isRunning.value ||
-            (VelaVpnService.wasDesiredRunning(appCtx) && android.net.VpnService.prepare(appCtx) == null)
+        val vpnUp = VelaVpnService.isRunning.value
         val tgDesired = curTg.running || VelaTelegramProxyController.wasDesiredRunning(appCtx)
         val socksDesired = curSocks.running || VelaDpiProxyController.wasDesiredRunning(appCtx)
         if (vpnUp || (!tgDesired && !socksDesired)) {
@@ -107,12 +110,13 @@ class VelaProxyForegroundService : Service() {
                 try {
                     wl?.acquire(REVIVE_WAKE_LOCK_MS)
                     if (socksDesired && !VelaDpiProxyController.state.value.running) {
-                        VelaDpiProxyController.startIfNotRunning(appCtx)
+                        VelaDpiProxyController.startIfNotRunning(appCtx, restoreOnly = true)
                     }
                     if (tgDesired) {
                         val tgNow = VelaTelegramProxyController.state.value
-                        if (!tgNow.running || !VelaTelegramProxyController.isHealthyWithoutLoopbackTcp()) {
-                            VelaTelegramProxyController.ensureRunningBlocking(appCtx)
+                        if (!tgNow.running) {
+                            val source = if (intent == null) "os_restart" else "proxy_service_revive"
+                            VelaTelegramProxyController.ensureRunningBlocking(appCtx, source)
                         } else {
                             VelaTelegramProxyController.checkHeartbeatLiveness(appCtx)
                         }
@@ -155,6 +159,8 @@ class VelaProxyForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        serviceCreated = false
+        pendingForegroundStart = false
         monitorJob?.cancel()
         monitorJob = null
         val appCtx = applicationContext
@@ -163,6 +169,7 @@ class VelaProxyForegroundService : Service() {
             (VelaTelegramProxyController.wasDesiredRunning(appCtx) ||
                 VelaDpiProxyController.wasDesiredRunning(appCtx))
         if (needRevive) {
+            VelaLifecycleLog.stop("proxy_service", "service_destroyed_while_desired")
             VelaKeepAliveReceiver.scheduleProxyHeartbeat(
                 appCtx,
                 VelaKeepAliveReceiver.TASK_REMOVED_REVIVE_DELAY_MS,
@@ -219,15 +226,20 @@ class VelaProxyForegroundService : Service() {
         )
         val deletePi = VelaKeepAliveReceiver.buildReviveProxyPendingIntent(this)
 
+        // ACTION_STOP_ALL also cancels pending listener restores.
+        val stopLabel = proxyStopLabel(
+            socks = socksRunning || VelaDpiProxyController.wasDesiredRunning(applicationContext),
+            telegram = tgRunning || VelaTelegramProxyController.wasDesiredRunning(applicationContext),
+        )
         val parts = buildList {
             if (socksRunning && socksPort > 0) add("SOCKS5 :$socksPort")
             if (tgRunning && tgPort > 0) add("Telegram :$tgPort")
-        }.ifEmpty { listOf(getString(R.string.proxy_notification_desc)) }
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vela_notification)
-            .setContentTitle(getString(R.string.proxy_notification_title))
-            .setContentText(parts.joinToString(" · "))
+            .setContentTitle(getString(if (parts.isEmpty()) R.string.app_name else R.string.proxy_notification_title))
+            .setContentText(parts.joinToString(" · ").ifEmpty { getString(R.string.notice_proxy_starting) })
             .setContentIntent(openPi)
             .setDeleteIntent(deletePi)
             .setOngoing(true)
@@ -239,7 +251,7 @@ class VelaProxyForegroundService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, getString(R.string.vpn_notification_stop), stopPi)
+            .addAction(0, getString(stopLabel), stopPi)
             .build()
     }
 
@@ -288,10 +300,15 @@ class VelaProxyForegroundService : Service() {
         private const val SCREEN_ON_CHECK_INTERVAL_MS = 30_000L
         private const val REVIVE_WAKE_LOCK_MS = 5_000L
 
-        fun sync(context: Context) {
+        @Volatile
+        private var serviceCreated: Boolean = false
+
+        @Volatile
+        private var pendingForegroundStart: Boolean = false
+
+        fun sync(context: Context): Boolean {
             val appCtx = context.applicationContext
-            val vpnUp = VelaVpnService.isRunning.value ||
-                (VelaVpnService.wasDesiredRunning(appCtx) && android.net.VpnService.prepare(appCtx) == null)
+            val vpnUp = VelaVpnService.isRunning.value
             val needService = !vpnUp && (
                 VelaDpiProxyController.state.value.running ||
                     VelaTelegramProxyController.state.value.running ||
@@ -300,11 +317,20 @@ class VelaProxyForegroundService : Service() {
                 )
             if (needService) {
                 val intent = Intent(appCtx, VelaProxyForegroundService::class.java).setAction(ACTION_SYNC)
-                runCatching { ContextCompat.startForegroundService(appCtx, intent) }
+                pendingForegroundStart = true
+                val accepted = runCatching { ContextCompat.startForegroundService(appCtx, intent) }.isSuccess
+                if (!accepted) {
+                    pendingForegroundStart = false
+                    VelaLifecycleLog.recovery("proxy_service", "sync", "start_rejected")
+                }
+                return accepted || serviceCreated || VelaVpnService.isRunning.value
             } else {
                 VelaKeepAliveReceiver.cancelProxyHeartbeat(appCtx)
-                val stopIntent = Intent(appCtx, VelaProxyForegroundService::class.java)
-                runCatching { appCtx.stopService(stopIntent) }
+                if (serviceCreated && !pendingForegroundStart) {
+                    val stopIntent = Intent(appCtx, VelaProxyForegroundService::class.java)
+                    runCatching { appCtx.stopService(stopIntent) }
+                }
+                return true
             }
         }
     }

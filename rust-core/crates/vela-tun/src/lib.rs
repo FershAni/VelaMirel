@@ -5,6 +5,9 @@ pub mod l3_nat;
 pub mod l3_udp;
 pub mod tcp_stack;
 
+#[cfg(test)]
+mod hybrid_first_tests;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub use l3_udp::{ParsedL3Udp, ParsedTcpSyn, build_l3_udp_packet, parse_l3_tcp_initial_syn, parse_l3_udp};
@@ -660,15 +663,24 @@ mod tests {
                     address_v6: None,
                     network_key: "wifi_split_test".into(),
                     is_cloudflare_anycast: true,
+                    allow_endpoint_fallback: false,
+                    multiple_profile_endpoints: false,
                     s1: 0,
                     s2: 0,
+                    s3: 0,
+                    s4: 0,
                     jc: 0,
                     jmin: 0,
                     jmax: 0,
                     h1: 1,
+                    h1_max: 1,
                     h2: 2,
+                    h2_max: 2,
                     h3: 3,
+                    h3_max: 3,
                     h4: 4,
+                    h4_max: 4,
+                    dns_v4: None,
                     screen_on: true,
                     i1_preset: vela_awg::AwgI1Preset::Auto,
                     custom_i_packets: Vec::new(),
@@ -2031,15 +2043,24 @@ mod tests {
                     address_v6: None,
                     network_key: "cell_unified_test".into(),
                     is_cloudflare_anycast: true,
+                    allow_endpoint_fallback: false,
+                    multiple_profile_endpoints: false,
                     s1: 0,
                     s2: 0,
+                    s3: 0,
+                    s4: 0,
                     jc: 0,
                     jmin: 0,
                     jmax: 0,
                     h1: 1,
+                    h1_max: 1,
                     h2: 2,
+                    h2_max: 2,
                     h3: 3,
+                    h3_max: 3,
                     h4: 4,
+                    h4_max: 4,
+                    dns_v4: None,
                     screen_on: true,
                     i1_preset: vela_awg::AwgI1Preset::Auto,
                     custom_i_packets: Vec::new(),
@@ -2170,5 +2191,38 @@ mod tests {
             let _ = shut_tx.send(true);
             let _ = router.await;
         });
+    }
+
+    #[test]
+    fn google_gfe_failover_skips_googlevideo_and_prioritizes_clean_ips() {
+        use std::net::SocketAddr;
+        assert!(tcp_stack::is_google_gfe_failover_host("youtubei.googleapis.com"));
+        assert!(tcp_stack::is_google_gfe_failover_host("www.youtube.com."));
+        assert!(tcp_stack::is_google_gfe_failover_host("i.ytimg.com"));
+        assert!(tcp_stack::is_google_gfe_failover_host("www.google.com"));
+        assert!(!tcp_stack::is_google_gfe_failover_host("rr1---sn-gvnuxaxjvh-bvwz.googlevideo.com"));
+        assert!(!tcp_stack::is_google_gfe_failover_host("googlevideo.com"));
+        assert!(!tcp_stack::is_google_gfe_failover_host("example.com"));
+
+        let degraded = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 217, 113, 4)), 443);
+        let proven = [Ipv4Addr::new(142, 250, 185, 78)];
+        let diverse = [
+            Ipv4Addr::new(172, 217, 114, 4),
+            Ipv4Addr::new(142, 250, 186, 46),
+            Ipv4Addr::new(216, 58, 210, 142),
+        ];
+
+        let healthy_list = tcp_stack::build_google_gfe_candidates(degraded, false, &proven, &diverse);
+        assert_eq!(healthy_list[0], degraded);
+        assert_eq!(healthy_list[1], SocketAddr::new(IpAddr::V4(proven[0]), 443));
+        assert_eq!(healthy_list[2], SocketAddr::new(IpAddr::V4(Ipv4Addr::new(142, 250, 186, 46)), 443));
+        assert_eq!(healthy_list.len(), 4);
+
+        let failover_list = tcp_stack::build_google_gfe_candidates(degraded, true, &proven, &diverse);
+        assert_eq!(failover_list[0], SocketAddr::new(IpAddr::V4(proven[0]), 443));
+        assert_eq!(failover_list[1], SocketAddr::new(IpAddr::V4(Ipv4Addr::new(142, 250, 186, 46)), 443));
+        assert_eq!(failover_list[2], SocketAddr::new(IpAddr::V4(Ipv4Addr::new(216, 58, 210, 142)), 443));
+        assert_eq!(failover_list[3], SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 217, 114, 4)), 443));
+        assert!(!failover_list.contains(&degraded));
     }
 }

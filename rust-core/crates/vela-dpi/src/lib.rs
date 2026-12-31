@@ -3,13 +3,47 @@
 
 pub mod autottl;
 pub mod engine;
+mod relay_read;
 pub mod socks5;
 pub mod strategy_dsl;
 pub mod sys;
 
+/// One deadline covers both the TLS header and the remaining first record.
+pub const INITIAL_TLS_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Read up to the header first, then the advertised record length. Only a
+/// plausible handshake prefix may delay a non-TLS or server-first stream.
+pub fn initial_tls_read_target(data: &[u8]) -> Option<usize> {
+    if data.first() != Some(&0x16)
+        || data.get(1).is_some_and(|&b| b != 3)
+        || data.get(2).is_some_and(|&b| b > 4)
+    {
+        return None;
+    }
+    if data.len() < 5 {
+        return Some(5);
+    }
+    let len = usize::from(u16::from_be_bytes([data[3], data[4]]));
+    (1..=16_384).contains(&len).then_some(5 + len)
+}
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
+
+// Keep only a monotonic flow start. A late read from an older link must not
+// confirm a new strategy, even if it arrives after the new probe completes.
+static LAST_VIDEO_TCP_START: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+pub fn note_video_tcp_transfer(started: Instant) {
+    let mut latest = LAST_VIDEO_TCP_START.lock();
+    *latest = Some(latest.map_or(started, |old| old.max(started)));
+}
+
+pub fn video_tcp_seen_since(since: Instant) -> bool {
+    LAST_VIDEO_TCP_START.lock().is_some_and(|start| start > since)
+}
 
 pub use autottl::{clear_autottl_cache, record_fake_leak, resolve_effective_fake_ttl};
 pub use engine::{
@@ -17,14 +51,17 @@ pub use engine::{
     DpiRuntimeConfig, DpiTelemetry, DpiUserOverrides, EstablishedUpstream,
     HAPPY_EYEBALLS_GROUP_DELAY_MS, HAPPY_EYEBALLS_THIRD_GROUP_DELAY_MS, apply_user_overrides,
     clear_host_strategy_cache, clear_host_strategy_cache_only, clear_observed_ggc_hosts,
-    current_dpi_user_overrides, establish_desynced_upstream, record_observed_ggc_host,
+    current_dpi_user_overrides, establish_desynced_upstream, has_custom_dpi_overrides,
+    host_strategy_cache_enabled,
+    record_observed_ggc_host,
     set_dpi_user_overrides, set_host_strategy_cache_enabled, snapshot_observed_ggc_hosts,
     write_with_hrr_client_hello_desync,
 };
+pub use relay_read::read_with_clamp_deadline;
 pub use socks5::DpiProxyController;
 pub use strategy_dsl::{
-    CustomGroupSpec, DesyncStep, ParsedStrategyDsl, build_genomes_from_dsl, format_cascade_as_dsl,
-    format_genome_as_dsl, parse_byedpi_strategy,
+    CustomGroupSpec, DesyncStep, ParsedStrategyDsl, StrategyInspection, build_genomes_from_dsl,
+    format_cascade_as_dsl, format_genome_as_dsl, inspect_byedpi_strategy, parse_byedpi_strategy,
 };
 pub use sys::{
     BpfStmt, ConnectedSocketOptions, DROP_SACK_CBPF, SocketProtectFn, estimate_auto_ttl,
@@ -370,27 +407,37 @@ impl TlsRecordFraming {
 }
 
 /// Validates cascade ordering invariants learned from Russian ISP TSPUs:
-/// - OOB groups cannot precede non-OOB groups (prevents 60-120s Rostelecom AS12389 SYN-bans).
-/// - TTL-fake groups cannot precede clean non-fake split groups within the same cascade.
+/// Enforces monotonic 3-tier ordering across the entire cascade:
+/// - Tier 0: clean / disorder non-fake, non-OOB groups
+/// - Tier 1: TTL-fake non-OOB groups
+/// - Tier 2: OOB groups (`OobAfterCleanFallback`, `DisoobLowTtl`, `OobSplitDisorder`)
+/// This prevents OOB SYN-bans before clean/fake attempts and prevents fake groups from burying
+/// clean/disorder backups behind TTL-fake probing.
 pub fn validate_cascade_order(groups: &[DpiStrategyGenome]) -> Result<(), &'static str> {
-    let Some(first) = groups.first() else {
+    if groups.is_empty() {
         return Err("cascade cannot be empty");
-    };
-    let has_non_oob_later = groups.iter().skip(1).any(|g| {
-        !matches!(
+    }
+    let mut max_tier = 0u8;
+    for g in groups {
+        let is_oob = matches!(
             g.split_mode,
             SplitMode::OobAfterCleanFallback | SplitMode::DisoobLowTtl | SplitMode::OobSplitDisorder
-        )
-    });
-    if matches!(
-        first.split_mode,
-        SplitMode::OobAfterCleanFallback | SplitMode::DisoobLowTtl | SplitMode::OobSplitDisorder
-    ) && has_non_oob_later
-    {
-        return Err("OOB group cannot precede clean primary group (triggers ISP SYN-ban)");
-    }
-    if first.uses_fake() && groups.iter().skip(1).any(|g| !g.uses_fake()) {
-        return Err("TTL-fake group cannot precede clean non-fake split group");
+        );
+        let tier = if is_oob {
+            2u8
+        } else if g.uses_fake() {
+            1u8
+        } else {
+            0u8
+        };
+        if tier < max_tier {
+            return if max_tier == 2 {
+                Err("OOB group cannot precede clean primary group (triggers ISP SYN-ban)")
+            } else {
+                Err("TTL-fake group cannot precede clean non-fake split group")
+            };
+        }
+        max_tier = max_tier.max(tier);
     }
     Ok(())
 }
@@ -974,5 +1021,57 @@ mod tests {
             Some(2),
             "TCP connect-level failure must preserve cached SNI strategy"
         );
+    }
+
+    #[test]
+    fn validate_cascade_order_enforces_monotonic_three_tier_ordering() {
+        let mk = |label: &str, split_mode: SplitMode, fake_ttl: FakeTtlMode| DpiStrategyGenome {
+            label: label.to_owned(),
+            split_mode,
+            tls_record_split: true,
+            fake_ttl,
+            anti_throttle_16kb_window: false,
+            drop_sack_cbpf: false,
+            quic_v2_upgrade: true,
+            custom_plan: None,
+        };
+        let auto_ttl = FakeTtlMode::AutoTtl {
+            delta: 2,
+            min_ttl: 3,
+            max_ttl: 5,
+        };
+
+        // Clean -> Fake -> Clean must be rejected
+        let mixed = vec![
+            mk("flow", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None),
+            mk("cham", SplitMode::FullFakeChameleon, auto_ttl),
+            mk("dis", SplitMode::HostFakeSplitMidSld, FakeTtlMode::None),
+        ];
+        assert!(validate_cascade_order(&mixed).is_err());
+
+        // Clean -> OOB -> Fake must be rejected
+        let oob_mid = vec![
+            mk("flow", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None),
+            mk("oob", SplitMode::DisoobLowTtl, FakeTtlMode::FixedTtl(1)),
+            mk("cham", SplitMode::FullFakeChameleon, auto_ttl),
+        ];
+        assert!(validate_cascade_order(&oob_mid).is_err());
+
+        // Monotonic Clean -> Disorder -> Fake -> OOB passes
+        let valid_full = vec![
+            mk("flow", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None),
+            mk("dis", SplitMode::HostFakeSplitMidSld, FakeTtlMode::None),
+            mk("cham", SplitMode::FullFakeChameleon, auto_ttl),
+            mk("oob", SplitMode::DisoobLowTtl, FakeTtlMode::FixedTtl(1)),
+        ];
+        assert!(validate_cascade_order(&valid_full).is_ok());
+
+        // Fake-only -> Fake -> OOB passes
+        let valid_fake_only = vec![
+            mk("cham", SplitMode::FullFakeChameleon, auto_ttl),
+            mk("hfs", SplitMode::HostFakeSniVmsplice, auto_ttl),
+            mk("oob", SplitMode::DisoobLowTtl, FakeTtlMode::FixedTtl(1)),
+        ];
+        assert!(validate_cascade_order(&valid_fake_only).is_ok());
     }
 }

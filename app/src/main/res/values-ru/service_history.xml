@@ -1,0 +1,5 @@
+<resources>
+    <string name="net_history_youtube_site">Сайт %1$d/%2$d</string>
+    <string name="net_history_youtube_previews">Превью %1$d/%2$d</string>
+    <string name="net_history_youtube_video">Хотя бы один видеосервер %1$d/%2$d</string>
+</resources>

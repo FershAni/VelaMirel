@@ -5,6 +5,7 @@ members = [
     "crates/vela-dpi",
     "crates/vela-dns",
     "crates/vela-awg",
+    "crates/vela-masque",
     "crates/vela-tun",
     "crates/vela-autopilot",
     "crates/velacore-ffi",
@@ -13,7 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 base64 = { version = "0.22", default-features = false, features = ["std"] }

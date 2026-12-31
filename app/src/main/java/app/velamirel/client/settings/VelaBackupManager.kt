@@ -1,10 +1,15 @@
 package app.velamirel.client.settings
 
+import app.velamirel.xraylab.InterfaceScale
+
 import android.content.Context
 import app.velamirel.client.BuildConfig
+import app.velamirel.client.R
 import app.velamirel.client.autopilot.VelaAutopilotController
 import app.velamirel.client.core.DpiPreset
+import app.velamirel.client.core.MasqueAddress
 import app.velamirel.client.core.TunnelRoutingMode
+import app.velamirel.client.core.VelaNative
 import app.velamirel.client.dpi.DpiStrategyCatalog
 import app.velamirel.client.dpi.SavedDpiStrategy
 import app.velamirel.client.dpi.VelaDpiProxyController
@@ -13,6 +18,7 @@ import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.VelaAccentPreset
 import app.velamirel.client.vpn.VelaQuickTileService
 import app.velamirel.client.vpn.VelaVpnService
+import app.velamirel.client.vpn.countInstalledVpnApps
 import app.velamirel.client.warp.VelaWarpController
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonArray
@@ -25,7 +31,12 @@ data class BackupImportSummary(
     val sourceFormat: String,
     val importedKeys: Int,
     val error: String? = null,
+    val needsAwgFile: Boolean = false,
+    val conflictingSites: List<String> = emptyList(),
+    val blockedBy: DirectParentRule? = null,
 )
+
+internal data class ConfirmedSiteRoutes(val sites: List<String>, val throughWarp: Boolean)
 
 internal data class ParsedBackupConfig(
     val ok: Boolean,
@@ -40,8 +51,10 @@ internal data class ParsedBackupConfig(
     val engineOperatingMode: String? = null,
     val expertMode: Boolean? = null,
     val largeFont: Boolean? = null,
+    val interfaceScale: InterfaceScale? = null,
     val vpnMode: String? = null,
     val lanProxyEnabled: Boolean? = null,
+    val showSocks5OnHome: Boolean? = null,
     val proxyIp: String? = null,
     val proxyPort: Int? = null,
     val ipStackMode: String? = null,
@@ -75,8 +88,10 @@ internal data class ParsedBackupConfig(
     val autopilotWarpFallback: Boolean? = null,
     val targetWarpSplitEnabled: Boolean? = null,
     val hybridYoutubeAlwaysWarp: Boolean? = null,
+    val telegramWebViaAwg: Boolean? = null,
     val masqueTransport: String? = null,
     val masqueSni: String? = null,
+    val masqueEndpoint: String? = null,
     val warpIpv4Only: Boolean? = null,
     val warpEndpointPreset: String? = null,
     val awgJunkPreset: String? = null,
@@ -105,9 +120,27 @@ internal data class ParsedBackupConfig(
     val appLanguage: String? = null,
     val autoConnect: Boolean? = null,
     val autostartOnBoot: Boolean? = null,
+    val autoCheckUpdates: Boolean? = null,
+    val showWhatsNewOnUpdate: Boolean? = null,
     val excludedPackages: Set<String>? = null,
     val error: String? = null,
+    val invalidField: String? = null,
 )
+
+internal data class BackupRestorePlan(
+    val tuning: VelaTuningSettings,
+    val targetMode: TunnelRoutingMode?,
+    val needsAwgFile: Boolean,
+    val conflictingSites: List<String>,
+    val blockedBy: DirectParentRule?,
+) {
+    val ready: Boolean get() = !needsAwgFile && conflictingSites.isEmpty() && blockedBy == null
+
+    // Both slots must be explicit, otherwise the service falls back to the previous
+    // tunnel mode instead of the mode from the imported document.
+    val resolveNetworkAtApply: Boolean
+        get() = tuning.modeSplitByNetwork && tuning.wifiRoutingMode.isNotBlank() && tuning.mobileRoutingMode.isNotBlank()
+}
 
 /**
  * Clean-room JSON backup exporter and legacy `ByeByeDPI+` configuration migrator.
@@ -142,10 +175,36 @@ object VelaBackupManager {
         val dpiPreset = VelaDpiProxyController.loadSavedPreset(appCtx)
         val autopilotEnabled = VelaAutopilotController.loadSavedEnabled(appCtx)
 
+        return encodeBackupJson(tuning, routingMode, dpiPreset, autopilotEnabled)
+    }
+
+    internal fun encodeBackupJson(
+        tuning: VelaTuningSettings,
+        routingMode: TunnelRoutingMode,
+        dpiPreset: DpiPreset,
+        autopilotEnabled: Boolean,
+    ): String {
+        val root = JsonObject().apply {
+            addProperty("app", FORMAT_VELA_MIREL)
+            addProperty("schemaVersion", 1)
+            addProperty("version", BuildConfig.VERSION_NAME)
+            add("settings", encodeSettings(tuning, routingMode, dpiPreset, autopilotEnabled))
+        }
+        val json = prettyGson.toJson(root)
+        require(json.toByteArray(Charsets.UTF_8).size <= MAX_BACKUP_BYTES) { "Backup exceeds 2 MiB" }
+        return json
+    }
+
+    private fun encodeSettings(
+        tuning: VelaTuningSettings,
+        routingMode: TunnelRoutingMode,
+        dpiPreset: DpiPreset,
+        autopilotEnabled: Boolean,
+    ): JsonObject {
         val excludedArr = JsonArray().apply {
             tuning.excludedPackages.sorted().forEach { add(it) }
         }
-        val settingsObj = JsonObject().apply {
+        return JsonObject().apply {
             addProperty("routingMode", routingMode.key)
             addProperty("dpiPreset", dpiPreset.key)
             addProperty("autopilotEnabled", autopilotEnabled)
@@ -155,8 +214,10 @@ object VelaBackupManager {
             addProperty("engineOperatingMode", tuning.engineOperatingMode)
             addProperty("expertMode", tuning.expertMode)
             addProperty("largeFont", tuning.largeFont)
+            addProperty("interfaceScale", tuning.interfaceScale.key)
             addProperty("vpnMode", tuning.vpnMode)
             addProperty("lanProxyEnabled", tuning.lanProxyEnabled)
+            addProperty("showSocks5OnHome", tuning.showSocks5OnHome)
             addProperty("proxyIp", tuning.proxyIp)
             addProperty("proxyPort", tuning.proxyPort)
             addProperty("ipStackMode", tuning.ipStackMode)
@@ -198,8 +259,10 @@ object VelaBackupManager {
             addProperty("autopilotWarpFallback", tuning.autopilotWarpFallback)
             addProperty("targetWarpSplitEnabled", tuning.targetWarpSplitEnabled)
             addProperty("hybridYoutubeAlwaysWarp", tuning.hybridYoutubeAlwaysWarp)
+            addProperty("telegramWebViaAwg", tuning.telegramWebViaAwg)
             addProperty("masqueTransport", tuning.masqueTransport)
             addProperty("masqueSni", tuning.masqueSni)
+            addProperty("masqueEndpoint", tuning.masqueEndpoint)
             addProperty("warpIpv4Only", tuning.warpIpv4Only)
             addProperty("warpEndpointPreset", tuning.warpEndpointPreset)
             addProperty("awgJunkPreset", tuning.awgJunkPreset)
@@ -228,29 +291,65 @@ object VelaBackupManager {
             addProperty("appLanguage", tuning.appLanguage)
             addProperty("autoConnect", tuning.autoConnect)
             addProperty("autostartOnBoot", tuning.autostartOnBoot)
+            addProperty("autoCheckUpdates", tuning.autoCheckUpdates)
+            addProperty("showWhatsNewOnUpdate", tuning.showWhatsNewOnUpdate)
             add("excludedApps", excludedArr)
         }
-
-        val root = JsonObject().apply {
-            addProperty("app", FORMAT_VELA_MIREL)
-            addProperty("schemaVersion", 1)
-            addProperty("version", BuildConfig.VERSION_NAME)
-            add("settings", settingsObj)
-        }
-        return prettyGson.toJson(root)
     }
 
-    fun parseAndApplyBackupJson(context: Context, rawJson: String): BackupImportSummary {
-        val parsed = parseBackupJson(rawJson)
+    fun parseAndApplyBackupJson(context: Context, rawJson: String): BackupImportSummary =
+        applyParsedBackup(context.applicationContext, parseBackupJson(rawJson))
+
+    internal fun applyParsedBackup(
+        context: Context,
+        parsed: ParsedBackupConfig,
+        confirmed: ConfirmedSiteRoutes? = null,
+    ): BackupImportSummary {
         if (!parsed.ok) {
             return BackupImportSummary(
                 ok = false,
                 sourceFormat = parsed.sourceFormat,
                 importedKeys = 0,
-                error = parsed.error ?: "Invalid backup JSON",
+                error = parsed.invalidField?.let { context.getString(R.string.backup_invalid_field, it) }
+                    ?: parsed.error ?: "Invalid backup JSON",
             )
         }
-        applyParsedBackup(context.applicationContext, parsed)
+        val appCtx = context.applicationContext
+        val current = VelaSettingsStore.load(appCtx)
+        val vpnRunning = VelaVpnService.isRunning.value
+        val (onMobile, vpnNetKey) = VelaVpnService.currentNetworkContext()
+        val isMobile = if (vpnRunning) onMobile else VelaDpiProxyController.isCellularActive(appCtx)
+        val wantsCustom = parsed.customAwgConfigEnabled ?: current.customAwgConfigEnabled
+        val plan = planRestore(
+            parsed, current, isMobile,
+            customAwgAvailable = wantsCustom && VelaWarpController.loadCustomAwgProfile(appCtx) != null,
+            confirmed = confirmed,
+        )
+        if (!plan.ready) {
+            return BackupImportSummary(
+                ok = false,
+                sourceFormat = parsed.sourceFormat,
+                importedKeys = 0,
+                error = when {
+                    plan.needsAwgFile -> context.getString(R.string.backup_needs_awg)
+                    plan.blockedBy != null -> context.getString(
+                        R.string.site_direct_parent, plan.blockedBy.parent, plan.blockedBy.child,
+                    )
+                    else -> context.getString(R.string.backup_conflict)
+                },
+                needsAwgFile = plan.needsAwgFile,
+                conflictingSites = plan.conflictingSites,
+                blockedBy = plan.blockedBy,
+            )
+        }
+        if (!applyPlan(appCtx, parsed, current, plan, vpnRunning, vpnNetKey, isMobile)) {
+            return BackupImportSummary(
+                ok = false,
+                sourceFormat = parsed.sourceFormat,
+                importedKeys = 0,
+                error = context.getString(R.string.app_filter_whitelist_empty),
+            )
+        }
         return BackupImportSummary(
             ok = true,
             sourceFormat = parsed.sourceFormat,
@@ -289,16 +388,60 @@ object VelaBackupManager {
 
         val appTag = root.optStr("app").trim().lowercase(Locale.US)
         val schemaVersion = root.optInt("schemaVersion", 0)
-        return if (appTag == FORMAT_VELA_MIREL || schemaVersion >= 1) {
-            parseVelaNativeBackup(settings)
-        } else {
-            parseLegacyByeByeDpiBackup(root, settings)
+        return when {
+            appTag == "byedpi" || appTag == "byebyedpi" || appTag == "byebyedpi+" ->
+                parseLegacyByeByeDpiBackup(root, settings)
+            appTag == FORMAT_VELA_MIREL || (appTag.isBlank() && schemaVersion >= 1) ->
+                parseVelaNativeBackup(settings)
+            schemaVersion >= 1 -> invalidNativeField("app")
+            else -> parseLegacyByeByeDpiBackup(root, settings)
         }
     }
 
+    private fun invalidNativeField(field: String) = ParsedBackupConfig(
+        ok = false,
+        sourceFormat = FORMAT_VELA_MIREL,
+        importedKeys = 0,
+        invalidField = field,
+    )
+
+    // Validate known fields against the same types we export. Old and partial backups can
+    // still omit fields or use nulls. String coercion is limited to legacy numbers and booleans.
+    private val nativeShape by lazy {
+        encodeSettings(VelaTuningSettings(), TunnelRoutingMode.DPI_ONLY, DpiPreset.AUTO_BALANCED, true)
+    }
+
+    // In a Vela backup only an explicit empty string may clear an optional address.
+    private inline fun JsonObject.addressOrNull(key: String, sanitize: (String) -> String): String? {
+        val raw = optStr(key)
+        return sanitize(raw).takeIf { raw.isEmpty() || it.isNotEmpty() }
+    }
+
     private fun parseVelaNativeBackup(settings: JsonObject): ParsedBackupConfig {
+        for ((key, value) in settings.entrySet()) {
+            val expected = nativeShape.get(key) ?: continue
+            if (value.isJsonNull) continue
+            val valid = when {
+                expected.isJsonArray -> value.isJsonArray
+                !value.isJsonPrimitive -> false
+                key == "masqueEndpoint" -> value.asJsonPrimitive.isString
+                key == "telegramWebViaAwg" -> value.asJsonPrimitive.isBoolean
+                expected.asJsonPrimitive.isBoolean -> value.asString.lowercase(Locale.ROOT).toBooleanStrictOrNull() != null
+                expected.asJsonPrimitive.isNumber -> value.asString.toIntOrNull() != null
+                else -> value.asJsonPrimitive.isString
+            }
+            if (!valid) return invalidNativeField(key)
+        }
+        for (key in listOf("routingMode", "wifiRoutingMode", "mobileRoutingMode")) {
+            val mode = settings.optStr(key).trim()
+            if (mode.isNotBlank() && TunnelRoutingMode.entries.none { it.key == mode }) return invalidNativeField(key)
+        }
+        val filter = settings.optStr("appListType").trim().lowercase(Locale.ROOT)
+        if (filter.isNotBlank() && filter !in VelaSettingsStore.APP_LIST_TYPE_KEYS) {
+            return invalidNativeField("appListType")
+        }
         var count = 0
-        val routingMode = settings.optStr("routingMode")
+        val routingMode = settings.optStr("routingMode").trim()
             .takeIf { it.isNotBlank() }
             ?.also { count++ }
             ?.let { TunnelRoutingMode.fromKey(it) }
@@ -322,17 +465,22 @@ object VelaBackupManager {
             count++
             settings.optBool("animationsEnabled", true)
         } else null
-        val engineOperatingMode = settings.optStr("engineOperatingMode")
+        val engineOperatingMode = settings.optStr("engineOperatingMode").trim().lowercase(Locale.ROOT)
             .takeIf { it.isNotBlank() }
-            ?.also { count++ }
-            ?.let { VelaSettingsStore.sanitizeEnumKey(it, VelaSettingsStore.OPERATING_MODE_KEYS, VelaSettingsStore.DEFAULT_OPERATING_MODE) }
+            ?.also {
+                if (it !in VelaSettingsStore.OPERATING_MODE_KEYS) return invalidNativeField("engineOperatingMode")
+                count++
+            }
         val expertMode = if (settings.hasNonNull("expertMode")) { count++; settings.optBool("expertMode", false) } else null
         val largeFont = if (settings.hasNonNull("largeFont")) { count++; settings.optBool("largeFont", false) } else null
+        val interfaceScale = InterfaceScale.entries.find { it.key == settings.optStr("interfaceScale") }
+            ?.also { count++ }
         val vpnMode = settings.optStr("vpnMode")
             .takeIf { it.isNotBlank() }
             ?.also { count++ }
             ?.let { VelaSettingsStore.sanitizeEnumKey(it, VelaSettingsStore.VPN_MODE_KEYS, VelaSettingsStore.DEFAULT_VPN_MODE) }
         val lanProxyEnabled = if (settings.hasNonNull("lanProxyEnabled")) { count++; settings.optBool("lanProxyEnabled", false) } else null
+        val showSocks5OnHome = if (settings.hasNonNull("showSocks5OnHome")) { count++; settings.optBool("showSocks5OnHome", false) } else null
         val proxyIp = settings.optStr("proxyIp")
             .takeIf { it.isNotBlank() }
             ?.also { count++ }
@@ -376,9 +524,18 @@ object VelaBackupManager {
         val savedDpiStrategies = settings.optArr("savedDpiStrategies")?.let { arr ->
             count++
             val list = ArrayList<SavedDpiStrategy>(arr.size())
+            val stringFields = listOf("id", "name", "args")
             for (el in arr) {
-                if (!el.isJsonObject) continue
+                if (!el.isJsonObject) return invalidNativeField("savedDpiStrategies")
                 val o = el.asJsonObject
+                if (!o.hasNonNull("args")) return invalidNativeField("savedDpiStrategies")
+                for (field in stringFields) {
+                    val value = o.get(field) ?: continue
+                    if (value.isJsonNull) continue
+                    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) {
+                        return invalidNativeField("savedDpiStrategies")
+                    }
+                }
                 list.add(
                     SavedDpiStrategy(
                         id = o.optStr("id"),
@@ -387,7 +544,9 @@ object VelaBackupManager {
                     )
                 )
             }
-            VelaSettingsStore.sanitizeSavedStrategies(list)
+            val clean = VelaSettingsStore.sanitizeSavedStrategies(list)
+            if (clean.size != list.size) return invalidNativeField("savedDpiStrategies")
+            clean
         }
         val dpiBufferSize = if (settings.hasNonNull("dpiBufferSize")) { count++; settings.optInt("dpiBufferSize", 16384).coerceIn(4096, 131072) } else null
         val dpiMaxConnections = if (settings.hasNonNull("dpiMaxConnections")) { count++; settings.optInt("dpiMaxConnections", 512).coerceIn(64, 4096) } else null
@@ -414,7 +573,8 @@ object VelaBackupManager {
             ?.let { VelaSettingsStore.sanitizeDnsProvider(it) }
         val customDohUrl = if (settings.hasNonNull("customDohUrl")) {
             count++
-            VelaSettingsStore.sanitizeCustomDohUrl(settings.optStr("customDohUrl"))
+            settings.addressOrNull("customDohUrl", VelaSettingsStore::sanitizeCustomDohUrl)
+                ?: return invalidNativeField("customDohUrl")
         } else null
         val dnsFallbackIp = settings.optStr("dnsFallbackIp")
             .takeIf { it.isNotBlank() }
@@ -432,13 +592,18 @@ object VelaBackupManager {
         val autopilotWarpFallback = if (settings.hasNonNull("autopilotWarpFallback")) { count++; settings.optBool("autopilotWarpFallback", true) } else null
         val targetWarpSplitEnabled = if (settings.hasNonNull("targetWarpSplitEnabled")) { count++; settings.optBool("targetWarpSplitEnabled", true) } else null
         val hybridYoutubeAlwaysWarp = if (settings.hasNonNull("hybridYoutubeAlwaysWarp")) { count++; settings.optBool("hybridYoutubeAlwaysWarp", false) } else null
+        val telegramWebViaAwg = if (settings.hasNonNull("telegramWebViaAwg")) {
+            count++
+            settings.optBool("telegramWebViaAwg", false)
+        } else null
         val masqueTransport = settings.optStr("masqueTransport")
             .takeIf { it.isNotBlank() }
             ?.also { count++ }
             ?.let { VelaSettingsStore.sanitizeMasqueTransport(it) }
         val masqueSni = if (settings.hasNonNull("masqueSni")) {
             count++
-            VelaSettingsStore.sanitizeOptionalHost(settings.optStr("masqueSni"))
+            settings.addressOrNull("masqueSni", VelaSettingsStore::sanitizeOptionalHost)
+                ?: return invalidNativeField("masqueSni")
         } else null
         val warpIpv4Only = if (settings.hasNonNull("warpIpv4Only")) {
             count++
@@ -462,15 +627,15 @@ object VelaBackupManager {
             ?.let { VelaSettingsStore.sanitizeEnumKey(it, VelaSettingsStore.WARP_DNS_PRESET_KEYS, "auto") }
         val customSplitDomains = if (settings.hasNonNull("customSplitDomains")) {
             count++
-            VelaSettingsStore.formatDomainList(
-                VelaSettingsStore.normalizeDomainList(settings.optStr("customSplitDomains"))
-            )
+            val domains = SiteFilterRules.parseListOrNull(settings.optStr("customSplitDomains"))
+                ?: return invalidNativeField("customSplitDomains")
+            VelaSettingsStore.formatDomainList(domains)
         } else null
         val customBypassDomains = if (settings.hasNonNull("customBypassDomains")) {
             count++
-            VelaSettingsStore.formatDomainList(
-                VelaSettingsStore.normalizeDomainList(settings.optStr("customBypassDomains"))
-            )
+            val domains = SiteFilterRules.parseListOrNull(settings.optStr("customBypassDomains"))
+                ?: return invalidNativeField("customBypassDomains")
+            VelaSettingsStore.formatDomainList(domains)
         } else null
         val modeSplitByNetwork = if (settings.hasNonNull("modeSplitByNetwork")) {
             count++
@@ -486,8 +651,18 @@ object VelaBackupManager {
         } else null
         val customWarpEndpoint = if (settings.hasNonNull("customWarpEndpoint")) {
             count++
-            VelaSettingsStore.sanitizeEndpoint(settings.optStr("customWarpEndpoint"))
+            settings.addressOrNull("customWarpEndpoint", VelaSettingsStore::sanitizeEndpoint)
+                ?: return invalidNativeField("customWarpEndpoint")
         } else null
+        val masqueEndpoint = when {
+            settings.hasNonNull("masqueEndpoint") -> {
+                count++
+                MasqueAddress.normalize(settings.optStr("masqueEndpoint"))
+                    ?: return invalidNativeField("masqueEndpoint")
+            }
+            settings.has("masqueEndpoint") -> null
+            else -> MasqueAddress.inherited(warpEndpointPreset, customWarpEndpoint)
+        }
         val customAwgConfigEnabled = if (settings.hasNonNull("customAwgConfigEnabled")) {
             count++
             settings.optBool("customAwgConfigEnabled", false)
@@ -507,11 +682,12 @@ object VelaBackupManager {
         val tgVerbose = if (settings.hasNonNull("tgVerbose")) { count++; settings.optBool("tgVerbose", false) } else null
         val tgCfDomain = if (settings.hasNonNull("tgCfDomain")) {
             count++
-            VelaSettingsStore.sanitizeOptionalHost(settings.optStr("tgCfDomain"))
+            settings.addressOrNull("tgCfDomain", VelaSettingsStore::sanitizeOptionalHost)
+                ?: return invalidNativeField("tgCfDomain")
         } else null
         val tgHttp80Enabled = if (settings.hasNonNull("tgHttp80Enabled")) {
             count++
-            settings.optBool("tgHttp80Enabled", true)
+            settings.optBool("tgHttp80Enabled", false)
         } else null
         val tvRemoteMode = if (settings.hasNonNull("tvRemoteMode")) { count++; settings.optBool("tvRemoteMode", false) } else null
         val appLanguage = settings.optStr("appLanguage")
@@ -520,16 +696,18 @@ object VelaBackupManager {
             ?.let { VelaSettingsStore.sanitizeEnumKey(it, VelaSettingsStore.APP_LANGUAGE_KEYS, VelaSettingsStore.DEFAULT_APP_LANGUAGE) }
         val autoConnect = if (settings.hasNonNull("autoConnect")) { count++; settings.optBool("autoConnect", false) } else null
         val autostartOnBoot = if (settings.hasNonNull("autostartOnBoot")) { count++; settings.optBool("autostartOnBoot", false) } else null
+        val autoCheckUpdates = if (settings.hasNonNull("autoCheckUpdates")) { count++; settings.optBool("autoCheckUpdates", true) } else null
+        val showWhatsNewOnUpdate = if (settings.hasNonNull("showWhatsNewOnUpdate")) { count++; settings.optBool("showWhatsNewOnUpdate", true) } else null
         val excludedApps = settings.optArr("excludedApps")?.let { arr ->
             count++
-            val list = ArrayList<String>(arr.size())
+            val packages = LinkedHashSet<String>()
             for (el in arr) {
-                if (el.isJsonPrimitive) {
-                    val pkg = el.asString
-                    if (pkg.isNotBlank()) list.add(pkg)
-                }
+                if (!el.isJsonPrimitive || !el.asJsonPrimitive.isString) return invalidNativeField("excludedApps")
+                packages.add(el.asString.trim())
             }
-            VelaSettingsStore.sanitizePackageList(list)
+            val clean = VelaSettingsStore.sanitizePackageList(packages)
+            if (clean.size != packages.size) return invalidNativeField("excludedApps")
+            clean
         }
 
         if (count == 0) {
@@ -550,12 +728,14 @@ object VelaBackupManager {
             autopilotEnabled = autopilotEnabled,
             surfaceTheme = surfaceTheme,
             accentPreset = accentPreset,
+            interfaceScale = interfaceScale,
             animationsEnabled = animationsEnabled,
             engineOperatingMode = engineOperatingMode,
             expertMode = expertMode,
             largeFont = largeFont,
             vpnMode = vpnMode,
             lanProxyEnabled = lanProxyEnabled,
+            showSocks5OnHome = showSocks5OnHome,
             proxyIp = proxyIp,
             proxyPort = proxyPort,
             ipStackMode = ipStackMode,
@@ -590,7 +770,9 @@ object VelaBackupManager {
             targetWarpSplitEnabled = targetWarpSplitEnabled,
             hybridYoutubeAlwaysWarp = hybridYoutubeAlwaysWarp,
             masqueTransport = masqueTransport,
+            telegramWebViaAwg = telegramWebViaAwg,
             masqueSni = masqueSni,
+            masqueEndpoint = masqueEndpoint,
             warpIpv4Only = warpIpv4Only,
             warpEndpointPreset = warpEndpointPreset,
             awgJunkPreset = awgJunkPreset,
@@ -619,6 +801,8 @@ object VelaBackupManager {
             appLanguage = appLanguage,
             autoConnect = autoConnect,
             autostartOnBoot = autostartOnBoot,
+            autoCheckUpdates = autoCheckUpdates,
+            showWhatsNewOnUpdate = showWhatsNewOnUpdate,
             excludedPackages = excludedApps,
         )
     }
@@ -918,6 +1102,7 @@ object VelaBackupManager {
             targetWarpSplitEnabled = targetWarpSplitEnabled,
             hybridYoutubeAlwaysWarp = hybridYoutubeAlwaysWarp,
             masqueTransport = masqueTransport,
+            masqueEndpoint = MasqueAddress.inherited(warpEndpointPreset, customWarpEndpoint),
             warpIpv4Only = warpIpv4Only,
             warpEndpointPreset = warpEndpointPreset,
             awgJunkPreset = awgJunkPreset,
@@ -944,26 +1129,71 @@ object VelaBackupManager {
         )
     }
 
-    private fun applyParsedBackup(appCtx: Context, parsed: ParsedBackupConfig) {
-        val currentTuning = VelaSettingsStore.load(appCtx)
+    internal fun planRestore(
+        parsed: ParsedBackupConfig,
+        currentTuning: VelaTuningSettings,
+        isMobile: Boolean,
+        customAwgAvailable: Boolean = false,
+        confirmed: ConfirmedSiteRoutes? = null,
+    ): BackupRestorePlan {
+        require(parsed.ok)
+        val savedMode = parsed.routingMode ?: parsed.engineOperatingMode?.let {
+            when (it) {
+                "dpi_only" -> TunnelRoutingMode.DPI_ONLY
+                "warp_only" -> TunnelRoutingMode.FULL_WARP_MASQUE
+                else -> TunnelRoutingMode.HYBRID_WARP_SPLIT
+            }
+        }
+        val split = parsed.modeSplitByNetwork ?: currentTuning.modeSplitByNetwork
+        val wifi = parsed.wifiRoutingMode ?: currentTuning.wifiRoutingMode
+        val mobile = parsed.mobileRoutingMode ?: currentTuning.mobileRoutingMode
+        val activeSlot = if (isMobile) mobile else wifi
+        val importedSlot = if (isMobile) parsed.mobileRoutingMode else parsed.wifiRoutingMode
+        val targetMode = when {
+            savedMode == null && parsed.modeSplitByNetwork == null && importedSlot == null -> null
+            split && activeSlot.isNotBlank() -> TunnelRoutingMode.fromKey(activeSlot)
+            else -> savedMode
+        }
+        // Only derive the operating mode. A restore must never edit either network slot.
+        val operatingMode = targetMode?.let {
+            VelaWarpController.syncTuningForManualModeSelection(currentTuning, it, isMobile).engineOperatingMode
+        } ?: currentTuning.engineOperatingMode
         val effectiveIpStackMode = when {
             parsed.ipStackMode != null -> parsed.ipStackMode
             parsed.warpIpv4Only == true -> "ipv4_only"
             parsed.warpIpv4Only == false && currentTuning.ipStackMode == "ipv4_only" -> "auto"
             else -> currentTuning.ipStackMode
         }
-        val effectiveWarpIpv4Only = parsed.warpIpv4Only ?: (effectiveIpStackMode == "ipv4_only")
-        VelaSettingsStore.save(
-            appCtx,
-            currentTuning.copy(
+        val sites = SiteFilterRules.routes(
+            parsed.customSplitDomains ?: currentTuning.customSplitDomains,
+            parsed.customBypassDomains ?: currentTuning.customBypassDomains,
+            preferWarp = confirmed?.throughWarp == true,
+        )
+        // Recompute the intersection at confirmation time. A stale choice never covers new sites.
+        val conflicts = if (sites.overlaps == confirmed?.sites) emptyList() else sites.overlaps
+        // Check the final routes after resolving exact duplicates. Choosing WARP for a
+        // child must never silently remove the direct parent that covers other sites.
+        val importsSites = parsed.customSplitDomains != null || parsed.customBypassDomains != null
+        val blockedBy = if (importsSites && conflicts.isEmpty()) {
+            SiteFilterRules.directParent(sites.warp.split(','), sites.direct.split(','))
+        } else null
+        val wantsCustom = parsed.customAwgConfigEnabled ?: currentTuning.customAwgConfigEnabled
+        return BackupRestorePlan(
+            needsAwgFile = wantsCustom && !customAwgAvailable,
+            conflictingSites = conflicts,
+            blockedBy = blockedBy,
+            targetMode = targetMode,
+            tuning = currentTuning.copy(
                 surfaceTheme = parsed.surfaceTheme ?: currentTuning.surfaceTheme,
                 accentPreset = parsed.accentPreset ?: currentTuning.accentPreset,
                 animationsEnabled = parsed.animationsEnabled ?: currentTuning.animationsEnabled,
-                engineOperatingMode = parsed.engineOperatingMode ?: currentTuning.engineOperatingMode,
+                engineOperatingMode = operatingMode,
                 expertMode = parsed.expertMode ?: currentTuning.expertMode,
                 largeFont = parsed.largeFont ?: currentTuning.largeFont,
+                interfaceScale = parsed.interfaceScale ?: currentTuning.interfaceScale,
                 vpnMode = parsed.vpnMode ?: currentTuning.vpnMode,
                 lanProxyEnabled = parsed.lanProxyEnabled ?: currentTuning.lanProxyEnabled,
+                showSocks5OnHome = parsed.showSocks5OnHome ?: currentTuning.showSocks5OnHome,
                 proxyIp = parsed.proxyIp ?: currentTuning.proxyIp,
                 proxyPort = parsed.proxyPort ?: currentTuning.proxyPort,
                 ipStackMode = effectiveIpStackMode,
@@ -997,20 +1227,22 @@ object VelaBackupManager {
                 autopilotWarpFallback = parsed.autopilotWarpFallback ?: currentTuning.autopilotWarpFallback,
                 targetWarpSplitEnabled = parsed.targetWarpSplitEnabled ?: currentTuning.targetWarpSplitEnabled,
                 hybridYoutubeAlwaysWarp = parsed.hybridYoutubeAlwaysWarp ?: currentTuning.hybridYoutubeAlwaysWarp,
+                telegramWebViaAwg = parsed.telegramWebViaAwg ?: currentTuning.telegramWebViaAwg,
                 masqueTransport = parsed.masqueTransport ?: currentTuning.masqueTransport,
                 masqueSni = parsed.masqueSni ?: currentTuning.masqueSni,
-                warpIpv4Only = effectiveWarpIpv4Only,
+                masqueEndpoint = parsed.masqueEndpoint ?: currentTuning.masqueEndpoint,
+                warpIpv4Only = effectiveIpStackMode == "ipv4_only",
                 warpEndpointPreset = parsed.warpEndpointPreset ?: currentTuning.warpEndpointPreset,
                 awgJunkPreset = parsed.awgJunkPreset ?: currentTuning.awgJunkPreset,
                 awgI1Preset = parsed.awgI1Preset ?: currentTuning.awgI1Preset,
                 warpDnsPreset = parsed.warpDnsPreset ?: currentTuning.warpDnsPreset,
-                customSplitDomains = parsed.customSplitDomains ?: currentTuning.customSplitDomains,
-                customBypassDomains = parsed.customBypassDomains ?: currentTuning.customBypassDomains,
-                modeSplitByNetwork = parsed.modeSplitByNetwork ?: currentTuning.modeSplitByNetwork,
-                wifiRoutingMode = parsed.wifiRoutingMode ?: currentTuning.wifiRoutingMode,
-                mobileRoutingMode = parsed.mobileRoutingMode ?: currentTuning.mobileRoutingMode,
+                customSplitDomains = sites.warp,
+                customBypassDomains = sites.direct,
+                modeSplitByNetwork = split,
+                wifiRoutingMode = wifi,
+                mobileRoutingMode = mobile,
                 customWarpEndpoint = parsed.customWarpEndpoint ?: currentTuning.customWarpEndpoint,
-                customAwgConfigEnabled = parsed.customAwgConfigEnabled ?: currentTuning.customAwgConfigEnabled,
+                customAwgConfigEnabled = wantsCustom,
                 customAwgFallbackCfEndpoints = parsed.customAwgFallbackCfEndpoints ?: currentTuning.customAwgFallbackCfEndpoints,
                 telegramSmartRouting = parsed.telegramSmartRouting ?: currentTuning.telegramSmartRouting,
                 tgSyncWithVpn = parsed.tgSyncWithVpn ?: currentTuning.tgSyncWithVpn,
@@ -1027,34 +1259,43 @@ object VelaBackupManager {
                 appLanguage = parsed.appLanguage ?: currentTuning.appLanguage,
                 autoConnect = parsed.autoConnect ?: currentTuning.autoConnect,
                 autostartOnBoot = parsed.autostartOnBoot ?: currentTuning.autostartOnBoot,
+                autoCheckUpdates = parsed.autoCheckUpdates ?: currentTuning.autoCheckUpdates,
+                showWhatsNewOnUpdate = parsed.showWhatsNewOnUpdate ?: currentTuning.showWhatsNewOnUpdate,
                 excludedPackages = parsed.excludedPackages ?: currentTuning.excludedPackages,
             ),
         )
+    }
 
-        val targetMode = parsed.routingMode ?: parsed.engineOperatingMode?.let {
-            when (it) {
-                "dpi_only" -> TunnelRoutingMode.DPI_ONLY
-                "warp_only" -> TunnelRoutingMode.FULL_WARP_MASQUE
-                else -> TunnelRoutingMode.HYBRID_WARP_SPLIT
-            }
+    private fun applyPlan(
+        appCtx: Context,
+        parsed: ParsedBackupConfig,
+        currentTuning: VelaTuningSettings,
+        plan: BackupRestorePlan,
+        vpnRunning: Boolean,
+        vpnNetKey: String,
+        isMobile: Boolean,
+    ): Boolean {
+        check(plan.ready)
+        val (tuning, targetMode) = plan
+        if ((parsed.appListType != null || parsed.excludedPackages != null) &&
+            tuning.appListType.trim().equals("whitelist", ignoreCase = true) &&
+            appCtx.countInstalledVpnApps(tuning.excludedPackages) == 0
+        ) {
+            VelaNative.appendHostLog(
+                "app_filter",
+                "whitelist rejected stage=backup requested=${tuning.excludedPackages.size} accepted=0",
+            )
+            return false
         }
+        val saved = VelaSettingsStore.save(appCtx, tuning)
         parsed.dpiPreset?.let { VelaDpiProxyController.setPreset(appCtx, it) }
-        if (targetMode != null) {
-            VelaWarpController.setMode(appCtx, targetMode)
-        }
+        if (targetMode != null) VelaWarpController.syncSavedModeOnly(appCtx, targetMode)
         parsed.autopilotEnabled?.let { apEnabled ->
-            val vpnRunning = VelaVpnService.isRunning.value
             val standaloneRunning = VelaDpiProxyController.state.value.running
             val curMode = VelaWarpController.state.value.mode
             val effectiveVpnForAutopilot = vpnRunning &&
                 curMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
                 curMode != TunnelRoutingMode.FULL_WARP_AWG
-            val (_, vpnNetKey) = VelaVpnService.currentNetworkContext()
-            val isMobile = if (vpnRunning) {
-                VelaVpnService.currentNetworkContext().first
-            } else {
-                VelaDpiProxyController.isCellularActive(appCtx)
-            }
             VelaAutopilotController.setEnabled(
                 context = appCtx,
                 enabled = apEnabled,
@@ -1065,12 +1306,17 @@ object VelaBackupManager {
                 preferredPreset = VelaDpiProxyController.state.value.preset,
             )
         }
-        if (targetMode == null) {
+        if (targetMode == null || plan.resolveNetworkAtApply) {
+            // Re-evaluate the physical network under the service lock if it changed during import.
             VelaVpnService.onLiveTuningChanged(appCtx)
+        } else {
+            // A same-mode import may still change app filters, site lists or DNS.
+            VelaVpnService.onLiveRoutingModeChanged(appCtx, targetMode, forceRestart = saved != currentTuning)
         }
         VelaDpiProxyController.onLiveTuningChanged(appCtx)
         VelaTelegramProxyController.onLiveTuningChanged(appCtx)
         VelaQuickTileService.requestSync(appCtx)
+        return true
     }
 
     private fun JsonObject.hasNonNull(key: String): Boolean {

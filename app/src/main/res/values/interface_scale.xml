@@ -1,0 +1,8 @@
+<resources>
+    <string name="ui_interface_scale">Interface scale</string>
+    <string name="ui_scale_auto">Auto</string>
+    <string name="ui_scale_compact">Compact</string>
+    <string name="ui_scale_standard">Standard</string>
+    <string name="ui_scale_large">Large</string>
+    <string name="ui_scale_system">System</string>
+</resources>

@@ -1,0 +1,9 @@
+<resources>
+    <string name="xr_doc_json_links">JSON link list</string>
+    <string name="xr_refresh_sources">Subscriptions updated · %1$d of %2$d</string>
+    <string name="xr_refresh_empty">No enabled subscriptions to update.</string>
+    <string name="xr_saved_catalog">Using the saved list</string>
+    <string name="xr_last_subscription_update">Last successful update · %1$s</string>
+    <string name="xr_server_retry">You can retry after %1$s.</string>
+    <string name="xr_recovery_queued">Android scheduled one retry for unreachable sources. It requires a network connection and can run in 15 minutes or later.</string>
+</resources>

@@ -5,9 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
+import app.velamirel.client.core.VelaNative
 import app.velamirel.client.dpi.VelaDpiProxyController
 import app.velamirel.client.settings.VelaSettingsStore
 import app.velamirel.client.tg.VelaTelegramProxyController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class VelaBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -18,29 +22,65 @@ class VelaBootReceiver : BroadcastReceiver() {
             return
         }
         val appCtx = context.applicationContext
+        VelaNative.initLogFile(appCtx)
+        val source = if (action == Intent.ACTION_BOOT_COMPLETED) "boot" else "package_updated"
         val tuning = VelaSettingsStore.load(appCtx)
         if (tuning.vpnMode == "proxy") {
-            val shouldStartDpi = tuning.autostartOnBoot || VelaDpiProxyController.wasDesiredRunning(appCtx)
-            if (shouldStartDpi) {
-                VelaDpiProxyController.startIfNotRunning(appCtx)
+            if (!VelaVpnService.isRunning.value && VelaVpnService.wasDesiredRunning(appCtx)) {
+                VelaKeepAliveReceiver.cancelVpnRevive(appCtx)
+                VelaVpnService.setDesiredRunning(appCtx, false)
             }
-            if (tuning.tgAutostart || VelaTelegramProxyController.wasDesiredRunning(appCtx)) {
-                VelaTelegramProxyController.startIfNotRunning(appCtx)
+            val startup = tuning.bootProxyActions(
+                vpnActive = VelaVpnService.isRunning.value,
+                socksRequested = VelaDpiProxyController.wasDesiredRunning(appCtx),
+                telegramRequested = VelaTelegramProxyController.wasDesiredRunning(appCtx),
+            )
+            startProxies(appCtx, source, startup.startSocks, startup.startTelegram)
+            return
+        }
+        if (tuning.autostartOnBoot || VelaVpnService.wasDesiredRunning(appCtx)) {
+            if (VpnService.prepare(appCtx) == null) {
+                val startIntent = Intent(appCtx, VelaVpnService::class.java)
+                    .setAction(VelaVpnService.ACTION_START)
+                    .putExtra(VelaLifecycleLog.EXTRA_START_SOURCE, source)
+                runCatching { ContextCompat.startForegroundService(appCtx, startIntent) }
+                    .onFailure {
+                        VelaLifecycleLog.recovery("vpn", source, "start_rejected_${it.javaClass.simpleName}")
+                    }
+            } else {
+                VelaLifecycleLog.recovery("vpn", source, "skipped_not_authorized")
             }
+        }
+        if (tuning.tgAutostart || VelaTelegramProxyController.wasDesiredRunning(appCtx)) {
+            startProxies(appCtx, source, socks = false, telegram = true)
+        }
+    }
+
+    private fun startProxies(appCtx: Context, source: String, socks: Boolean, telegram: Boolean) {
+        if (!socks && !telegram) {
             VelaProxyForegroundService.sync(appCtx)
             return
         }
-        val shouldStartVpn = (tuning.autostartOnBoot || VelaVpnService.wasDesiredRunning(appCtx)) &&
-            VpnService.prepare(appCtx) == null
-        if (shouldStartVpn) {
-            val startIntent = Intent(appCtx, VelaVpnService::class.java).apply {
-                this.action = VelaVpnService.ACTION_START
+        // The first successful bind publishes the desired flag and requests foreground
+        // ownership. Keep the broadcast alive until those IO jobs have actually run.
+        val result = goAsync()
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            try {
+                val jobs = listOfNotNull(
+                    if (socks) VelaDpiProxyController.startIfNotRunning(appCtx, fromBoot = true) else null,
+                    if (telegram) VelaTelegramProxyController.startIfNotRunning(appCtx, source, fromBoot = true) else null,
+                )
+                if (!bootJobs.await(jobs)) {
+                    VelaLifecycleLog.recovery("proxy_service", source, "boot_start_timeout")
+                }
+            } finally {
+                result.finish()
             }
-            runCatching { ContextCompat.startForegroundService(appCtx, startIntent) }
         }
-        if (tuning.tgAutostart || VelaTelegramProxyController.wasDesiredRunning(appCtx)) {
-            VelaTelegramProxyController.startIfNotRunning(appCtx)
-            VelaProxyForegroundService.sync(appCtx)
-        }
+    }
+
+    companion object {
+        private val bootJobs = BootProxyJobs()
+        internal fun cancelProxyStartup() = bootJobs.cancel()
     }
 }

@@ -1,0 +1,15 @@
+<resources>
+    <string name="notice_vpn_running">VPN running · %1$s</string>
+    <string name="notice_offline">No network · VPN is still running</string>
+    <string name="notice_offline_waiting">No network · Waiting for a connection</string>
+    <string name="notice_traffic_pending">Waiting for traffic statistics</string>
+    <string name="notice_proxy_starting">Starting proxy services</string>
+    <string name="notice_stop_both">Stop both proxies</string>
+    <string name="notice_stop_socks">Stop SOCKS5</string>
+    <string name="notice_stop_telegram">Stop Telegram Proxy</string>
+    <string name="notice_stop_proxies">Stop proxy services</string>
+    <string name="tile_stop_xray">Xray · Stop</string>
+    <string name="tile_legacy_xray_stop">Stop · %1$s</string>
+    <string name="tile_permission_hint">Open Vela Mirel to allow VPN access</string>
+    <string name="tile_start_failed">VPN could not start. Open Vela Mirel.</string>
+</resources>

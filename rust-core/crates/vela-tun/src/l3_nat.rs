@@ -27,18 +27,35 @@ pub fn extract_ip_proto(pkt: &[u8]) -> Option<u8> {
 /// Returns `true` if `pkt` targets loopback, unspecified, multicast, RFC 1918, CGNAT, link-local,
 /// ULA, or Virtual TUN DNS addresses that must never be forwarded into a remote WARP peer.
 pub fn is_disallowed_warp_dst(pkt: &[u8]) -> bool {
+    is_disallowed_warp_dst_allowing_dns(pkt, None)
+}
+
+/// Same safety check as [`is_disallowed_warp_dst`], except UDP port 53 targeting the exact
+/// tunnel-configured DNS server (`allowed_private_dns_v4`) is permitted even in RFC 1918/CGNAT
+/// ranges (e.g. `10.8.0.1` or `100.64.0.1` inside custom AmneziaWG tunnels).
+pub fn is_disallowed_warp_dst_allowing_dns(
+    pkt: &[u8],
+    allowed_private_dns_v4: Option<Ipv4Addr>,
+) -> bool {
     if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
         let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
         let o = dst.octets();
         let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64; // 100.64.0.0/10
-        return dst.is_loopback()
+        if dst.is_loopback()
             || dst.is_unspecified()
             || dst.is_multicast()
             || dst.is_broadcast()
-            || dst.is_private()
             || dst.is_link_local()
-            || is_cgnat
-            || dst == vela_dns::VIRTUAL_TUN_DNS_V4;
+            || dst == vela_dns::VIRTUAL_TUN_DNS_V4
+        {
+            return true;
+        }
+        if dst.is_private() || is_cgnat {
+            let is_allowed_dns = allowed_private_dns_v4 == Some(dst)
+                && crate::parse_l3_udp(pkt).is_some_and(|u| u.dst_port == 53);
+            return !is_allowed_dns;
+        }
+        return false;
     }
     if pkt.len() >= 40 && (pkt[0] >> 4) == 6 {
         let mut oct = [0u8; 16];
@@ -177,7 +194,18 @@ pub fn translate_outbound_for_warp(
     warp_v6: Option<Ipv6Addr>,
     mss_clamp_counter: &AtomicU64,
 ) -> bool {
-    if is_disallowed_warp_dst(pkt) {
+    translate_outbound_for_warp_allowing_dns(pkt, warp_v4, warp_v6, None, mss_clamp_counter)
+}
+
+/// Same as [`translate_outbound_for_warp`], while permitting UDP port 53 to `allowed_private_dns_v4`.
+pub fn translate_outbound_for_warp_allowing_dns(
+    pkt: &mut [u8],
+    warp_v4: Ipv4Addr,
+    warp_v6: Option<Ipv6Addr>,
+    allowed_private_dns_v4: Option<Ipv4Addr>,
+    mss_clamp_counter: &AtomicU64,
+) -> bool {
+    if is_disallowed_warp_dst_allowing_dns(pkt, allowed_private_dns_v4) {
         return false;
     }
     if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {

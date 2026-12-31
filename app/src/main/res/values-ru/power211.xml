@@ -1,0 +1,21 @@
+<resources>
+    <string name="power211_unknown">Не удалось проверить</string>
+    <string name="power211_restricted">Фон ограничен</string>
+    <string name="power211_background">Фоновая работа в Android</string>
+    <string name="power211_background_ok">Android не сообщает об ограничении фоновой работы. Прошивка может применять свои правила.</string>
+    <string name="power211_background_blocked">Android ограничивает фоновую работу. Проверьте расход батареи в настройках приложения.</string>
+    <string name="power211_background_changed">Раньше ограничений фона в Android не было. Сейчас они включены. Проверьте расход батареи приложения.</string>
+    <string name="power211_unavailable">Сейчас Android не сообщает статус. Проверьте настройку вручную.</string>
+    <string name="power211_battery_changed">Раньше Android подтверждал исключение, сейчас нет. Откройте настройки и проверьте его снова.</string>
+    <string name="power211_notifications_changed">Раньше Android разрешал уведомления. Сейчас они отключены.</string>
+    <string name="power211_oem_title">Батарея (%1$s)</string>
+    <string name="power211_oem_desc">Если открылись сведения о приложении, выберите «Питание» → «Контроль активности» → «Нет ограничений».</string>
+    <string name="power211_review_battery">Я проверил режим батареи</string>
+    <string name="power211_autostart">Автозапуск (%1$s)</string>
+    <string name="power211_review_note">Vela сохраняет ваши отметки. Проверьте настройки прошивки снова, если приложение перестало работать в фоне.</string>
+    <string name="power211_clear">Не ограничено</string>
+    <string name="power211_checking">Проверяем…</string>
+    <string name="power211_confirming">После запуска показание бывает временным. Повторная проверка через 15 секунд.</string>
+    <string name="power211_hyper_status">Сейчас Android не подтверждает исключение. В HyperOS при этом может оставаться режим «Нет ограничений».</string>
+    <string name="power211_hyper_changed">Раньше Android подтверждал исключение при повторной проверке, сейчас нет. Режим «Нет ограничений» в HyperOS проверяется отдельно.</string>
+</resources>

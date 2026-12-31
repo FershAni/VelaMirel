@@ -1,0 +1,31 @@
+<resources>
+    <string name="settings_next_proxy">Следующий запуск · Прокси</string>
+    <string name="settings_vpn_to_proxy">Сейчас работает VPN. После отключения главная кнопка запустит SOCKS5.</string>
+    <string name="settings_xray_to_proxy">Сейчас активен режим Xray. После отключения главная кнопка запустит SOCKS5.</string>
+    <string name="settings_both_active">VPN и SOCKS5</string>
+    <string name="settings_both_detail">Сейчас работают VPN и SOCKS5. Сначала главная кнопка отключит VPN, затем она будет управлять SOCKS5.</string>
+    <string name="settings_xray_both_active">Xray и SOCKS5</string>
+    <string name="settings_xray_both_detail">Сейчас активен режим Xray и запущен SOCKS5. После отключения Xray главная кнопка будет управлять SOCKS5.</string>
+    <string name="settings_proxy_running">SOCKS5 запущен</string>
+    <string name="settings_proxy_running_detail">SOCKS5 запущен только для приложений с настроенным прокси.</string>
+    <string name="settings_next_vpn">Следующий запуск · VPN</string>
+    <string name="settings_proxy_to_vpn">SOCKS5 работает отдельно. Главная кнопка запустит VPN.</string>
+    <string name="settings_invalid_proxy_port">Введите порт от 1024 до 65535</string>
+    <string name="settings_invalid_warp_address">Введите адрес и порт, например example.org:443</string>
+    <string name="settings_warp_address_saved">Свой адрес сохранён. Чтобы использовать его, выберите «Свой».</string>
+    <string name="settings_forget_warp_address">Забыть адрес</string>
+    <string name="settings_forget_warp_confirm">Удалить адрес?</string>
+    <string name="settings_manual_auto">Исключено вручную — %1$d · Автообход РФ включён</string>
+    <string name="settings_direct_apps">Что идёт напрямую</string>
+    <string name="settings_filter_scope">Правила основного VPN</string>
+    <string name="settings_filter_xray">У Xray свои правила. Здесь показаны настройки основного VPN.</string>
+    <string name="settings_direct_system">Vela Mirel, Google Play Маркет и компоненты входа в общественные сети идут напрямую. Остальные исключения зависят от фильтра.</string>
+    <string name="settings_direct_other">Через VPN идут только выбранные приложения. Остальные идут напрямую. Автообход РФ в этом режиме не применяется.</string>
+    <string name="settings_direct_scope">Показаны приложения, которые Android разрешает видеть Vela. Список составлен по правилам фильтра, без проверки трафика.</string>
+    <string name="settings_no_visible_apps">Не удалось найти видимые приложения для этого списка.</string>
+    <string name="settings_not_selected">Не выбрано для VPN</string>
+    <string name="settings_system_exception">Системное исключение</string>
+    <string name="settings_manual_and_auto">Вручную и автоматически</string>
+    <string name="settings_manual">Вручную</string>
+    <string name="settings_auto_ru">Автообход РФ</string>
+</resources>

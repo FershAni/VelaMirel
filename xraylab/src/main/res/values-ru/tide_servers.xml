@@ -1,0 +1,7 @@
+<resources>
+    <string name="tide_server_help">Как выбрать сервер</string>
+    <string name="tide_empty_servers">Настройте доступ через сервер</string>
+    <string name="tide_empty_subscriptions">У вас пока нет подписок</string>
+    <string name="tide_probe_only">Проверка не включает VPN.</string>
+    <string name="tide_server_origin">Профили берутся из включённых подписок и добавленных файлов.</string>
+</resources>

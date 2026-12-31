@@ -1,0 +1,27 @@
+<resources>
+    <string name="tide_mode_title">Connection mode</string>
+    <string name="tide_mode_current">Mode · %1$s</string>
+    <string name="tide_mode_back">Back</string>
+    <string name="tide_mode_dpi_short">Direct, without a VPN server</string>
+    <string name="tide_mode_awg_short">Via WARP or your own server</string>
+    <string name="tide_mode_masque_short">WARP when AWG fails</string>
+    <string name="tide_mode_xray_short">Via the selected server</string>
+    <string name="tide_mode_warp_short">Hybrid with Vela rules</string>
+    <string name="tide_mode_mixed_short">Hybrid with your own rules</string>
+    <string name="tide_mode_dpi">Connect directly to websites and watch videos without a VPN server.</string>
+    <string name="tide_mode_awg">Route traffic through WARP (Cloudflare VPN) or your own AmneziaWG server.</string>
+    <string name="tide_mode_masque">Try this way to connect to WARP if AWG fails.</string>
+    <string name="tide_mode_xray">Use a server from a profile or subscription for all apps.</string>
+    <string name="tide_mode_hybrid">Use a VPN for some websites and apps, and connect directly to others.</string>
+    <string name="tide_mode_warp">Vela uses built-in rules to split traffic between DPI and WARP.</string>
+    <string name="tide_mode_mixed">Choose websites and apps for DPI. Everything else goes through your Xray server.</string>
+    <string name="tide_mode_intro">Choose which connections use the VPN and which go directly.</string>
+    <string name="tide_mode_example">DPI + WARP example</string>
+    <string name="tide_mode_video">YouTube videos</string>
+    <string name="tide_mode_calls">Telegram calls</string>
+    <string name="tide_mode_via_warp">WARP</string>
+    <string name="tide_mode_about">How do the rules work?</string>
+    <string name="tide_mode_show">Show details</string>
+    <string name="tide_mode_hide">Hide details</string>
+    <string name="tide_mode_rules">DPI + WARP uses your service list and settings. For example, you can route YouTube through WARP.\n\nDPI + Xray uses DPI for TCP connections to selected websites and apps, unless an Xray rule takes priority. All other TCP traffic, UDP and regular DNS requests go through Xray.</string>
+</resources>

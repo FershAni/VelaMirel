@@ -1,0 +1,5 @@
+<resources>
+    <string name="xr_happ_external">Open the protected link in Happ. Vela needs a standard subscription link or a compatible profile.</string>
+    <string name="xr_txt_unavailable">File picker unavailable. You can paste a link manually.</string>
+    <string name="xr_txt_error">Cannot read file. Check the format, contents and size (up to 8 MiB). Text must use UTF-8.</string>
+</resources>

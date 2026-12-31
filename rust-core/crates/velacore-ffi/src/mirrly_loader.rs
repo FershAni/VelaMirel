@@ -11,6 +11,7 @@ pub type LogCb = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
 pub struct MirrlySymbols {
     pub set_protect_socket_cb: unsafe extern "C" fn(ProtectSocketCb),
     pub set_log_cb: unsafe extern "C" fn(LogCb, *mut c_void),
+    pub set_runtime_worker_threads: Option<unsafe extern "C" fn(c_int) -> c_int>,
     pub start_proxy:
         unsafe extern "C" fn(*const c_char, c_int, *const c_char, *const c_char, c_int) -> c_int,
     pub start_socks5_proxy: unsafe extern "C" fn(*const c_char, c_int, c_int) -> c_int,
@@ -19,6 +20,7 @@ pub struct MirrlySymbols {
     pub stop_mtproto_proxy: unsafe extern "C" fn() -> c_int,
     pub stop_socks5_proxy: unsafe extern "C" fn() -> c_int,
     pub reset_network_sockets: unsafe extern "C" fn(),
+    pub soft_handover_reconnect: Option<unsafe extern "C" fn()>,
     pub suspend_network_sockets: unsafe extern "C" fn(),
     pub warmup_ws_pool: unsafe extern "C" fn(),
     pub on_screen_wakeup: unsafe extern "C" fn(),
@@ -136,6 +138,7 @@ fn load_mirrly_inner(
         let syms = MirrlySymbols {
             set_protect_socket_cb: resolve_sym(handle, c"SetProtectSocketCallback")?,
             set_log_cb: resolve_sym(handle, c"SetLogCallback")?,
+            set_runtime_worker_threads: resolve_sym(handle, c"SetRuntimeWorkerThreads").ok(),
             start_proxy: resolve_sym(handle, c"StartProxy")?,
             start_socks5_proxy: resolve_sym(handle, c"StartSocks5Proxy")?,
             get_mtproto_listen_port: resolve_sym(handle, c"GetMtprotoListenPort")?,
@@ -143,6 +146,7 @@ fn load_mirrly_inner(
             stop_mtproto_proxy: resolve_sym(handle, c"StopMtprotoProxy")?,
             stop_socks5_proxy: resolve_sym(handle, c"StopSocks5Proxy")?,
             reset_network_sockets: resolve_sym(handle, c"ResetNetworkSockets")?,
+            soft_handover_reconnect: resolve_sym(handle, c"SoftHandoverReconnect").ok(),
             suspend_network_sockets: resolve_sym(handle, c"SuspendNetworkSockets")?,
             warmup_ws_pool: resolve_sym(handle, c"WarmupWsPool")?,
             on_screen_wakeup: resolve_sym(handle, c"OnScreenWakeup")?,
@@ -190,7 +194,11 @@ fn load_mirrly_inner(
             free_string: resolve_sym(handle, c"FreeString")?,
         };
 
-        // Immediately register socket protection, logging, and Single-Authority AutoPilot=0
+        // Immediately configure worker threads (before OnceCell runtime init, MBC-004),
+        // socket protection, logging, and Single-Authority AutoPilot=0.
+        if let Some(set_workers) = syms.set_runtime_worker_threads {
+            let _ = set_workers(4);
+        }
         (syms.set_protect_socket_cb)(protect_cb);
         (syms.set_log_cb)(log_cb, std::ptr::null_mut());
         (syms.set_auto_pilot_enabled)(0);

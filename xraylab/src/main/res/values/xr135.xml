@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_json_totals">JSON entries %1$d · Compatible profiles %2$d</string>
+    <string name="xr_json_limit">Saved profile limit %1$d · Skipped due to this limit %2$d</string>
+    <string name="xr_json_details">Reasons and entry numbers</string>
+    <string name="xr_json_numbering">Entries in outbounds and proxies are numbered from 1 across all JSON groups in order.</string>
+    <string name="xr_json_sample">Entry numbers are shown for the first %1$d. Totals include all skipped entries.</string>
+    <string name="xr_json_numbers">Entries %1$s</string>
+    <string name="xr_json_malformed">Malformed JSON entry</string>
+    <string name="xr_json_too_long">Entry too long</string>
+    <string name="xr_reason_limit">Saved profile limit exceeded</string>
+</resources>

@@ -6,8 +6,16 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,20 +24,27 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -38,8 +53,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.velamirel.client.R
 import app.velamirel.client.autopilot.AutopilotUiState
+import app.velamirel.client.autopilot.RescanBlockReason
+import app.velamirel.client.autopilot.VelaAutopilotController
+import app.velamirel.client.autopilot.hasCurrentStrategy
+import app.velamirel.client.autopilot.rescanBlockReason
+import app.velamirel.client.core.AutopilotDecision
+import app.velamirel.client.core.AutopilotHealth
+import app.velamirel.client.core.AutopilotStatusSnapshot
 import app.velamirel.client.core.DpiPreset
+import app.velamirel.client.core.NetworkModeProbe
 import app.velamirel.client.core.TunnelRoutingMode
+import app.velamirel.client.core.forNetworkOwner
 import app.velamirel.client.ui.mirrly.LocalVelaPalette
 import app.velamirel.client.ui.mirrly.MirrlyActionRow
 import app.velamirel.client.ui.mirrly.MirrlyGroupCard
@@ -49,10 +73,53 @@ import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
 import app.velamirel.client.ui.mirrly.MirrlySwitchRow
 import app.velamirel.client.ui.mirrly.MirrlyTwoTapDangerButton
 import app.velamirel.client.ui.mirrly.adaptiveMaxWidth
-import app.velamirel.client.ui.mirrly.fadingEdges
-import app.velamirel.client.ui.mirrly.springPress
 import app.velamirel.client.ui.mirrly.velaFocusBorder
+import app.velamirel.client.vpn.PhysicalNetworkTracker
+import app.velamirel.client.vpn.VelaVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
+@Composable
+private fun currentEvidence(state: AutopilotUiState, vpnActive: Boolean): AutopilotStatusSnapshot {
+    val liveKey = if (vpnActive) {
+        VelaVpnService.currentNetworkContext().second
+    } else {
+        // Standalone SOCKS has no VPN tracker. Resolve once per session/link, off the UI thread.
+        val context = LocalContext.current.applicationContext
+        key(state.sessionId, PhysicalNetworkTracker.currentGeneration()) {
+            val standaloneKey by produceState<String?>(null) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { NetworkModeProbe.physical(context)?.second?.networkKey }.getOrNull()
+                }
+            }
+            standaloneKey
+        }
+    }
+    return state.forNetworkOwner(liveKey, vpnActive).snapshot
+}
+
+private val AutopilotDecision.messageId: Int
+    get() = when (this) {
+        AutopilotDecision.ADJUSTED_HANDSHAKES -> R.string.ap_adjusted_handshakes
+        AutopilotDecision.ADJUSTED_DATA -> R.string.ap_adjusted_data
+        AutopilotDecision.RESTORED -> R.string.ap_restored
+        AutopilotDecision.CONFIRMED -> R.string.ap_confirmed
+        AutopilotDecision.KEPT -> R.string.ap_kept
+        AutopilotDecision.RECOVERED -> R.string.ap_recovered
+        AutopilotDecision.SELECTED -> R.string.ap_selected
+    }
+
+private val AutopilotHealth.messageId: Int
+    get() = when (this) {
+        AutopilotHealth.DATA_OK -> R.string.ap_health_data_ok
+        AutopilotHealth.CONNECT_TIMEOUT -> R.string.ap_health_connect_timeout
+        AutopilotHealth.HANDSHAKE_ERRORS -> R.string.ap_health_handshake_errors
+        AutopilotHealth.DATA_STALLS -> R.string.ap_health_data_stalls
+        AutopilotHealth.MIXED -> R.string.ap_health_mixed
+        AutopilotHealth.INSUFFICIENT -> R.string.ap_health_insufficient
+    }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutopilotScreen(
     autopilotState: AutopilotUiState,
@@ -68,6 +135,7 @@ fun AutopilotScreen(
     onCopyText: (String, String) -> Unit = { _, _ -> },
     onSetEnabled: (Boolean) -> Unit,
     onRescanNow: () -> Unit,
+    onSwitchToAutomatic: () -> Unit,
     onClearCache: () -> Unit,
     onSelectManualPreset: (DpiPreset) -> Unit,
     onSwitchToWarp: () -> Unit,
@@ -79,194 +147,251 @@ fun AutopilotScreen(
         expandedInfoKey = if (expandedInfoKey == key) null else key
     }
 
-    val snap = autopilotState.snapshot
-    val showRescue = autopilotState.enabled &&
+    val blockReason = rescanBlockReason(
+        vpnActive = vpnActive,
+        engineActive = engineActive,
+        mode = currentMode,
+        manualStrategyActive = manualStrategyActive,
+        autopilotEnabled = autopilotState.enabled,
+    )
+    val blockReasonRes = when (blockReason) {
+        RescanBlockReason.FULL_WARP -> R.string.rescan_full_warp
+        RescanBlockReason.ENGINE_INACTIVE -> R.string.diag_idle_desc
+        RescanBlockReason.MANUAL_STRATEGY -> R.string.rescan_manual_strategy
+        RescanBlockReason.AUTOPILOT_DISABLED -> R.string.diag_manual_desc
+        null -> null
+    }
+    LaunchedEffect(blockReason) {
+        blockReason?.let(VelaAutopilotController::reportRescanAvailability)
+    }
+    val offline = if (blockReason == null) {
+        VelaAutopilotController.currentOwnerLink(vpnActive)
+            ?.offlineStatus(autopilotState.snapshot.cachedTriplets)
+    } else null
+    val snap = if (blockReason == null) {
+        offline ?: currentEvidence(autopilotState, vpnActive)
+    } else {
+        autopilotState.forNetworkOwner(null, vpnActive).snapshot
+    }
+    val showRescue = blockReason == null &&
         autopilotWarpFallback &&
         vpnActive &&
-        snap.recommendWarp &&
-        currentMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
-        currentMode != TunnelRoutingMode.FULL_WARP_AWG
+        snap.state == "warp_recommended" &&
+        snap.recommendWarp
+    val decision = snap.takeIf { it.state == "active" }?.decision
+    val runtimeHealth = snap.takeIf { it.state == "active" || it.state == "warp_recommended" }?.health
+
+    val (diagTitle, diagDetail, diagTint) = resolveHumanDiagnosis(
+        blockReason, snap.state, snap.diagnosis, palette.primary, palette.warning, palette.danger, palette.textMuted,
+    )
+    val explanation = blockReasonRes?.let { stringResource(it) }
+        ?: decision?.let { stringResource(it.messageId) } ?: diagDetail
+    val canRescan = blockReason == null && offline == null
+    val showVideo = blockReason == null && vpnActive && snap.state == "active"
+    val hasQuality = snap.hasActiveHistory || runtimeHealth != null || showVideo
+    val hasStrategy = snap.hasCurrentStrategy(blockReason)
+    val showEvidence = hasStrategy || hasQuality ||
+        blockReason == RescanBlockReason.MANUAL_STRATEGY ||
+        (blockReason == null && snap.state == "warp_recommended" && snap.tspuProfile.isNotBlank())
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .adaptiveMaxWidth()
-            .fadingEdges(topFadeHeight = 10.dp, bottomFadeHeight = 28.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        modifier = Modifier.adaptiveMaxWidth(540.dp).fillMaxSize()
+            .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            text = stringResource(R.string.autopilot_screen_title),
-            color = palette.textPrimary,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-        )
+        TideSectionHeader(title = stringResource(R.string.autopilot_screen_title))
 
-        // Group 1: Autopilot Control & Memory
-        Column(modifier = Modifier.fillMaxWidth()) {
-            MirrlyGroupHeader(title = stringResource(R.string.section_control))
-            MirrlyGroupCard {
-                MirrlySwitchRow(
-                    iconRes = R.drawable.ic_vela_autopilot,
-                    title = stringResource(R.string.autopilot_card_title),
-                    checked = autopilotState.enabled,
-                    onCheckedChange = onSetEnabled,
-                    infoKey = "ap_main",
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    helpText = stringResource(R.string.help_autopilot_toggle),
-                )
-
-                MirrlyHairlineDivider()
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.label_cached_strategies),
-                        color = palette.textPrimary,
-                        fontSize = 14.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "${snap.cachedTriplets}",
-                        color = palette.primary,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
+        MirrlyGroupCard(Modifier.padding(horizontal = 16.dp)) {
+            MirrlySwitchRow(
+                iconRes = R.drawable.ic_vela_autopilot,
+                title = stringResource(R.string.autopilot_card_title),
+                checked = autopilotState.enabled,
+                onCheckedChange = onSetEnabled,
+                infoKey = "ap_main",
+                expandedInfoKey = expandedInfoKey,
+                onToggleInfo = toggleInfo,
+                helpText = stringResource(R.string.help_autopilot_toggle),
+            )
+            Column(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                    .background(diagTint.copy(alpha = .08f), RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(9.dp).background(diagTint, CircleShape))
+                    Spacer(Modifier.width(9.dp))
+                    Text(diagTitle, color = palette.textPrimary, fontSize = 19.sp,
+                        lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (explanation != null) {
+                    Text(explanation, color = palette.textMuted, fontSize = 14.sp, lineHeight = 20.sp)
+                }
+                if (blockReason == null && snap.state == "probing") {
+                    LinearProgressIndicator(
+                        color = palette.primary, trackColor = palette.border,
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
                     )
                 }
-
-                MirrlyHairlineDivider()
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val canProbe = autopilotState.enabled &&
-                        engineActive &&
-                        (!vpnActive || (currentMode != TunnelRoutingMode.FULL_WARP_MASQUE && currentMode != TunnelRoutingMode.FULL_WARP_AWG))
                     MirrlyOutlinePill(
                         label = stringResource(R.string.action_rescan_autopilot),
-                        active = canProbe,
-                        enabled = canProbe,
+                        active = canRescan, enabled = canRescan, maxLines = 2,
+                        modifier = Modifier.heightIn(min = 48.dp),
                         onClick = onRescanNow,
                     )
-                    MirrlyTwoTapDangerButton(
-                        idleLabel = stringResource(R.string.action_reset_cache),
-                        confirmLabel = stringResource(R.string.action_reset_cache_confirm),
-                        onConfirm = onClearCache,
-                    )
-                }
-
-                MirrlyHairlineDivider()
-
-                    MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_dpi,
-                    title = stringResource(R.string.studio_title),
-                    valueText = if (manualStrategyActive) {
-                        manualStrategyName.ifBlank { stringResource(R.string.studio_custom_short) }
-                    } else {
-                        stringResource(R.string.value_open)
-                    },
-                    accentValue = manualStrategyActive,
-                    trailingChevron = true,
-                    onClick = onOpenStrategyStudio,
-                )
-                MirrlyHairlineDivider()
-                MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_diagnostics,
-                    title = stringResource(R.string.network_test_title),
-                    valueText = stringResource(R.string.action_network_test),
-                    accentValue = true,
-                    trailingChevron = true,
-                    onClick = onOpenNetworkTest,
-                )
-            }
-        }
-
-        // Group 2: Channel Diagnosis & Verified Telemetry
-        Column(modifier = Modifier.fillMaxWidth()) {
-            MirrlyGroupHeader(title = stringResource(R.string.section_diagnosis))
-            MirrlyGroupCard {
-                val (diagTitle, diagDetail, diagTint) = resolveHumanDiagnosis(
-                    enabled = autopilotState.enabled,
-                    engineActive = engineActive,
-                    state = snap.state,
-                    diagnosis = snap.diagnosis,
-                    palettePrimary = palette.primary,
-                    paletteWarning = palette.warning,
-                    paletteDanger = palette.danger,
-                    paletteMuted = palette.textMuted,
-                )
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = diagTitle,
-                        color = diagTint,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = diagDetail,
-                        color = palette.textMuted,
-                        fontSize = 12.5.sp,
-                        lineHeight = 17.sp,
-                    )
-                    if (snap.state == "probing") {
-                        Spacer(Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            color = palette.primary,
-                            trackColor = palette.border,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp),
+                    if (blockReason == RescanBlockReason.MANUAL_STRATEGY) {
+                        MirrlyOutlinePill(
+                            label = stringResource(R.string.action_switch_to_automatic),
+                            active = true, maxLines = 3,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            onClick = onSwitchToAutomatic,
                         )
                     }
                     if (showRescue) {
-                        Spacer(Modifier.height(4.dp))
                         MirrlyOutlinePill(
                             label = stringResource(R.string.action_switch_to_warp),
-                            active = true,
-                            accentColor = palette.warning,
+                            active = true, accentColor = palette.warning, maxLines = 3,
+                            modifier = Modifier.heightIn(min = 48.dp),
                             onClick = onSwitchToWarp,
                         )
                     }
                 }
+            }
+        }
 
-                MirrlyHairlineDivider()
+        AnimatedVisibility(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            visible = !autopilotState.enabled,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                MirrlyGroupHeader(title = stringResource(R.string.section_manual_preset))
+                MirrlyGroupCard(Modifier.selectableGroup()) {
+                    DpiPreset.entries.forEachIndexed { idx, preset ->
+                        if (idx > 0) MirrlyHairlineDivider()
+                        val selected = preset == currentManualPreset
+                        val rowShape = RoundedCornerShape(15.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .velaFocusBorder(rowShape, Color.Transparent, 0.dp)
+                                .heightIn(min = 56.dp)
+                                .background(if (selected) palette.primary.copy(alpha = .1f) else Color.Transparent, rowShape)
+                                .selectable(selected = selected, role = Role.RadioButton) { onSelectManualPreset(preset) }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioOutlineIndicator(
+                                selected = selected,
+                                activeColor = palette.primary,
+                                idleColor = palette.textMuted,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = localizedPresetName(preset.code),
+                                    color = if (selected) palette.primary else palette.textPrimary,
+                                    fontSize = 16.sp, lineHeight = 21.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                                Text(
+                                    text = localizedPresetDesc(preset),
+                                    color = palette.textMuted,
+                                    fontSize = 14.sp, lineHeight = 19.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
+        if (showEvidence) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            MirrlyGroupHeader(title = stringResource(R.string.section_diagnosis))
+            MirrlyGroupCard {
+                if (hasQuality) Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (snap.hasActiveHistory) {
+                        Text(
+                            text = stringResource(
+                                if (snap.historyScope == "provider") R.string.ap_quality_network else R.string.ap_quality_connection,
+                                snap.historyRating, snap.historySamples, snap.historyFailures,
+                            ),
+                            color = palette.textPrimary,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        )
+                    }
+                    runtimeHealth?.let { health ->
+                        Text(
+                            text = stringResource(health.messageId),
+                            color = palette.textMuted,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        )
+                    }
+                    if (showVideo) {
+                        Text(
+                            text = stringResource(
+                                if (snap.videoTcpSeen) R.string.diag_video_seen else R.string.diag_video_pending,
+                            ),
+                            color = if (snap.videoTcpSeen) palette.primary else palette.textMuted,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        )
+                    }
+                }
+                if (!hasStrategy) {
+                    if (blockReason == RescanBlockReason.MANUAL_STRATEGY) {
+                        if (hasQuality) MirrlyHairlineDivider()
+                        MetricRow(
+                            label = stringResource(R.string.metric_strategy_genome),
+                            value = manualStrategyName.ifBlank { stringResource(R.string.studio_custom_short) },
+                            highlight = true,
+                        )
+                    } else if (blockReason == null && snap.state == "warp_recommended" && snap.tspuProfile.isNotBlank()) {
+                        if (hasQuality) MirrlyHairlineDivider()
+                        MetricRow(
+                            label = stringResource(R.string.metric_tspu_profile),
+                            value = formatHumanTspuProfile(snap.tspuProfile),
+                            highlight = false,
+                        )
+                    }
+                    return@MirrlyGroupCard
+                }
+                if (hasQuality) MirrlyHairlineDivider()
                 MetricRow(
                     label = stringResource(R.string.metric_active_profile),
                     value = localizedPresetName(snap.activePresetCode),
-                    highlight = autopilotState.enabled && snap.state == "active",
+                    highlight = snap.state == "active",
                 )
                 MirrlyHairlineDivider()
                 MetricRow(
                     label = stringResource(R.string.metric_strategy_genome),
-                    value = if (manualStrategyActive) {
-                        manualStrategyName.ifBlank { stringResource(R.string.studio_custom_short) }
-                    } else {
-                        mapHumanStrategyLabel(snap.activeLabel)
-                    },
-                    highlight = manualStrategyActive,
+                    value = mapHumanStrategyLabel(snap.activeLabel),
+                    highlight = false,
                 )
                 MirrlyHairlineDivider()
                 MetricRow(
                     label = stringResource(R.string.metric_source),
-                    value = stringResource(if (snap.fromCache) R.string.source_cache else R.string.source_live),
+                    value = stringResource(
+                        when {
+                            decision == AutopilotDecision.RESTORED -> R.string.ap_source_restored
+                            decision == AutopilotDecision.ADJUSTED_HANDSHAKES ||
+                                decision == AutopilotDecision.CONFIRMED ||
+                                decision == AutopilotDecision.ADJUSTED_DATA -> R.string.ap_source_adjusted
+                            snap.fromCache -> R.string.source_cache
+                            else -> R.string.source_live
+                        },
+                    ),
                     highlight = false,
                 )
                 if (snap.handshakeMs > 0) {
@@ -293,7 +418,7 @@ fun AutopilotScreen(
                         highlight = snap.tspuProfile.contains("pq_ok"),
                     )
                 }
-                if (snap.synthesizedArgs.isNotBlank() && !manualStrategyActive) {
+                if (snap.synthesizedArgs.isNotBlank()) {
                     MirrlyHairlineDivider()
                     Column(
                         modifier = Modifier
@@ -315,13 +440,16 @@ fun AutopilotScreen(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             MirrlyOutlinePill(
                                 label = stringResource(R.string.studio_copy),
                                 active = false,
+                                maxLines = 2,
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 onClick = {
                                     onCopyText("VelaMirel Autopilot Strategy", snap.synthesizedArgs)
                                 },
@@ -330,6 +458,8 @@ fun AutopilotScreen(
                             MirrlyOutlinePill(
                                 label = stringResource(R.string.action_edit_in_studio),
                                 active = true,
+                                maxLines = 3,
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 onClick = {
                                     onOpenSynthesizedInStudio(synthName, snap.synthesizedArgs)
                                 },
@@ -340,51 +470,52 @@ fun AutopilotScreen(
             }
         }
 
-        // Group 3: Single Authority Q2 -> Manual DPI Preset picker visible ONLY when Auto-Pilot is OFF
-        AnimatedVisibility(
-            visible = !autopilotState.enabled,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                MirrlyGroupHeader(title = stringResource(R.string.section_manual_preset))
-                MirrlyGroupCard {
-                    DpiPreset.entries.forEachIndexed { idx, preset ->
-                        if (idx > 0) MirrlyHairlineDivider()
-                        val selected = preset == currentManualPreset
-                        val rowShape = RoundedCornerShape(10.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .velaFocusBorder(rowShape, Color.Transparent, 0.dp)
-                                .springPress { onSelectManualPreset(preset) }
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioOutlineIndicator(
-                                selected = selected,
-                                activeColor = palette.primary,
-                                idleColor = palette.border,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = localizedPresetName(preset.code),
-                                    color = if (selected) palette.primary else palette.textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                )
-                                Text(
-                                    text = localizedPresetDesc(preset),
-                                    color = palette.textMuted,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            MirrlyGroupHeader(title = stringResource(R.string.tide_auto_tools))
+            MirrlyGroupCard {
+                MirrlyActionRow(
+                    iconRes = R.drawable.ic_vela_diagnostics,
+                    title = stringResource(R.string.network_test_title),
+                    valueText = stringResource(R.string.action_network_test),
+                    accentValue = true,
+                    trailingChevron = true,
+                    onClick = onOpenNetworkTest,
+                )
+                MirrlyHairlineDivider()
+                MirrlyActionRow(
+                    iconRes = R.drawable.ic_vela_dpi,
+                    title = stringResource(R.string.studio_title),
+                    valueText = if (manualStrategyActive) {
+                        manualStrategyName.ifBlank { stringResource(R.string.studio_custom_short) }
+                    } else {
+                        stringResource(R.string.value_open)
+                    },
+                    accentValue = manualStrategyActive,
+                    trailingChevron = true,
+                    onClick = onOpenStrategyStudio,
+                )
+            }
+        }
+
+        MirrlyGroupCard(Modifier.padding(horizontal = 16.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.widthIn(max = 232.dp).padding(end = 10.dp)
+                    .align(Alignment.CenterVertically).semantics(mergeDescendants = true) {}) {
+                    Text(stringResource(R.string.label_cached_strategies),
+                        color = palette.textMuted, fontSize = 14.sp, lineHeight = 19.sp)
+                    Text(snap.cachedTriplets.toString(), color = palette.textPrimary,
+                        fontWeight = FontWeight.Bold, fontSize = 20.sp, lineHeight = 25.sp)
                 }
+                MirrlyTwoTapDangerButton(
+                    idleLabel = stringResource(R.string.action_reset_cache),
+                    confirmLabel = stringResource(R.string.action_reset_cache_confirm),
+                    modifier = Modifier.heightIn(min = 48.dp).align(Alignment.CenterVertically),
+                    onConfirm = onClearCache,
+                )
             }
         }
     }
@@ -397,29 +528,15 @@ private fun MetricRow(
     highlight: Boolean,
 ) {
     val palette = LocalVelaPalette.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        Text(label, color = palette.textMuted, fontSize = 13.sp, lineHeight = 18.sp)
         Text(
-            text = label,
-            color = palette.textMuted,
-            fontSize = 13.sp,
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 8.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = value,
-            color = if (highlight) palette.primary else palette.textPrimary,
-            fontSize = 12.5.sp,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            value, color = if (highlight) palette.primary else palette.textPrimary,
+            fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
         )
     }
 }
@@ -448,26 +565,25 @@ private fun RadioOutlineIndicator(
 
 @Composable
 private fun resolveHumanDiagnosis(
-    enabled: Boolean,
-    engineActive: Boolean,
+    blockReason: RescanBlockReason?,
     state: String,
     diagnosis: String,
     palettePrimary: Color,
     paletteWarning: Color,
     paletteDanger: Color,
     paletteMuted: Color,
-): Triple<String, String, Color> {
-    if (!enabled) {
-        return Triple(
-            stringResource(R.string.diag_manual_title),
-            stringResource(R.string.diag_manual_desc),
-            paletteMuted,
-        )
+): Triple<String, String?, Color> {
+    if (blockReason != null) {
+        val title = when (blockReason) {
+            RescanBlockReason.MANUAL_STRATEGY, RescanBlockReason.AUTOPILOT_DISABLED -> R.string.diag_manual_title
+            RescanBlockReason.FULL_WARP, RescanBlockReason.ENGINE_INACTIVE -> R.string.diag_idle_title
+        }
+        return Triple(stringResource(title), null, paletteMuted)
     }
-    if (!engineActive || state == "idle") {
+    if (state == "idle") {
         return Triple(
             stringResource(R.string.diag_idle_title),
-            stringResource(R.string.diag_idle_desc),
+            stringResource(R.string.rescan_ready),
             paletteMuted,
         )
     }
@@ -476,6 +592,16 @@ private fun resolveHumanDiagnosis(
             stringResource(R.string.diag_probing_title),
             stringResource(R.string.diag_probing_desc),
             palettePrimary,
+        )
+        diagnosis == "dns_failed" -> Triple(
+            stringResource(R.string.diag_dns_title),
+            stringResource(R.string.diag_dns_desc),
+            paletteWarning,
+        )
+        state == "inconclusive" -> Triple(
+            stringResource(R.string.diag_incomplete_title),
+            stringResource(R.string.diag_incomplete_desc),
+            paletteWarning,
         )
         diagnosis == "tspu_throttled_16kb" -> Triple(
             stringResource(R.string.diag_16kb_title),
@@ -497,10 +623,15 @@ private fun resolveHumanDiagnosis(
             stringResource(R.string.diag_offline_desc),
             paletteDanger,
         )
-        else -> Triple(
+        state == "active" -> Triple(
             stringResource(R.string.diag_ok_title),
             stringResource(R.string.diag_ok_desc),
             palettePrimary,
+        )
+        else -> Triple(
+            stringResource(R.string.diag_incomplete_title),
+            stringResource(R.string.diag_incomplete_desc),
+            paletteMuted,
         )
     }
 }
@@ -539,13 +670,14 @@ private fun mapHumanStrategyLabel(raw: String): String = when {
 @Composable
 private fun formatHumanTspuProfile(raw: String): String {
     if (raw.isBlank()) return "-"
+    val noReply = stringResource(R.string.ap_no_reply)
     return raw.split('|')
         .filter { it.isNotBlank() }
         .joinToString(" · ") { tag ->
             when (tag) {
                 "pq_ok" -> "PQ-TLS OK"
                 "16kb_shaper" -> "16KB"
-                "sni_blackhole" -> "Blackhole"
+                "sni_blackhole" -> noReply
                 "sni_rst" -> "RST"
                 "zero_eof" -> "0-EOF"
                 "tls_alert" -> "Alert"

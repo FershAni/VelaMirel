@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_no_network">Нет сети</string>
+    <string name="home_await_network">Ждём сеть</string>
+    <string name="home_no_internet">Нет интернета</string>
+    <string name="home_vpn_still_on">VPN остаётся включён. Проверьте Wi-Fi или мобильную сеть.</string>
+    <string name="home_network_back">Сеть восстановлена. Проверьте связь.</string>
+    <string name="home_not_checked">Доступ в интернет не проверен.</string>
+    <string name="home_selected_mode">Выбрано · %1$s</string>
+    <string name="home_active_mode">Режим · %1$s</string>
+    <string name="home_switching_mode">Сейчас · %1$s\nВыбрано · %2$s</string>
+    <string name="home_socks_running">SOCKS5 запущен</string>
+    <string name="home_socks_scope">Только для настроенных приложений · Порт %1$d</string>
+    <string name="home_socks_separate">SOCKS5 работает · Порт %1$d</string>
+    <string name="home_traffic">Получено %1$s · Отправлено %2$s</string>
+    <string name="home_traffic_dns">%1$s · DNS %2$d мс</string>
+</resources>

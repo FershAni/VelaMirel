@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ap_quality_network">Profile rating on this network · %1$d/100\nRecent checks %2$d · failures %3$d</string>
+    <string name="ap_quality_connection">Profile rating for this connection only · %1$d/100\nRecent checks %2$d · failures %3$d</string>
+</resources>

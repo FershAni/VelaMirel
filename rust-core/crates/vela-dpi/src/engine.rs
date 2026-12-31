@@ -1,4 +1,4 @@
-//! Tiered DPI cascade profiles, non-fake Happy Eyeballs 280 ms group racing,
+//! Tiered DPI cascade profiles, staggered connection attempts,
 //! initial burst desynchronization, and atomic runtime telemetry.
 
 use std::collections::HashMap;
@@ -18,6 +18,10 @@ use crate::sys::{
     send_chunk_with_low_ttl, send_chunk_with_oob, send_fake_chunk_vmsplice,
 };
 use crate::{DpiStrategyGenome, FakeTtlMode, SplitMode, SynDeadIpTracker};
+
+mod plain;
+#[cfg(test)]
+mod connection_test;
 
 static LAST_DPI_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DPI_WIN_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +172,10 @@ pub fn snapshot_observed_ggc_hosts(max_count: usize) -> Vec<String> {
 /// Clears the observed GGC host ring buffer.
 pub fn clear_observed_ggc_hosts() {
     observed_ggc_hosts().lock().clear();
+}
+
+pub fn host_strategy_cache_enabled() -> bool {
+    HOST_STRATEGY_CACHE_ENABLED.load(Ordering::Acquire)
 }
 
 /// Enables or disables per-domain winning DPI group caching at runtime.
@@ -592,6 +600,11 @@ pub fn current_dpi_user_overrides() -> DpiUserOverrides {
     user_overrides_store().read().clone()
 }
 
+/// Check ownership without copying the user's method and strategy text.
+pub fn has_custom_dpi_overrides() -> bool {
+    user_overrides_store().read().has_custom_dsl()
+}
+
 /// Applies explicit user DPI method/flags and custom CLI overrides cleanly on top of a base cascade,
 /// always preserving `vela_dpi::validate_cascade_order` invariants.
 pub fn apply_user_overrides(
@@ -840,6 +853,11 @@ impl DpiRuntimeConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DpiCounterSample {
     pub total_connections: u64,
+    /// Pure TUN DPI only: (direct routing epoch, distinct responses queued
+    /// through 64 KiB). Other transports retain their original evidence.
+    pub verified_flows: Option<(u64, u64)>,
+    /// Physical handover, independent of in-place profile changes.
+    pub dpi_link_generation: Option<u64>,
     pub handshake_ok: u64,
     pub zero_eof_count: u64,
     pub tcp_reset_count: u64,
@@ -864,19 +882,47 @@ pub struct DpiTelemetry {
     pub rx_bytes: AtomicU64,
     pub tx_bytes: AtomicU64,
     pub group_wins: [AtomicU64; 4],
+    // Keep UI totals independent from the evidence used by the learner.
+    failed_zero_eof: AtomicU64,
+    failed_tcp_resets: AtomicU64,
+    dpi_rx_bytes: AtomicU64,
 }
 
 impl DpiTelemetry {
+    pub fn record_rx_bytes(&self, len: usize, dpi_response: bool) {
+        self.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        if dpi_response {
+            self.dpi_rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_16kb_stall(&self, dpi_response: bool, client_closed: bool) {
+        if dpi_response && !client_closed {
+            self.throttled_16kb_flows.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_exhausted_error(&self, kind: io::ErrorKind) {
+        let counter = match kind {
+            io::ErrorKind::UnexpectedEof => &self.failed_zero_eof,
+            io::ErrorKind::ConnectionReset => &self.failed_tcp_resets,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn sample_counters(&self) -> DpiCounterSample {
         DpiCounterSample {
             total_connections: self.total_connections.load(Ordering::Relaxed),
+            verified_flows: None,
+            dpi_link_generation: None,
             handshake_ok: self.handshake_ok.load(Ordering::Relaxed),
-            zero_eof_count: self.zero_eof_count.load(Ordering::Relaxed),
-            tcp_reset_count: self.tcp_reset_count.load(Ordering::Relaxed),
+            zero_eof_count: self.failed_zero_eof.load(Ordering::Relaxed),
+            tcp_reset_count: self.failed_tcp_resets.load(Ordering::Relaxed),
             syn_timeout_count: self.syn_timeout_count.load(Ordering::Relaxed),
             tls_blackhole_count: self.tls_blackhole_count.load(Ordering::Relaxed),
             throttled_16kb_flows: self.throttled_16kb_flows.load(Ordering::Relaxed),
-            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.dpi_rx_bytes.load(Ordering::Relaxed),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             group_wins: [
                 self.group_wins[0].load(Ordering::Relaxed),
@@ -916,6 +962,14 @@ pub struct EstablishedUpstream {
     pub initial_server_bytes: Vec<u8>,
     pub winning_group_idx: usize,
     pub pending_window_release: Option<ConnectedSocketOptions>,
+    pub timings: UpstreamTimings,
+}
+
+#[derive(Debug)]
+pub struct UpstreamTimings {
+    pub connect_ms: u64,
+    pub initial_write_ms: u64,
+    pub first_reply_ms: Option<u64>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -925,8 +979,6 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(1)
 }
 
-/// Connects to `candidates` and transmits `initial_client_payload` through the active cascade,
-/// automatically failing over across cascade groups on `0-EOF`, `ECONNRESET`, `ETIMEDOUT`, TLS alert,
 /// Returns `true` for RFC1918 private, link-local, and IPv6 ULA/link-local addresses
 /// (including IPv4-mapped IPv6), intentionally excluding loopback so local test/proxy harnesses stay intact.
 pub fn is_private_or_lan_ip(ip: IpAddr) -> bool {
@@ -940,7 +992,43 @@ pub fn is_private_or_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// or ISP HTTP block redirect, and using 280 ms Happy Eyeballs between non-fake groups 0 and 1.
+fn is_dpi_unrecoverable_background_host(sni: &str) -> bool {
+    let clean = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        "facebook.com",
+        "fbcdn.net",
+        "fbsbx.com",
+        "instagram.com",
+        "cdninstagram.com",
+        "pipe.aria.microsoft.com",
+        "events.data.microsoft.com",
+    ];
+    SUFFIXES.iter().any(|sfx| {
+        clean == *sfx
+            || (clean.len() > sfx.len()
+                && clean.ends_with(sfx)
+                && clean.as_bytes()[clean.len() - sfx.len() - 1] == b'.')
+    })
+}
+
+// The first TLS record may itself be complete while the handshake it carries
+// continues in the next record. In that case the peer still needs more data.
+fn complete_first_client_hello(data: &[u8]) -> bool {
+    let Some(end) = crate::initial_tls_read_target(data) else {
+        return false;
+    };
+    if end < 9 || data.len() < end || data[5] != 1 {
+        return false;
+    }
+    let body = u32::from_be_bytes([0, data[6], data[7], data[8]]) as usize;
+    body > 0 && body <= end - 9
+}
+
+/// Connects a stream and forwards the initial burst. A partial record cannot
+/// elicit a TLS reply until the relay has forwarded the rest of the record.
 pub async fn establish_desynced_upstream(
     candidates: &[SocketAddr],
     initial_client_payload: &[u8],
@@ -959,38 +1047,15 @@ pub async fn establish_desynced_upstream(
     let target_addr = select_best_candidate_addr(candidates, syn_tracker, now_ms);
 
     // Non-TLS / non-HTTP protocols (e.g., XMPP :5222 FCM push), RFC1918/LAN IPs, and empty bursts: plain protected TCP passthrough
-    let is_tls_client_hello = initial_client_payload.len() >= 6
-        && initial_client_payload[0] == 0x16
-        && initial_client_payload[1] == 0x03;
+    let is_tls_client_hello = complete_first_client_hello(initial_client_payload);
     let is_plain_http = vela_proto::is_plaintext_http_request(initial_client_payload);
     if initial_client_payload.is_empty()
         || is_private_or_lan_ip(target_addr.ip())
         || (!is_tls_client_hello && !is_plain_http)
     {
-        let plain_opts = ConnectedSocketOptions {
-            is_mobile: cfg.is_mobile,
-            apply_window_clamp_443: false,
-            apply_drop_sack_cbpf: false,
-            tiny_mss_443: false,
-            ..ConnectedSocketOptions::default()
-        };
-        let mut stream = connect_protected_tcp(target_addr, cfg.connect_timeout, plain_opts).await?;
-        if !initial_client_payload.is_empty() {
-            stream.write_all(initial_client_payload).await?;
-            stream.flush().await?;
-            telemetry
-                .tx_bytes
-                .fetch_add(initial_client_payload.len() as u64, Ordering::Relaxed);
-        }
-        syn_tracker
-            .lock()
-            .mark_proven_ok(target_addr.ip(), now_epoch_ms());
-        return Ok(EstablishedUpstream {
-            stream,
-            initial_server_bytes: Vec::new(),
-            winning_group_idx: 0,
-            pending_window_release: None,
-        });
+        return plain::establish(
+            target_addr, candidates, initial_client_payload, cfg, telemetry, syn_tracker,
+        ).await;
     }
 
     let sni_host = vela_proto::extract_sni_hostname(initial_client_payload).map(str::to_owned);
@@ -1026,26 +1091,9 @@ pub async fn establish_desynced_upstream(
             .collect();
         if matched.is_empty() {
             // Host/port/protocol did not match any user filter -> clean protected TCP passthrough
-            let plain_opts = ConnectedSocketOptions {
-                is_mobile: cfg.is_mobile,
-                ..ConnectedSocketOptions::default()
-            };
-            let mut stream =
-                connect_protected_tcp(target_addr, cfg.connect_timeout, plain_opts).await?;
-            stream.write_all(initial_client_payload).await?;
-            stream.flush().await?;
-            telemetry
-                .tx_bytes
-                .fetch_add(initial_client_payload.len() as u64, Ordering::Relaxed);
-            syn_tracker
-                .lock()
-                .mark_proven_ok(target_addr.ip(), now_epoch_ms());
-            return Ok(EstablishedUpstream {
-                stream,
-                initial_server_bytes: Vec::new(),
-                winning_group_idx: 0,
-                pending_window_release: None,
-            });
+            return plain::establish(
+                target_addr, candidates, initial_client_payload, cfg, telemetry, syn_tracker,
+            ).await;
         }
         Some(matched)
     } else {
@@ -1413,8 +1461,9 @@ pub async fn establish_desynced_upstream(
         }
     }
 
-    // Secondary IP rotation if multiple candidate IPs exist and primary IP blackholed all cascade groups
-    if let Some(backup_addr) = select_secondary_candidate_addr(candidates, target_addr, syn_tracker, now_epoch_ms()) {
+    // Secondary IP rotation if multiple candidate IPs exist and primary IP failed all cascade groups
+    if candidates.len() >= 2 {
+        let mut tried_addrs = vec![target_addr];
         let backup_race: Vec<usize> = active_cfg
             .groups
             .iter()
@@ -1423,40 +1472,56 @@ pub async fn establish_desynced_upstream(
             .map(|(idx, _)| idx)
             .take(3)
             .collect();
-        let backup_res = if backup_race.len() >= 2 {
-            race_non_fake_groups(
-                &backup_race,
-                backup_addr,
-                initial_client_payload,
-                active_cfg,
-                telemetry,
+        for _ in 0..2 {
+            let Some(backup_addr) = select_next_candidate_addr(
+                candidates,
+                &tried_addrs,
                 syn_tracker,
-            )
-            .await
-            .0
-        } else {
-            attempt_single_group(
-                0,
-                &active_cfg.groups[0],
-                backup_addr,
-                initial_client_payload,
-                active_cfg,
-                telemetry,
-                syn_tracker,
-                false,
-            )
-            .await
-        };
-        if let Ok(won) = backup_res {
-            if use_host_cache
-                && let Some(ref sni) = sni_host
-            {
-                record_host_strategy(sni, won.winning_group_idx);
+                now_epoch_ms(),
+            ) else {
+                break;
+            };
+            tried_addrs.push(backup_addr);
+            let backup_res = if backup_race.len() >= 2 {
+                race_non_fake_groups(
+                    &backup_race,
+                    backup_addr,
+                    initial_client_payload,
+                    active_cfg,
+                    telemetry,
+                    syn_tracker,
+                )
+                .await
+                .0
+            } else {
+                attempt_single_group(
+                    0,
+                    &active_cfg.groups[0],
+                    backup_addr,
+                    initial_client_payload,
+                    active_cfg,
+                    telemetry,
+                    syn_tracker,
+                    false,
+                )
+                .await
+            };
+            if let Ok(won) = backup_res {
+                if use_host_cache
+                    && let Some(ref sni) = sni_host
+                {
+                    record_host_strategy(sni, won.winning_group_idx);
+                }
+                return Ok(won);
             }
-            return Ok(won);
         }
     }
 
+    // Only a completed, failed connection contributes one EOF or reset.
+    // A winning retry, cancelled future or empty plan contributes none.
+    if let Some(err) = &last_err {
+        telemetry.record_exhausted_error(err.kind());
+    }
     let final_err = last_err.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::ConnectionReset, "all DPI cascade groups failed")
     });
@@ -1464,16 +1529,29 @@ pub async fn establish_desynced_upstream(
         && final_err.kind() == io::ErrorKind::TimedOut
         && final_err.to_string().contains("ServerHello blackhole timeout")
     {
-        telemetry.tls_blackhole_count.fetch_add(1, Ordering::Relaxed);
+        syn_tracker
+            .lock()
+            .record_tls_blackhole(target_addr.ip(), now_epoch_ms(), false);
+        if !single_quarantined_target
+            && !sni_host
+                .as_deref()
+                .is_some_and(is_dpi_unrecoverable_background_host)
+        {
+            telemetry.tls_blackhole_count.fetch_add(1, Ordering::Relaxed);
+        }
     }
     if !is_network_unreachable_err(&final_err)
         && should_log_throttled(&LAST_DPI_ERR_LOG_MS, now_epoch_ms(), 5_000)
     {
+        let logged_groups = if skip_remaining_groups {
+            tried_indices.len().max(1)
+        } else {
+            effective_cfg.groups.len()
+        };
         emit_log(
             2,
             &format!(
-                "vela-dpi: cascade exhausted target={target_addr} groups={} err={final_err}",
-                effective_cfg.groups.len()
+                "vela-dpi: cascade exhausted target={target_addr} groups={logged_groups} err={final_err}",
             ),
         );
     }
@@ -1493,9 +1571,9 @@ fn select_best_candidate_addr(
         .unwrap_or(candidates[0])
 }
 
-fn select_secondary_candidate_addr(
+fn select_next_candidate_addr(
     candidates: &[SocketAddr],
-    primary: SocketAddr,
+    tried: &[SocketAddr],
     syn_tracker: &Arc<Mutex<SynDeadIpTracker>>,
     now_ms: u64,
 ) -> Option<SocketAddr> {
@@ -1506,8 +1584,33 @@ fn select_secondary_candidate_addr(
     candidates
         .iter()
         .copied()
-        .find(|addr| *addr != primary && !guard.is_quarantined(addr.ip(), now_ms))
-        .or_else(|| candidates.iter().copied().find(|addr| *addr != primary))
+        .find(|addr| !tried.contains(addr) && !guard.is_quarantined(addr.ip(), now_ms))
+        .or_else(|| candidates.iter().copied().find(|addr| !tried.contains(addr)))
+}
+
+/// A bounded diagnostic label. A caller may report a TLS exception even
+/// when the upstream socket never connected. Never include the address.
+pub fn upstream_failure_reason(err: &io::Error) -> &'static str {
+    if is_network_unreachable_err(err) {
+        "network_unreachable"
+    } else if is_tcp_connect_level_failure(err) {
+        match err.kind() {
+            io::ErrorKind::TimedOut => "tcp_connect_timeout",
+            io::ErrorKind::ConnectionRefused => "tcp_refused",
+            _ => "tcp_address_unavailable",
+        }
+    } else if err.kind() == io::ErrorKind::TimedOut
+        && err.to_string() == "ServerHello blackhole timeout"
+    {
+        "tls_reply_timeout"
+    } else {
+        match err.kind() {
+            io::ErrorKind::UnexpectedEof => "upstream_eof",
+            io::ErrorKind::ConnectionReset => "upstream_reset",
+            io::ErrorKind::TimedOut => "upstream_timeout",
+            _ => "upstream_error",
+        }
+    }
 }
 
 fn is_tcp_connect_level_failure(err: &io::Error) -> bool {
@@ -1599,150 +1702,83 @@ async fn race_non_fake_groups(
     telemetry: &DpiTelemetry,
     syn_tracker: &Arc<Mutex<SynDeadIpTracker>>,
 ) -> (io::Result<EstablishedUpstream>, Vec<usize>) {
-    let idx0 = race_indices[0];
-    let idx1 = race_indices[1];
-    let idx2_opt = race_indices.get(2).copied();
-    let g0 = &cfg.groups[idx0];
-    let g1 = &cfg.groups[idx1];
+    race_attempts(race_indices, |idx, racer| {
+        attempt_single_group(idx, &cfg.groups[idx], target_addr, payload, cfg, telemetry, syn_tracker, racer)
+    }).await
+}
 
-    let fut0 = attempt_single_group(idx0, g0, target_addr, payload, cfg, telemetry, syn_tracker, false);
-    tokio::pin!(fut0);
+async fn race_attempts<T, F: std::future::Future<Output = io::Result<T>>>(
+    race_indices: &[usize],
+    start: impl Fn(usize, bool) -> F,
+) -> (io::Result<T>, Vec<usize>) {
+    let (idx0, idx1) = (race_indices[0], race_indices[1]);
+    let first = start(idx0, false);
+    tokio::pin!(first);
+    let mut live0 = true;
+    let mut last_error = None;
 
-    let mut alive0 = true;
-    let mut last_err: Option<io::Error> = None;
-
-    // Phase A: give primary group a 200 ms head start
-    let phase_a_timer = tokio::time::sleep(Duration::from_millis(HAPPY_EYEBALLS_GROUP_DELAY_MS));
-    tokio::pin!(phase_a_timer);
     tokio::select! {
         biased;
-        res0 = &mut fut0 => {
-            match res0 {
-                Ok(won) => return (Ok(won), vec![idx0]),
-                Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0]),
-                Err(e) => {
-                    alive0 = false;
-                    last_err = Some(e);
-                }
+        result = &mut first => match result {
+            Ok(winner) => return (Ok(winner), vec![idx0]),
+            Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0]),
+            Err(e) => {
+                live0 = false;
+                last_error = Some(e);
             }
-        }
-        () = &mut phase_a_timer => {}
+        },
+        () = tokio::time::sleep(Duration::from_millis(HAPPY_EYEBALLS_GROUP_DELAY_MS)) => {}
     }
 
-    // Phase B: start secondary group concurrently (`is_racer = true`).
-    let fut1 = attempt_single_group(idx1, g1, target_addr, payload, cfg, telemetry, syn_tracker, true);
-    tokio::pin!(fut1);
-    let mut alive1 = true;
-
-    let Some(idx2) = idx2_opt else {
-        while alive0 || alive1 {
-            tokio::select! {
-                res0 = &mut fut0, if alive0 => {
-                    match res0 {
-                        Ok(won) => return (Ok(won), vec![idx0, idx1]),
-                        Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1]),
-                        Err(e) => {
-                            alive0 = false;
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                res1 = &mut fut1, if alive1 => {
-                    match res1 {
-                        Ok(won) => return (Ok(won), vec![idx0, idx1]),
-                        Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1]),
-                        Err(e) => {
-                            alive1 = false;
-                            last_err = Some(e);
-                        }
-                    }
-                }
+    let second = start(idx1, true);
+    tokio::pin!(second);
+    let mut live1 = true;
+    let mut third = race_indices.get(2).copied();
+    let delay = tokio::time::sleep(Duration::from_millis(HAPPY_EYEBALLS_THIRD_GROUP_DELAY_MS));
+    tokio::pin!(delay);
+    // A connect error stops new attempts on this address. Already running
+    // sockets still have their own deadlines and may have received a reply.
+    let mut connect_error = None;
+    while live0 || live1 {
+        let result = tokio::select! {
+            biased;
+            r = &mut first, if live0 => { live0 = false; r }
+            r = &mut second, if live1 => { live1 = false; r }
+            () = &mut delay, if third.is_some() => break,
+        };
+        match result {
+            Ok(winner) => return (Ok(winner), vec![idx0, idx1]),
+            Err(e) if is_tcp_connect_level_failure(&e) => {
+                third = None;
+                connect_error = Some(e);
             }
-        }
-        let err = last_err.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::ConnectionReset, "DPI race groups 0..1 failed")
-        });
-        return (Err(err), vec![idx0, idx1]);
-    };
-
-    // Wait up to 250 ms before launching 3rd eligible group (`t = 450 ms`)
-    let phase_b_timer =
-        tokio::time::sleep(Duration::from_millis(HAPPY_EYEBALLS_THIRD_GROUP_DELAY_MS));
-    tokio::pin!(phase_b_timer);
-    let mut timer_b_done = false;
-    while (alive0 || alive1) && !timer_b_done {
-        tokio::select! {
-            res0 = &mut fut0, if alive0 => {
-                match res0 {
-                    Ok(won) => return (Ok(won), vec![idx0, idx1]),
-                    Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1]),
-                    Err(e) => {
-                        alive0 = false;
-                        last_err = Some(e);
-                    }
-                }
-            }
-            res1 = &mut fut1, if alive1 => {
-                match res1 {
-                    Ok(won) => return (Ok(won), vec![idx0, idx1]),
-                    Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1]),
-                    Err(e) => {
-                        alive1 = false;
-                        last_err = Some(e);
-                    }
-                }
-            }
-            () = &mut phase_b_timer => {
-                timer_b_done = true;
-            }
+            Err(e) => last_error = Some(e),
         }
     }
 
-    // Phase C: launch 3rd eligible group concurrently (`is_racer = true`) alongside any live racers
-    let g2 = &cfg.groups[idx2];
-    let fut2 = attempt_single_group(idx2, g2, target_addr, payload, cfg, telemetry, syn_tracker, true);
-    tokio::pin!(fut2);
-    let mut alive2 = true;
-
-    while alive0 || alive1 || alive2 {
-        tokio::select! {
-            res0 = &mut fut0, if alive0 => {
-                match res0 {
-                    Ok(won) => return (Ok(won), vec![idx0, idx1, idx2]),
-                    Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1, idx2]),
-                    Err(e) => {
-                        alive0 = false;
-                        last_err = Some(e);
-                    }
-                }
-            }
-            res1 = &mut fut1, if alive1 => {
-                match res1 {
-                    Ok(won) => return (Ok(won), vec![idx0, idx1, idx2]),
-                    Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1, idx2]),
-                    Err(e) => {
-                        alive1 = false;
-                        last_err = Some(e);
-                    }
-                }
-            }
-            res2 = &mut fut2, if alive2 => {
-                match res2 {
-                    Ok(won) => return (Ok(won), vec![idx0, idx1, idx2]),
-                    Err(e) if is_tcp_connect_level_failure(&e) => return (Err(e), vec![idx0, idx1, idx2]),
-                    Err(e) => {
-                        alive2 = false;
-                        last_err = Some(e);
-                    }
-                }
+    let mut launched = vec![idx0, idx1];
+    if let Some(idx2) = third {
+        launched.push(idx2);
+        let third = start(idx2, true);
+        tokio::pin!(third);
+        let mut live2 = true;
+        while live0 || live1 || live2 {
+            let result = tokio::select! {
+                r = &mut first, if live0 => { live0 = false; r }
+                r = &mut second, if live1 => { live1 = false; r }
+                r = &mut third, if live2 => { live2 = false; r }
+            };
+            match result {
+                Ok(winner) => return (Ok(winner), launched),
+                Err(e) if is_tcp_connect_level_failure(&e) => connect_error = Some(e),
+                Err(e) => last_error = Some(e),
             }
         }
     }
-
-    let err = last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::ConnectionReset, "DPI race groups 0..2 failed")
+    let err = connect_error.or(last_error).unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::ConnectionReset, "DPI connection attempts failed")
     });
-    (Err(err), vec![idx0, idx1, idx2])
+    (Err(err), launched)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,6 +1823,7 @@ async fn attempt_single_group(
         custom_mss_bytes,
     };
 
+    let connecting = Instant::now();
     let mut stream = match connect_protected_tcp(target_addr, cfg.connect_timeout, sock_opts).await
     {
         Ok(s) => s,
@@ -1803,7 +1840,9 @@ async fn attempt_single_group(
         }
     };
 
+    let connected = Instant::now();
     let used_fake_ttl = transmit_desynced_payload(&mut stream, target_addr, payload, genome).await?;
+    let written = Instant::now();
     telemetry
         .tx_bytes
         .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -1848,6 +1887,7 @@ async fn attempt_single_group(
         }
     };
 
+    let first_reply_ms = written.elapsed().as_millis() as u64;
     reply_buf.truncate(n);
     match vela_proto::classify_server_first_reply(&reply_buf) {
         vela_proto::ServerFirstReply::TlsAlert => {
@@ -1885,9 +1925,7 @@ async fn attempt_single_group(
         .lock()
         .mark_proven_ok(target_addr.ip(), now_epoch_ms());
     telemetry.handshake_ok.fetch_add(1, Ordering::Relaxed);
-    telemetry
-        .rx_bytes
-        .fetch_add(reply_buf.len() as u64, Ordering::Relaxed);
+    telemetry.record_rx_bytes(reply_buf.len(), true);
     if let Some(slot) = telemetry.group_wins.get(group_idx) {
         slot.fetch_add(1, Ordering::Relaxed);
     }
@@ -1903,6 +1941,11 @@ async fn attempt_single_group(
         initial_server_bytes: reply_buf,
         winning_group_idx: group_idx,
         pending_window_release,
+        timings: UpstreamTimings {
+            connect_ms: connected.duration_since(connecting).as_millis() as u64,
+            initial_write_ms: written.duration_since(connected).as_millis() as u64,
+            first_reply_ms: Some(first_reply_ms),
+        },
     })
 }
 
@@ -2186,11 +2229,13 @@ async fn transmit_desynced_payload(
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ now_epoch_ms();
     let target_sni = vela_proto::extract_sni_hostname(payload);
-    let fake_sni = vela_proto::choose_fake_sni_for_seed(seed);
 
     // 2. Non-root `vmsplice` HostFakeSplit strictly over `sni.start..sni.end`
     if genome.split_mode == SplitMode::HostFakeSniVmsplice
-        && let Some(plan) = vela_proto::build_hostfakesplit_plan(payload, fake_sni)
+        && let Some(plan) = vela_proto::build_hostfakesplit_plan(
+            payload,
+            vela_proto::choose_fake_sni_for_target(target_sni, seed, false),
+        )
     {
         stream.write_all(&plan.prefix).await?;
         tokio::time::sleep(Duration::from_millis(3)).await;
@@ -2783,7 +2828,7 @@ async fn transmit_custom_plan_payload(
                     let fake_sni = plan
                         .fake_sni
                         .as_deref()
-                        .unwrap_or_else(|| vela_proto::choose_fake_sni_for_seed(seed));
+                        .unwrap_or_else(|| vela_proto::tls::choose_http_host_for_seed(seed));
                     let decoy = format!(
                         "GET / HTTP/1.1\r\nHost: {fake_sni}\r\n\r\n"
                     );
@@ -3330,6 +3375,142 @@ pub async fn write_with_hrr_client_hello_desync<W: AsyncWriteExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_failure_reasons_separate_connect_and_tls_timeouts() {
+        for (message, reason) in [
+            ("TCP SYN connect timed out", "tcp_connect_timeout"),
+            ("ServerHello blackhole timeout", "tls_reply_timeout"),
+            ("unclassified timeout", "upstream_timeout"),
+        ] {
+            assert_eq!(upstream_failure_reason(&io::Error::new(io::ErrorKind::TimedOut, message)), reason);
+        }
+        assert_eq!(upstream_failure_reason(&io::ErrorKind::ConnectionRefused.into()), "tcp_refused");
+        assert_eq!(upstream_failure_reason(&io::ErrorKind::ConnectionReset.into()), "upstream_reset");
+        assert_eq!(upstream_failure_reason(&io::ErrorKind::NetworkUnreachable.into()), "network_unreachable");
+    }
+
+    #[test]
+    fn autopilot_16kb_stalls_require_an_open_dpi_exchange() {
+        let telemetry = DpiTelemetry::default();
+        telemetry.record_16kb_stall(false, false);
+        telemetry.record_16kb_stall(true, true);
+        assert_eq!(telemetry.sample_counters().throttled_16kb_flows, 0);
+        telemetry.record_16kb_stall(true, false);
+        assert_eq!(telemetry.sample_counters().throttled_16kb_flows, 1);
+    }
+
+    #[test]
+    fn autopilot_samples_only_final_failures_and_dpi_response_bytes() {
+        let telemetry = DpiTelemetry::default();
+        telemetry.tcp_reset_count.store(4, Ordering::Relaxed);
+        telemetry.zero_eof_count.store(3, Ordering::Relaxed);
+        telemetry.record_rx_bytes(65_536, false);
+        let sample = telemetry.sample_counters();
+        assert_eq!((sample.tcp_reset_count, sample.zero_eof_count, sample.rx_bytes), (0, 0, 0));
+
+        telemetry.record_exhausted_error(io::ErrorKind::ConnectionReset);
+        telemetry.record_exhausted_error(io::ErrorKind::UnexpectedEof);
+        telemetry.record_exhausted_error(io::ErrorKind::Interrupted);
+        telemetry.record_rx_bytes(512, true);
+        let sample = telemetry.sample_counters();
+        assert_eq!((sample.tcp_reset_count, sample.zero_eof_count, sample.rx_bytes), (1, 1, 512));
+        let ui = telemetry.format_json(true, 1080, DpiProfilePreset::AutoBalanced);
+        assert!(ui.contains(r#""tcpResets":4,"#));
+        assert!(ui.contains(r#""zeroEof":3,"#));
+        assert!(ui.contains(r#""rxBytes":66048,"#));
+    }
+
+    #[tokio::test]
+    async fn autopilot_counts_exhausted_eof_once_and_ignores_a_recovered_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [listener.local_addr().unwrap()];
+        let preset = DpiProfilePreset::MobileLte;
+        let cfg = DpiRuntimeConfig {
+            preset,
+            is_mobile: true,
+            connect_timeout: Duration::from_secs(1),
+            first_reply_timeout: Duration::from_secs(1),
+            groups: preset.build_cascade().into_iter().take(2).collect(),
+        };
+        let tracker = Arc::new(Mutex::new(SynDeadIpTracker::new()));
+        let request = b"GET / HTTP/1.1\r\nHost: local.test\r\n\r\n";
+        for recover in [false, true] {
+            let telemetry = DpiTelemetry::default();
+            let client = establish_desynced_upstream(&addresses, request, &cfg, &telemetry, &tracker);
+            let server = async {
+                for attempt in 0..2 {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    peer.read_exact(&mut vec![0; request.len()]).await.unwrap();
+                    if recover && attempt == 1 {
+                        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                    }
+                    peer.shutdown().await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(client, server)
+            }).await.unwrap();
+            let sample = telemetry.sample_counters();
+            assert_eq!(result.is_ok(), recover);
+            assert_eq!(telemetry.zero_eof_count.load(Ordering::Relaxed), if recover { 1 } else { 2 });
+            assert_eq!(sample.zero_eof_count, if recover { 0 } else { 1 });
+            assert_eq!(sample.rx_bytes > 0, recover);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_tcp_uses_second_address_before_sending_one_copy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy = listener.local_addr().unwrap();
+        let closed = SocketAddr::new("127.0.0.2".parse().unwrap(), healthy.port());
+        let cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, true);
+        let telemetry = DpiTelemetry::default();
+        let tracker = Arc::new(Mutex::new(SynDeadIpTracker::new()));
+        let data = b"one request";
+        let mut upstream = establish_desynced_upstream(
+            &[closed, closed, healthy], data, &cfg, &telemetry, &tracker,
+        ).await.expect("a refused address must not hide a second DNS result");
+        upstream.stream.shutdown().await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, data);
+        assert_eq!(telemetry.tx_bytes.load(Ordering::Relaxed), data.len() as u64);
+        assert!(tracker.lock().was_recently_proven_ok(healthy.ip(), now_epoch_ms()));
+        assert!(!tracker.lock().was_recently_proven_ok(closed.ip(), now_epoch_ms()));
+    }
+
+    #[tokio::test]
+    async fn incomplete_tls_record_does_not_wait_for_reply_before_forwarding_tail() {
+        let hello = vela_proto::build_fake_tls_client_hello("example.org", 384, 11);
+        assert!(complete_first_client_hello(&hello));
+        check_late_tail(&hello, 31).await;
+        let split = vela_proto::split_tls_client_hello_record(&hello, 26).unwrap();
+        assert!(!complete_first_client_hello(&split[..31]));
+        check_late_tail(&split, 31).await;
+    }
+
+    async fn check_late_tail(hello: &[u8], cut: usize) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = DpiRuntimeConfig::new(DpiProfilePreset::AutoBalanced, false);
+        let telemetry = DpiTelemetry::default();
+        let tracker = Arc::new(Mutex::new(SynDeadIpTracker::new()));
+        let head = &hello[..cut];
+        let candidates = [addr];
+        let connect = establish_desynced_upstream(&candidates, head, &cfg, &telemetry, &tracker);
+        let mut upstream = tokio::time::timeout(Duration::from_secs(1), connect)
+            .await.expect("the peer needs the rest of the record before it can reply").unwrap();
+        upstream.stream.write_all(&hello[head.len()..]).await.unwrap();
+        upstream.stream.shutdown().await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+        assert!(upstream.timings.first_reply_ms.is_none());
+        assert!(!tracker.lock().was_recently_proven_ok(addr.ip(), now_epoch_ms()));
+    }
 
     #[test]
     fn user_overrides_apply_oob_tlsrec_anti16kb_dropsack_and_custom_args_safely() {
@@ -4521,5 +4702,18 @@ mod tests {
         assert!(!is_private_or_lan_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_private_or_lan_ip("142.250.185.78".parse().unwrap()));
         assert!(!is_private_or_lan_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn dpi_unrecoverable_background_host_filters_cidr_blocked_telemetry_only() {
+        assert!(is_dpi_unrecoverable_background_host("z-m-gateway.facebook.com"));
+        assert!(is_dpi_unrecoverable_background_host("graph.facebook.com."));
+        assert!(is_dpi_unrecoverable_background_host("mobile.pipe.aria.microsoft.com"));
+        assert!(is_dpi_unrecoverable_background_host("mobile.events.data.microsoft.com"));
+        assert!(is_dpi_unrecoverable_background_host("instagram.com"));
+        assert!(!is_dpi_unrecoverable_background_host("www.youtube.com"));
+        assert!(!is_dpi_unrecoverable_background_host("rr1---sn-test.googlevideo.com"));
+        assert!(!is_dpi_unrecoverable_background_host("discord.com"));
+        assert!(!is_dpi_unrecoverable_background_host("notfacebook.com"));
     }
 }

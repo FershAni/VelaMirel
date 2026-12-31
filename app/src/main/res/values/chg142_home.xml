@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_no_network">No network</string>
+    <string name="home_await_network">Waiting for network</string>
+    <string name="home_no_internet">No internet</string>
+    <string name="home_vpn_still_on">VPN stays on. Check Wi-Fi or mobile data.</string>
+    <string name="home_network_back">Network restored. Check connectivity.</string>
+    <string name="home_not_checked">Internet access has not been verified.</string>
+    <string name="home_selected_mode">Selected · %1$s</string>
+    <string name="home_active_mode">Mode · %1$s</string>
+    <string name="home_switching_mode">Current · %1$s\nSelected · %2$s</string>
+    <string name="home_socks_running">SOCKS5 started</string>
+    <string name="home_socks_scope">Only configured apps · Port %1$d</string>
+    <string name="home_socks_separate">SOCKS5 is running · Port %1$d</string>
+    <string name="home_traffic">Received %1$s · Sent %2$s</string>
+    <string name="home_traffic_dns">%1$s · DNS %2$d ms</string>
+</resources>

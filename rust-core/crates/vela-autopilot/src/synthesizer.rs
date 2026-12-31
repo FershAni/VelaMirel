@@ -82,6 +82,9 @@ impl TspuNetworkProfile {
 
 #[derive(Debug, Clone)]
 pub struct SynthesizedStrategyPlan {
+    pub score_bps: u64,
+    pub handshake_ms: u32,
+    pub probe_rx_bytes: usize,
     pub preset: DpiProfilePreset,
     pub cascade: Vec<DpiStrategyGenome>,
     pub dsl_args: String,
@@ -129,7 +132,7 @@ fn classify_block_kind(
         if out.success {
             continue;
         }
-        if out.error == "timeout_body_16kb" || (out.body_bytes >= 8 * 1024 && out.body_bytes < 24 * 1024) {
+        if out.partial_payload(crate::probe::CANARY_MIN_BODY_BYTES) {
             saw_16kb = true;
         } else if out.error == "timeout_tls_hs" || out.error.contains("blackhole") {
             saw_blackhole = true;
@@ -365,7 +368,54 @@ pub fn analyze_and_synthesize(
         push_if_valid(&mut chosen, clamped);
     }
 
-    // 3. Add a safe TTL-capped Chameleon backup tuned to the measured ICMP hop distance
+    // 3. Guarantee orthogonal non-fake disorder / backup slots strictly BEFORE TTL-fake Chameleon
+    // so `validate_cascade_order` stays monotonic (`clean/disorder -> fake -> OOB`).
+    if !primary_genome.uses_fake() {
+        push_if_valid(
+            &mut chosen,
+            DpiStrategyGenome {
+                label: "synth_sni_disorder".into(),
+                split_mode: SplitMode::HostFakeSplitMidSld,
+                tls_record_split: true,
+                fake_ttl: FakeTtlMode::None,
+                anti_throttle_16kb_window: shaper_16kb_detected,
+                drop_sack_cbpf: false,
+                quic_v2_upgrade: true,
+                custom_plan: None,
+            },
+        );
+        if is_mobile && chosen.len() < 2 {
+            push_if_valid(
+                &mut chosen,
+                DpiStrategyGenome {
+                    label: "synth_pure_disorder_sni".into(),
+                    split_mode: SplitMode::PureDisorderS3,
+                    tls_record_split: false,
+                    fake_ttl: FakeTtlMode::None,
+                    anti_throttle_16kb_window: shaper_16kb_detected,
+                    drop_sack_cbpf: false,
+                    quic_v2_upgrade: true,
+                    custom_plan: None,
+                },
+            );
+        } else if !is_mobile && chosen.len() < 3 {
+            push_if_valid(
+                &mut chosen,
+                DpiStrategyGenome {
+                    label: "synth_tiny_mss".into(),
+                    split_mode: SplitMode::TinyMssMultiRec,
+                    tls_record_split: true,
+                    fake_ttl: FakeTtlMode::None,
+                    anti_throttle_16kb_window: shaper_16kb_detected,
+                    drop_sack_cbpf: false,
+                    quic_v2_upgrade: true,
+                    custom_plan: None,
+                },
+            );
+        }
+    }
+
+    // 4. Add a safe TTL-capped Chameleon backup tuned to the measured ICMP hop distance
     let safe_auto_ttl = FakeTtlMode::AutoTtl {
         delta: 2,
         min_ttl,
@@ -385,22 +435,7 @@ pub fn analyze_and_synthesize(
         },
     );
 
-    // 4. Add clean orthogonal fallbacks / DisOOB trailing rescue when slots remain
-    if !primary_genome.uses_fake() {
-        push_if_valid(
-            &mut chosen,
-            DpiStrategyGenome {
-                label: "synth_sni_disorder".into(),
-                split_mode: SplitMode::HostFakeSplitMidSld,
-                tls_record_split: true,
-                fake_ttl: FakeTtlMode::None,
-                anti_throttle_16kb_window: shaper_16kb_detected,
-                drop_sack_cbpf: false,
-                quic_v2_upgrade: true,
-                custom_plan: None,
-            },
-        );
-    }
+    // 5. Add DisOOB trailing rescue strictly last when slots remain
     if is_mobile || oob_ok || !clean_split_ok {
         push_if_valid(
             &mut chosen,
@@ -433,6 +468,9 @@ pub fn analyze_and_synthesize(
 
     let dsl_args = format_cascade_as_dsl(&cascade);
     Some(SynthesizedStrategyPlan {
+        score_bps: best.2,
+        handshake_ms: best.1.handshake_ms,
+        probe_rx_bytes: best.1.body_bytes,
         preset: final_preset,
         cascade,
         dsl_args,
@@ -483,6 +521,16 @@ mod tests {
     }
 
     #[test]
+    fn server_errors_and_complete_pages_do_not_select_shaping_profile() {
+        let cand = mk_cand(DpiProfilePreset::AutoBalanced, "test", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None);
+        for (status, error) in [(429, "http_non_2xx"), (503, "http_non_2xx"), (200, "short_body_complete")] {
+            let out = ProbeOutcome { http_status: status, ..fail_out(error, 16_384) };
+            let (_, shaping) = classify_block_kind(&[(cand.clone(), out, 0, 0)]);
+            assert!(!shaping);
+        }
+    }
+
+    #[test]
     fn wifi_clean_winner_synthesizes_oob_free_roundtrip_dsl() {
         let obs = vec![
             (
@@ -513,7 +561,7 @@ mod tests {
         let obs = vec![
             (
                 mk_cand(DpiProfilePreset::MobileLte, "flow_16kb", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None),
-                fail_out("timeout_body_16kb", 16_384),
+                ProbeOutcome { http_status: 200, ..fail_out("timeout_body_16kb", 16_384) },
                 0,
                 0,
             ),
@@ -545,7 +593,7 @@ mod tests {
 
     #[test]
     fn mobile_prefers_sni_disorder_over_clean_split_when_both_pass_pq() {
-        let obs = vec![
+        let mut obs = vec![
             (
                 mk_cand(DpiProfilePreset::AutoBalanced, "flow", SplitMode::FlowsealMultiRecSplit, FakeTtlMode::None),
                 ok_out(true, 28_672),
@@ -559,8 +607,11 @@ mod tests {
                 2_000_000,
             ),
         ];
+        obs[1].1.handshake_ms = 321;
+        obs[1].1.body_bytes = 26_999;
         let mob = analyze_and_synthesize(&obs, Some(119), DpiProfilePreset::MobileLte, true)
             .expect("mobile plan");
+        assert_eq!((mob.score_bps, mob.handshake_ms, mob.probe_rx_bytes), (1_000_000, 321, 26_999));
         assert_eq!(mob.cascade[0].split_mode, SplitMode::HostFakeSplitMidSld);
         assert!(
             mob.cascade
@@ -614,5 +665,47 @@ mod tests {
             wifi.cascade.iter().all(|g| g.split_mode != SplitMode::DisoobLowTtl),
             "Wi-Fi must stay strictly OOB-free"
         );
+    }
+
+    #[test]
+    fn single_clean_winner_places_non_fake_disorder_before_chameleon_on_wifi_and_mobile() {
+        let obs = vec![(
+            mk_cand(
+                DpiProfilePreset::AutoBalanced,
+                "flowseal_multirec_split",
+                SplitMode::FlowsealMultiRecSplit,
+                FakeTtlMode::None,
+            ),
+            ok_out(true, 28_672),
+            600_000,
+            1_200_000,
+        )];
+
+        for is_mobile in [false, true] {
+            let plan = analyze_and_synthesize(
+                &obs,
+                Some(if is_mobile { 119 } else { 54 }),
+                if is_mobile {
+                    DpiProfilePreset::MobileLte
+                } else {
+                    DpiProfilePreset::AutoBalanced
+                },
+                is_mobile,
+            )
+            .expect("synthesized plan");
+            assert!(plan.cascade.len() >= 3);
+            assert_eq!(plan.cascade[0].split_mode, SplitMode::FlowsealMultiRecSplit);
+            assert_eq!(plan.cascade[1].split_mode, SplitMode::HostFakeSplitMidSld);
+            assert!(plan.cascade[0].can_happy_eyeballs_race());
+            assert!(plan.cascade[1].can_happy_eyeballs_race());
+            let cham_idx = plan
+                .cascade
+                .iter()
+                .position(|g| g.split_mode == SplitMode::FullFakeChameleon)
+                .expect("expected FullFakeChameleon backup");
+            assert!(cham_idx >= 2, "Chameleon must follow non-fake backups (idx={cham_idx})");
+            assert!(validate_cascade_order(&plan.cascade).is_ok());
+            assert!(parse_byedpi_strategy(&plan.dsl_args).is_ok());
+        }
     }
 }

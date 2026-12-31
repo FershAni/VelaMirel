@@ -56,14 +56,6 @@ object WarpCredentialStore {
     fun loadMasqueIdentityJson(context: Context): String? =
         loadEncrypted(context, PREF_MASQUE_IDENTITY_ENC)
 
-    fun clearMasqueIdentity(context: Context) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(PREF_MASQUE_IDENTITY_ENC)
-            .apply()
-    }
-
     fun saveCustomAwgProfileJson(context: Context, json: String): Boolean =
         saveEncrypted(context, PREF_CUSTOM_AWG_PROFILE_ENC, json)
 

@@ -1,0 +1,39 @@
+<resources>
+    <string name="hub_server">Выбрать сервер</string>
+    <string name="hub_profiles">Профили · %1$d</string>
+    <string name="hub_auto">Автоподбор</string>
+    <string name="hub_auto_desc">Проверка DNS и передачи через VPN</string>
+    <string name="hub_routing">Маршрутизация</string>
+    <string name="hub_routes">Правила · %1$d</string>
+    <string name="hub_new_rules">Выбрать приложения и сайты</string>
+    <string name="hub_full">Xray для всех приложений</string>
+    <string name="hub_stopped">Отключите Xray на главной, чтобы внести изменения.</string>
+    <string name="hub_sort">По названию</string>
+    <string name="hub_order">Как в подписке</string>
+    <string name="hub_manual">Выбор сервера вручную выключает автоподбор.</string>
+    <string name="hub_home">На главную</string>
+    <string name="hub_refresh">Обновить все</string>
+    <string name="hub_add">+ Добавить подписку</string>
+    <string name="hub_schedule">Обновление по расписанию. При сбое сохраняется предыдущий список.</string>
+    <string name="hub_usage">%1$s из %2$s</string>
+    <string name="hub_enabled">включено</string>
+    <string name="hub_disabled">выключено</string>
+    <plurals name="hub_days">
+        <item quantity="one">Остался %1$d день</item>
+        <item quantity="few">Осталось %1$d дня</item>
+        <item quantity="many">Осталось %1$d дней</item>
+        <item quantity="other">Осталось %1$d дня</item>
+    </plurals>
+    <string name="hub_gb">%1$.1f ГБ</string>
+    <string name="hub_today">Сегодня, %1$s</string>
+    <string name="hub_ms">TCP · %1$d мс</string>
+    <string name="hub_start">Подключить</string>
+    <string name="hub_later">Сервер больше недоступен. Выберите другой или включите автоподбор.</string>
+    <string name="hub_edit">Изменить правила</string>
+    <string name="hub_only">Только Xray</string>
+    <string name="hub_more">Управление Xray</string>
+    <string name="hub_select">Сервер не выбран</string>
+    <string name="hub_loading">Загрузка профилей…</string>
+    <string name="hub_details">Подробнее</string>
+    <string name="hub_back">Назад</string>
+</resources>

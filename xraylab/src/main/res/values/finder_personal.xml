@@ -1,0 +1,30 @@
+<resources>
+    <string name="fp_query">Find a profile</string>
+    <string name="fp_whitelists">Whitelists</string>
+    <string name="fp_clear">Clear search</string>
+    <string name="fp_labels">Search by country, protocol or source. Country and whitelist labels are unverified.</string>
+    <string name="fp_no_matches">No matches. Try another country or protocol.</string>
+    <string name="fp_count">Profiles shown · %1$d</string>
+    <string name="fp_passed">Passed</string>
+    <string name="fp_new">New</string>
+    <string name="fp_no_new">All these profiles are already in your list.</string>
+    <string name="fp_no_passed">No profiles have passed yet. Select All to see the list.</string>
+    <string name="fp_check">Find a match for my network</string>
+    <string name="fp_next">Check next batch</string>
+    <string name="fp_repeat">Check again</string>
+    <string name="fp_public">Checks contact third-party servers. Their operators can see your IP address.</string>
+    <string name="fp_scope">Check for an HTTPS 204 response directly and through up to %1$d profiles per batch. VPN stays off. Filters only change the list.</string>
+    <string name="fp_summary">Passed · %1$d of %2$d checked</string>
+    <string name="fp_direct_passed">The site responded directly (HTTPS 204). This check cannot confirm access beyond an allowlist.</string>
+    <string name="fp_direct_failed">The direct HTTPS 204 check failed. The cause is unknown.</string>
+    <string name="fp_profile">Profile #%1$d</string>
+    <string name="fp_known">GitHub · Already in my profiles</string>
+    <string name="fp_fresh">GitHub · New</string>
+    <string name="fp_source">Source #%1$d</string>
+    <string name="fp_sources">Sources · %1$s</string>
+    <string name="fp_pending">Unchecked</string>
+    <string name="fp_success">Passed · %1$d ms</string>
+    <string name="fp_failed">Check failed</string>
+    <string name="fp_select">Select</string>
+    <string name="fp_select_description">Select profile #%1$d</string>
+</resources>

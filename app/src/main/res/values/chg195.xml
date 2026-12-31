@@ -1,0 +1,16 @@
+<resources>
+    <string name="warp_reg_network">WARP registration could not reach the network. Check your connection and try again.</string>
+    <string name="warp_reg_timeout">WARP registration timed out. Try again later.</string>
+    <string name="warp_reg_dns">Could not resolve the WARP registration server. Check DNS and your connection.</string>
+    <string name="warp_reg_failed">Could not register WARP. Try again later.</string>
+    <string name="warp_storage_failed">Could not save WARP details. Check device storage.</string>
+    <string name="warp_engine_failed">Could not load the WARP module. Check the app installation.</string>
+    <string name="warp_inspect_failed">Could not verify the saved MASQUE profile. Try again.</string>
+    <string name="home_awg_limited">AWG · no response</string>
+    <string name="home_awg_stalled">No TCP responses. Check the network.</string>
+    <string name="home_awg_received">TCP data received.</string>
+    <string name="home_awg_recovered">TCP data flow has resumed.</string>
+    <string name="home_awg_waiting">Waiting for a TCP response.</string>
+    <string name="home_masque_dns">The tunnel DNS service could not start.</string>
+    <string name="warp_storage_read">Could not read WARP details. Unlock the device and try again.</string>
+</resources>

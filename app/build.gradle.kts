@@ -41,11 +41,26 @@ val shippingAbis = listOf(
     ),
 )
 
+// Use one copy of the distribution notices for all variants, including offline TV builds.
+val licenseAssetsDir = layout.buildDirectory.dir("generated/licenseAssets")
+val licenseAssets = tasks.register<Sync>("prepareLicenseAssets") {
+    val notices = listOf("LICENSE", "THIRD_PARTY_LICENSES.txt").map { rootProject.file(it) }
+    notices.forEach { inputs.file(it) }
+    from(notices)
+    into(licenseAssetsDir)
+}
+tasks.named("preBuild").configure { dependsOn(licenseAssets) }
+
 val minAndroidApi = 24
 val rustJniOutputDir = layout.buildDirectory.dir("generated/rustJniLibs")
+val uiChecks = providers.gradleProperty("velaUiChecks").isPresent
 
 android {
     namespace = "app.velamirel.client"
+    if (uiChecks) {
+        sourceSets.getByName("testDebug").java.srcDir("src/uiTest/java")
+        testOptions.unitTests.isIncludeAndroidResources = true
+    }
     compileSdk = 36
     ndkVersion = "27.2.12479018"
 
@@ -53,8 +68,9 @@ android {
         applicationId = "app.velamirel.client"
         minSdk = minAndroidApi
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.0"
+        versionCode = 12
+        versionName = "1.1.0"
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
 
         ndk {
             abiFilters.addAll(shippingAbis.map { it.abi })
@@ -62,7 +78,9 @@ android {
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")
-    val hasReleaseSigning = keystorePropsFile.isFile
+    // Local verification builds must not load production credentials.
+    val testRelease = providers.gradleProperty("velaTestRelease").map(String::toBoolean).getOrElse(false)
+    val hasReleaseSigning = !testRelease && keystorePropsFile.isFile
     signingConfigs {
         if (hasReleaseSigning) {
             val props = Properties().apply {
@@ -89,7 +107,11 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (hasReleaseSigning) {
+            if (testRelease) {
+                applicationIdSuffix = ".testbuild"
+                versionNameSuffix = "-test"
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
@@ -116,6 +138,7 @@ android {
 
     sourceSets {
         getByName("main") {
+            assets.srcDir(licenseAssetsDir)
             jniLibs.srcDirs(
                 "src/main/prebuiltLibs",
                 rustJniOutputDir,
@@ -130,7 +153,8 @@ android {
 
     splits {
         abi {
-            isEnable = true
+            // AGP needs a single resource archive for bundleRelease with R8 shrinking.
+            isEnable = !providers.gradleProperty("velaBundleOnly").map(String::toBoolean).getOrElse(false)
             reset()
             include(*shippingAbis.map { it.abi }.toTypedArray())
             isUniversalApk = true
@@ -139,6 +163,15 @@ android {
 }
 
 dependencies {
+    implementation(project(":xraylab"))
+    if (uiChecks) {
+        testImplementation("org.robolectric:robolectric:4.15.1")
+        testImplementation("androidx.compose.ui:ui-test-junit4")
+        debugImplementation("androidx.compose.ui:ui-test-manifest")
+    }
+    androidTestCompileOnly(files(androidComponents.sdkComponents.sdkDirectory.map {
+        it.file("platforms/android-${android.compileSdk}/optional/android.test.base.jar")
+    }))
     implementation(platform("androidx.compose:compose-bom:2025.05.00"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
@@ -152,6 +185,16 @@ dependencies {
     implementation("com.google.android.material:material:1.13.0")
     implementation("com.google.code.gson:gson:2.14.0")
     testImplementation("junit:junit:4.13.2")
+}
+
+if (uiChecks) {
+    val snapshotFolder = layout.buildDirectory.dir("outputs/chg-142/after")
+    tasks.withType<org.gradle.api.tasks.testing.Test>().matching { it.name == "testDebugUnitTest" }.configureEach {
+        systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+        systemProperty("vela.screens", snapshotFolder.get().asFile.absolutePath)
+        outputs.dir(snapshotFolder)
+        maxHeapSize = "3g"
+    }
 }
 
 val isWindowsHost = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
@@ -174,6 +217,9 @@ val perAbiRustTasks = shippingAbis.map { target ->
         inputs.file(rustWorkspaceDir.resolve("Cargo.toml"))
         inputs.file(rustWorkspaceDir.resolve("Cargo.lock"))
         inputs.file(rustWorkspaceDir.resolve(".cargo/config.toml"))
+        val cargoHome = providers.environmentVariable("CARGO_HOME")
+            .orElse(File(System.getProperty("user.home"), ".cargo").absolutePath)
+        inputs.property("cargoHome", cargoHome)
 
         val perAbiTargetDir = rustWorkspaceDir.resolve("target-android/${target.abi}")
         val builtSo = perAbiTargetDir.resolve("${target.rustTriple}/android-jni/libvelacore.so")
@@ -204,6 +250,18 @@ val perAbiRustTasks = shippingAbis.map { target ->
             environment("CC_$underscoredTriple", linkerPath.absolutePath)
             environment("AR_$underscoredTriple", arPath.absolutePath)
             environment("CARGO_TARGET_DIR", perAbiTargetDir.absolutePath)
+
+            // Rust embeds dependency source locations even in stripped panic messages.
+            // Append to the Android target flags so the build ID and 16 KiB flags survive.
+            val home = rustWorkspaceDir.resolve(cargoHome.get()).canonicalPath
+                .replace("\\", "\\\\").replace("\"", "\\\"")
+            val paths = temporaryDir.resolve("source-paths.toml")
+            paths.writeText(
+                """[target.'cfg(target_os = "android")']
+                  |rustflags = ["--remap-path-prefix=$home=/cargo"]
+                  |""".trimMargin()
+            )
+            args("--config", paths.absolutePath)
         }
 
         executable = cargoBinary

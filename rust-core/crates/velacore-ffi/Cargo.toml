@@ -15,3 +15,8 @@ vela-dns = { path = "../vela-dns" }
 vela-awg = { path = "../vela-awg" }
 vela-tun = { path = "../vela-tun" }
 vela-autopilot = { path = "../vela-autopilot" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+vela-masque = { path = "../vela-masque" }
+tokio = { workspace = true }
+zeroize = { workspace = true }

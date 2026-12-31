@@ -2,6 +2,7 @@ package app.velamirel.client.core
 
 import android.os.Build
 import app.velamirel.client.autopilot.AutopilotUiState
+import app.velamirel.client.autopilot.rescanBlockReason
 import app.velamirel.client.dpi.DpiProxyUiState
 import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.tg.TelegramProxyState
@@ -10,6 +11,15 @@ import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+// A VPN and a standalone proxy can use the same physical link. The key must match both.
+internal fun AutopilotUiState.forNetworkOwner(liveKey: String?, vpnActive: Boolean): AutopilotUiState {
+    val key = snapshot.networkKey
+    val owner = if (vpnActive) "_vpn" else "_standalone"
+    if (enabled && (key == liveKey || key.endsWith(owner)) && forNetwork(liveKey) === this) return this
+    // The total number of saved profiles is global. All other fields belong to the session.
+    return copy(snapshot = AutopilotStatusSnapshot(cachedTriplets = snapshot.cachedTriplets))
+}
 
 data class DeviceReportInfo(
     val manufacturer: String,
@@ -31,6 +41,21 @@ data class DeviceReportInfo(
  * Formats structured, privacy-safe human-readable diagnostic reports for copy & `.log.txt` export.
  */
 object VelaDiagnosticsFormatter {
+    private const val PREVIEW_LIMIT_CHARS = 128 * 1024
+    internal const val PREVIEW_LINES = 120
+
+    private fun reportLines(logs: List<String>, limit: Int): List<String> {
+        val first = (logs.size - limit.coerceAtLeast(0)).coerceAtLeast(0)
+        if (limit > PREVIEW_LINES) return logs.subList(first, logs.size)
+        // Keep whole entries. A line limit alone cannot bound the text sent to the clipboard.
+        var left = PREVIEW_LIMIT_CHARS
+        var start = logs.size
+        while (start > first && logs[start - 1].length < left) {
+            start--
+            left -= logs[start].length + 1
+        }
+        return logs.subList(start, logs.size)
+    }
 
     fun collectDeviceInfo(appId: String, appVersion: String): DeviceReportInfo {
         val manufacturer = safeBuildField { Build.MANUFACTURER }
@@ -109,6 +134,59 @@ object VelaDiagnosticsFormatter {
         return "Stock Android"
     }
 
+    internal fun trafficCounters(telemetry: DiagnosticTelemetry): String = buildString {
+        val tun = telemetry.tun ?: return@buildString
+        append("Пакеты TUN   : rx=${tun.tunRxPkts} | tx=${tun.tunTxPkts}")
+        append("\nБайты DPI    : ↑${formatBytes(tun.txBytes)} / ↓${formatBytes(tun.rxBytes)}")
+        telemetry.awg?.let {
+            append("\nБайты AWG    : ↑${formatBytes(it.awgTxBytes)} / ↓${formatBytes(it.awgRxBytes)}")
+        }
+    }
+
+    // Byte totals and DNS request counts survive reconnects. Only report an observed reply
+    // or payload separately from establishment of the tunnel.
+    private fun tunnelEvidence(telemetry: DiagnosticTelemetry, key: String?, logs: List<String>): String? {
+        val awg = telemetry.awg
+        val masque = telemetry.masque
+        if (awg == null && !telemetry.masqueActive) return null
+        val session = VelaProblemAnalyzer.sliceCurrentSessionLogs(logs.takeLast(VelaProblemAnalyzer.SIGNAL_WINDOW))
+        var established = false
+        var dns = "неизвестно"
+        var rx = "неизвестно"
+        if (awg != null && key != null && key == awg.awgSampleNetwork && awg.awgConnected) {
+            established = awg.awgHandshakes > 0
+            // The per-socket path trace counts payload from port 53, not DNS validation or SYN-ACK.
+            val trace = session.lastOrNull {
+                "vela-awg: awg_path " in it || "vela-awg: connected via " in it || "vela-awg: handover restart" in it
+            }.orEmpty()
+            fun positive(field: String) = (trace.substringAfter(" $field=", "").substringBefore(' ').toLongOrNull() ?: 0L) > 0L
+            if (key.startsWith("cell_") && "vela-awg: awg_path " in trace &&
+                (positive("dns_tcp") || positive("dns_udp"))
+            ) dns = "данные с порта 53"
+            val newerIssue = awg.awgIssueCount > 0 && awg.awgIssueAgeMs in 0L..awg.awgTcpDataAgeMs
+            if (awg.awgTcpDataPackets > 0 && awg.awgTcpDataAgeMs in 0L..30_000L && !newerIssue) {
+                rx = "TCP за 30 с"
+            }
+        } else if (masque?.phase == "connected" && key != null) {
+            established = true
+            // Native reconnects have no event ID, so a previous session cannot be attributed.
+            if (masque.reconnectCount == 0L) for (line in session) {
+                when {
+                    "[APP/masque] tcp_dns tx=" in line || "masque_dns reset=network" in line -> {
+                        dns = "неизвестно"
+                        rx = "неизвестно"
+                    }
+                    "masque_dns upstream=reply " in line -> dns = "ответ получен"
+                    "masque_dns upstream=no_reply" in line -> dns = "нет ответа"
+                    "[APP/masque] endpoint_data=confirmed tx=${masque.transport}" in line &&
+                        masque.txBytes > 0 && masque.rxBytes > 0 -> rx = "обмен подтверждён"
+                }
+            }
+        }
+        val handshake = if (established) "подтверждено" else "неизвестно"
+        return "Туннель      : рукопожатие=$handshake | DNS=$dns | RX=$rx"
+    }
+
     fun formatBytes(bytes: Long): String {
         val safe = bytes.coerceAtLeast(0L)
         return when {
@@ -118,6 +196,9 @@ object VelaDiagnosticsFormatter {
             else -> "$safe B"
         }
     }
+
+    internal fun safeProviderLabel(raw: String): String =
+        if ("://" in raw) sanitizeCustomDoh(raw) else redactSensitiveLogLine(raw)
 
     fun sanitizeCustomDoh(raw: String): String {
         val trimmed = raw.trim()
@@ -153,15 +234,66 @@ object VelaDiagnosticsFormatter {
         tgState: TelegramProxyState,
         logs: List<String>,
         strictPrivateDnsHost: String? = null,
+        batteryUnrestricted: Boolean? = true,
+        oemAggressiveBgKiller: Boolean = false,
+        physicalTransport: ProbeTransport? = if (isMobileNetwork) ProbeTransport.MOBILE else ProbeTransport.WIFI,
+        batteryWarningAcknowledged: Boolean = false,
+        logLimit: Int = Int.MAX_VALUE,
     ): String {
-        val mSnap = warpState.masqueStatus
-        val apSnap = autopilotState.snapshot
+        val telemetry = DiagnosticTelemetry(vpnActive, warpState, tunSnap)
+        val activeMode = telemetry.mode
+        // The analyzer also includes the native code in its summary.
+        val mSnap = telemetry.masque?.let {
+            it.copy(errorCode = safeMasqueText(it.errorCode.orEmpty()), errorMessage = safeMasqueText(it.errorMessage.orEmpty()))
+        }
+        val masqueSni = tuning.masqueSni.trim()
+        val tun = telemetry.tun
+        val mobile = physicalTransport == ProbeTransport.MOBILE
+        val networkLabel = when (physicalTransport) {
+            ProbeTransport.MOBILE -> "Мобильная"
+            ProbeTransport.WIFI -> "Wi-Fi"
+            ProbeTransport.ETHERNET -> "Ethernet (LAN)"
+            ProbeTransport.OTHER -> "Другая сеть"
+            null -> "Нет физической сети"
+        }
+        val liveKey = when (physicalTransport) {
+            ProbeTransport.MOBILE, ProbeTransport.WIFI, ProbeTransport.ETHERNET ->
+                networkKey.takeIf { it.isNotBlank() && it != "default" }
+            else -> null
+        }
+        val effManualActive = app.velamirel.client.dpi.VelaDpiProxyController.isManualCustomStrategyActive(tuning, mobile)
+        val automatic = rescanBlockReason(
+            vpnActive = vpnActive,
+            engineActive = vpnActive || dpiState.running,
+            mode = activeMode,
+            manualStrategyActive = effManualActive,
+            autopilotEnabled = autopilotState.enabled,
+        ) == null
+        val currentAutopilot = autopilotState.forNetworkOwner(liveKey.takeIf { automatic }, vpnActive)
+        val apSnap = currentAutopilot.snapshot
+        val visibleLogs = reportLines(logs, logLimit)
+        val analysis = VelaProblemAnalyzer.analyze(
+            vpnActive = vpnActive,
+            tuning = tuning,
+            tunSnap = tunSnap,
+            warpState = if (mSnap == null) warpState else warpState.copy(masqueStatus = mSnap),
+            autopilotState = currentAutopilot,
+            dpiState = dpiState,
+            tgState = tgState,
+            logs = logs,
+            strictPrivateDnsHost = strictPrivateDnsHost,
+            batteryUnrestricted = batteryUnrestricted,
+            oemAggressiveBgKiller = oemAggressiveBgKiller,
+            batteryWarningAcknowledged = batteryWarningAcknowledged,
+            physicalTransport = physicalTransport,
+            physicalNetworkKey = liveKey,
+        )
         val effectiveEndpoint = when {
             tuning.warpEndpointPreset == "custom" && tuning.customWarpEndpoint.isNotBlank() -> tuning.customWarpEndpoint.trim()
             tuning.warpEndpointPreset != "auto" && tuning.warpEndpointPreset != "custom" -> tuning.warpEndpointPreset
             else -> "auto"
         }
-        val activePreset = tunSnap?.preset?.takeIf { it.isNotBlank() } ?: dpiState.preset.key
+        val activePreset = tun?.preset?.takeIf { it.isNotBlank() } ?: dpiState.preset.key
 
         return buildString {
             appendLine("=== VELA MIREL — ДИАГНОСТИЧЕСКИЙ ОТЧЁТ ===")
@@ -172,11 +304,14 @@ object VelaDiagnosticsFormatter {
                     "Ядро         : ${coreInfo.engine} ${coreInfo.version} | " +
                         "MASQUE lib=${yn(masqueReady)} | " +
                         "TUN DNS=${coreInfo.virtualTunDnsV4}/${coreInfo.virtualTunDnsV6} | " +
-                        "MSS=${coreInfo.warpSafeMss}"
+                        "MSS=${coreInfo.warpSafeMss} | JNI bridge=${yn(coreInfo.dynamicJniMask and 1 != 0)} " +
+                        "H2=${yn(coreInfo.dynamicJniMask and 2 != 0)}"
                 )
             } else {
                 appendLine("Ядро         : ожидает инициализации | MASQUE lib=${yn(masqueReady)}")
             }
+            appendLine()
+            append(redactSensitiveLogLine(VelaProblemAnalyzer.formatSummaryHeader(analysis)))
             appendLine()
 
             appendLine("[Устройство и ОС]")
@@ -195,16 +330,18 @@ object VelaDiagnosticsFormatter {
                     "vpnType=${tuning.vpnMode}"
             )
             appendLine(
-                "Режим        : ${modeDisplayName(warpState.mode)} (${warpState.mode.key}) | " +
+                "Режим        : ${modeDisplayName(activeMode)} (${activeMode.key}) | " +
                     "opMode=${tuning.engineOperatingMode}"
             )
+            // An old build may provide a public AS number. Do not copy opaque network identifiers.
+            val asn = apSnap.ispAsn.takeIf { it.matches(Regex("AS[0-9]{1,10}")) }
             appendLine(
-                "Сеть / Опер. : ${if (isMobileNetwork) "Мобильная" else "Wi-Fi"} | " +
-                    "net=${networkKey.ifBlank { apSnap.networkKey }} | ASN=${apSnap.ispAsn}"
+                "Сеть         : $networkLabel | net=${liveKey ?: "-"}" +
+                    (asn?.let { " | ISP=$it" } ?: "")
             )
             appendLine(
                 "IP-стек      : ${tuning.ipStackMode} | Обход RU-приложений=${yn(tuning.bypassRuApps)} | " +
-                    "Список=${tuning.appListType} (исключено=${tuning.excludedPackages.size})"
+                    "Список=${tuning.appListType} (выбрано=${tuning.excludedPackages.size})"
             )
             appendLine()
 
@@ -214,38 +351,66 @@ object VelaDiagnosticsFormatter {
                     "tlsRec=${yn(tuning.dpiTlsRecEnabled)} | anti16kb=${yn(tuning.dpiAnti16kbEnabled)} | " +
                     "dropSack=${yn(tuning.dpiDropSackEnabled)}"
             )
-            val effManualActive = app.velamirel.client.dpi.VelaDpiProxyController.isManualCustomStrategyActive(tuning, isMobileNetwork)
-            val effStrategyName = app.velamirel.client.dpi.VelaDpiProxyController.effectiveStrategyName(tuning, isMobileNetwork)
-            val effCustomArgs = app.velamirel.client.dpi.VelaDpiProxyController.effectiveCustomArgs(tuning, isMobileNetwork)
+            val effStrategyName = app.velamirel.client.dpi.VelaDpiProxyController.effectiveStrategyName(tuning, mobile)
+            val effCustomArgs = app.velamirel.client.dpi.VelaDpiProxyController.effectiveCustomArgs(tuning, mobile)
+            // Idle snapshots retain the previous winner. Only attribute metrics to a live owner.
+            val active = apSnap.takeIf { automatic && it.state == "active" }
             appendLine(
                 "Доп. DPI     : hostAutolearn=${yn(tuning.hostAutolearnEnabled)} | " +
                     "dropQuic443=${yn(tuning.dropQuicOn443)} | " +
                     "splitNet=${yn(tuning.dpiSplitByNetwork)} | " +
                     "manualActive=${yn(effManualActive)} | " +
-                    "strategyName=${effStrategyName.trim().ifEmpty { "-" }} | " +
-                    "customArgs=${effCustomArgs.trim().ifEmpty { "none" }}"
+                    "strategyName=${redactSensitiveLogLine(effStrategyName.trim()).ifEmpty { "-" }} | " +
+                    "customArgs=${redactSensitiveLogLine(effCustomArgs.trim()).ifEmpty { "none" }}"
             )
             appendLine(
                 "Автопилот    : вкл=${yn(autopilotState.enabled)} | статус=${apSnap.state} | " +
-                    "диагноз=${apSnap.diagnosis} | стратегия=${apSnap.activeLabel.ifBlank { "-" }} | " +
-                    "hs=${apSnap.handshakeMs}ms | bps=${apSnap.scoreBps} | кэш=${apSnap.cachedTriplets} | " +
+                    "диагноз=${apSnap.diagnosis} | стратегия=${redactSensitiveLogLine(active?.activeLabel.orEmpty()).ifBlank { "-" }} | " +
+                    "hs=${active?.handshakeMs?.takeIf { it > 0 }?.let { "${it}ms" } ?: "-"} | " +
+                    "bps=${active?.scoreBps?.takeIf { it > 0 } ?: "-"} | кэш=${apSnap.cachedTriplets} | " +
                     "warpFallback=${yn(tuning.autopilotWarpFallback)}"
             )
-            if (apSnap.tspuProfile.isNotBlank() || apSnap.synthesizedArgs.isNotBlank()) {
+            if (active?.hasActiveHistory == true) {
                 appendLine(
-                    "Анализатор   : profile=${apSnap.tspuProfile.ifBlank { "-" }} | " +
-                        "synth=${apSnap.synthesizedArgs.ifBlank { "-" }}"
+                    "Качество     : scope=${active.historyScope} | rating=${active.historyRating}/100 | " +
+                        "checks=${active.historySamples} | failed=${active.historyFailures}"
                 )
             }
-            if (tunSnap != null) {
+            if (automatic && (apSnap.state == "active" || apSnap.state == "warp_recommended")) {
+                val decision = active?.decision
+                val health = apSnap.health
+                if (decision != null || health != null) {
+                    appendLine(
+                        "Решение      : action=${decision?.action ?: "-"} | reason=${decision?.reason ?: "-"} | " +
+                            "runtimeHealth=${health?.code ?: "-"}"
+                    )
+                }
+            }
+            if (active != null && (active.tspuProfile.isNotBlank() || active.synthesizedArgs.isNotBlank())) {
                 appendLine(
-                    "TUN потоки   : up=${yn(tunSnap.running)} | active=${tunSnap.activeTcpFlows} | " +
-                        "dpi=${tunSnap.dpiFlows} | tg=${tunSnap.telegramFlows} | " +
-                        "dropQuic=${tunSnap.droppedQuic} | трафик=↑${formatBytes(tunSnap.txBytes)} / ↓${formatBytes(tunSnap.rxBytes)}"
+                    "Анализатор   : profile=${active.tspuProfile.ifBlank { "-" }} | " +
+                        "synth=${redactSensitiveLogLine(active.synthesizedArgs).ifBlank { "-" }}"
                 )
+            }
+            if (tun != null) {
                 appendLine(
-                    "TUN DPI      : hsOk=${tunSnap.dpiHandshakeOk} | zeroEof=${tunSnap.dpiZeroEof} | " +
-                        "16KB_stall=${tunSnap.dpiThrottled16kb}"
+                    "TUN потоки   : up=${yn(tun.running)} | active=${tun.activeTcpFlows} | " +
+                        "dpi=${tun.dpiFlows} | tg=${tun.telegramFlows} | " +
+                        "dropQuic=${tun.droppedQuic} (пакеты UDP/443, отброшенные локальным правилом)"
+                )
+                val directMode = activeMode == TunnelRoutingMode.DPI_ONLY || activeMode == TunnelRoutingMode.HYBRID_WARP_SPLIT
+                if (directMode && liveKey != null && (tun.directQuicSent > 0 || tun.directQuicFallback > 0)) {
+                    // A late reply can count both as a timeout and as a reply on the same flow.
+                    appendLine(
+                        "Прямой QUIC  : потоков=${tun.directQuicSent} | с ответом=${tun.directQuicReply} | " +
+                            "получили ≥16 КиБ=${tun.directQuicData} | без ответа в срок=${tun.directQuicTimeout} | " +
+                            "подсказок перейти на TCP=${tun.directQuicFallback}"
+                    )
+                }
+                appendLine(trafficCounters(telemetry))
+                appendLine(
+                    "TUN DPI      : hsOk=${tun.dpiHandshakeOk} | zeroEof=${tun.dpiZeroEof} | " +
+                        "16KB_stall=${tun.dpiThrottled16kb}"
                 )
             }
             appendLine()
@@ -253,38 +418,45 @@ object VelaDiagnosticsFormatter {
             appendLine("[WARP (AWG / MASQUE)]")
             appendLine(
                 "Настройки    : transport=${tuning.masqueTransport} | v4only=${yn(tuning.warpIpv4Only)} | " +
-                    "endpoint=$effectiveEndpoint | masqueSni=${tuning.masqueSni.ifBlank { "auto" }} | " +
+                    "endpoint=${redactSensitiveLogLine(effectiveEndpoint)} | " +
+                    "masqueEndpoint=${if (tuning.masqueEndpoint.isEmpty()) "auto" else "manual"} | " +
+                    "masqueSni=${if (masqueSni.isEmpty()) "auto" else "manual"} | " +
                     "junk=${tuning.awgJunkPreset} | I1=${tuning.awgI1Preset} | " +
-                    "warpDns=${tuning.warpDnsPreset} | splitTarget=${yn(tuning.targetWarpSplitEnabled)} | " +
+                    "warpDnsSaved=${tuning.warpDnsPreset} | " +
+                    "warpDnsOverride=${yn(MasqueConfigBuilder.resolveDnsUrls(tuning).warpOverrideUrl != null)} | splitTarget=${yn(tuning.targetWarpSplitEnabled)} | " +
                     "ytWarp=${yn(tuning.hybridYoutubeAlwaysWarp)} | " +
                     "customConf=${yn(tuning.customAwgConfigEnabled && warpState.customAwgSummary != null)}"
             )
-            val awgRuntimeSuffix = if (tunSnap != null) {
-                " | mode=${tunSnap.warpMode} | hs=${tunSnap.awgHandshakes} | " +
-                    "splitPkt=${tunSnap.warpSplitPkts} | h2Esc=${yn(tunSnap.awgEscalatedH2)}"
-            } else {
-                ""
+            appendLine("Ключи WARP   : awgId=${yn(warpState.awgEnrolled)} | masqueId=${yn(warpState.masqueEnrolled)}")
+            tunnelEvidence(telemetry, liveKey, logs)?.let { appendLine(it) }
+            telemetry.awg?.let { awg ->
+                appendLine(
+                    "AWG          : awgUp=${yn(awg.awgConnected)} | phase=${awg.warpPhase} | " +
+                        "mode=${awg.warpMode} | hs=${awg.awgHandshakes} | " +
+                        "splitPkt=${awg.warpSplitPkts} | h2Esc=${yn(awg.awgEscalatedH2)}"
+                )
             }
-            appendLine(
-                "Ключи / AWG  : awgId=${yn(warpState.awgEnrolled)} | masqueId=${yn(warpState.masqueEnrolled)} | " +
-                    "awgUp=${yn(warpState.awgConnected)} | phase=${warpState.warpPhase}$awgRuntimeSuffix"
-            )
             if (!warpState.lastError.isNullOrBlank()) {
-                appendLine("Ошибка WARP  : ${redactSensitiveLogLine(warpState.lastError)}")
+                val error = if (activeMode == TunnelRoutingMode.FULL_WARP_MASQUE) {
+                    safeMasqueText(warpState.lastError)
+                } else redactSensitiveLogLine(warpState.lastError)
+                appendLine("Ошибка WARP  : $error")
             }
             if (mSnap != null) {
                 appendLine(
                     "MASQUE       : phase=${mSnap.phase} | tx=${mSnap.transport} | fam=${mSnap.endpointFamily.ifBlank { "-" }} | " +
                         "v4=${yn(mSnap.ipv4Available)} | v6=${yn(mSnap.ipv6Available)} | rec=${mSnap.reconnectCount} | " +
-                        "трафик=↑${formatBytes(mSnap.txBytes)} / ↓${formatBytes(mSnap.rxBytes)}"
+                        "байты MASQUE=↑${formatBytes(mSnap.txBytes)} / ↓${formatBytes(mSnap.rxBytes)}"
                 )
                 appendLine(
-                    "MASQUE DNS   : active=${mSnap.activeDnsProvider}(${mSnap.dnsLatencyMs}ms) | " +
-                        "game=${mSnap.activeGameDnsProvider}(${mSnap.gameDnsLatencyMs}ms) | q=${mSnap.smartDnsQueries}"
+                    "MASQUE DNS   : active=${safeProviderLabel(mSnap.activeDnsProvider)}(${mSnap.dnsLatencyMs}ms) | " +
+                        "game=${safeProviderLabel(mSnap.activeGameDnsProvider)}(${mSnap.gameDnsLatencyMs}ms) | q=${mSnap.smartDnsQueries}"
                 )
                 if (mSnap.errorCode.isNotBlank() || mSnap.errorMessage.isNotBlank()) {
-                    appendLine("MASQUE err   : code=${mSnap.errorCode} | msg=${redactSensitiveLogLine(mSnap.errorMessage)}")
+                    appendLine("MASQUE err   : code=${mSnap.errorCode} | msg=${mSnap.errorMessage}")
                 }
+            } else if (telemetry.masqueActive) {
+                appendLine("MASQUE       : ожидание данных")
             }
             appendLine()
 
@@ -296,7 +468,7 @@ object VelaDiagnosticsFormatter {
             )
             appendLine(
                 "Smart-DNS    : AI=${yn(tuning.aiSplitEnabled)}(${tuning.aiDotSni}) | " +
-                    "Игровой DNS=${yn(tuning.gameDnsEnabled)} | YouTube EU DoH=${yn(tuning.youtubeEuDoh)}"
+                    "Игровой DNS=${yn(tuning.gameDnsEnabled)} | YouTube EU DoH (DPI/гибрид)=${yn(tuning.youtubeEuDoh)}"
             )
             val warpSitesCount = tuning.customSplitDomains.split(',').count { it.isNotBlank() }
             val bypassCount = tuning.customBypassDomains.split(',').count { it.isNotBlank() }
@@ -305,10 +477,10 @@ object VelaDiagnosticsFormatter {
                     "(wifi=${tuning.wifiRoutingMode.ifBlank { "-" }} / mob=${tuning.mobileRoutingMode.ifBlank { "-" }}) | " +
                     "warpSites=$warpSitesCount | bypassSites=$bypassCount"
             )
-            if (tunSnap != null) {
+            if (tun != null) {
                 appendLine(
-                    "Статистика   : запросов=${tunSnap.dnsQueries} | кэш=${tunSnap.dnsCacheHits} | " +
-                        "fastSynth=${tunSnap.dnsFastSynth} | aiSplit=${tunSnap.dnsAiSplit} | rtt=${tunSnap.dnsRttMs}ms"
+                    "Статистика   : запросов=${tun.dnsQueries} | кэш=${tun.dnsCacheHits} | " +
+                        "fastSynth=${tun.dnsFastSynth} | aiSplit=${tun.dnsAiSplit} | rtt=${tun.dnsRttMs}ms"
                 )
             }
             appendLine()
@@ -320,27 +492,55 @@ object VelaDiagnosticsFormatter {
             )
             appendLine(
                 "Telegram     : inVpnSmart=${yn(tuning.telegramSmartRouting)} | " +
+                    "dpiWebAwgRequested=${yn(tuning.telegramWebViaAwg)} | " +
                     "syncWithVpn=${yn(tuning.tgSyncWithVpn)} | " +
                     "MTProto=${yn(tgState.running)}:${tgState.listenPort} | " +
                     "CF=${yn(tuning.tgCfEnabled)}(${tuning.tgCfDomain.trim().ifEmpty { "auto" }}) | " +
-                    "HTTP80=${yn(tuning.tgHttp80Enabled)} | tlsSplit=${yn(tuning.tgTlsSplit)} | " +
+                    "HTTP80=${yn(analysis.tgHttp80Enabled)} | tlsSplit=${yn(tuning.tgTlsSplit)} | " +
                     "pool=${tuning.tgPoolSize} | buf=${tuning.tgBufferKb}KB"
             )
 
-            if (logs.isNotEmpty()) {
+            if (visibleLogs.size < minOf(logLimit, logs.size)) {
+                appendLine("Длинные строки не поместились в предпросмотр. Сохраните журнал в файл.")
+            }
+            if (visibleLogs.isNotEmpty()) {
                 appendLine()
-                appendLine("[Журнал событий (${logs.size} записей)]")
-                logs.forEach { appendLine(redactSensitiveLogLine(it)) }
+                appendLine("[Журнал событий (${visibleLogs.size} записей)]")
+                visibleLogs.forEach { line ->
+                    val masqueError = "[APP/masque]" in line && MASQUE_ERROR.containsMatchIn(line)
+                    appendLine(if (masqueError) safeMasqueText(line) else redactSensitiveLogLine(line))
+                }
             }
         }
     }
 
-    private val REDACT_JSON_SECRET_REGEX = Regex(
-        """\\?"(private_key|privateKey|preshared_key|presharedKey|identityJson|access_token|token|secret|authorization|bearer|license|license_key|licenseKey|api_key|apiKey|password|pass|cookie)\\?"\s*:\s*\\?"(?:\\.|[^"\\])*\\?"?""",
+    // Historical errors can still name an earlier SNI after a change or a return to Auto.
+    private val MASQUE_ERROR = Regex("""(?:\b|_)(?:err|error|failed|failure|sni)(?:\b|_)""", RegexOption.IGNORE_CASE)
+    private val MASQUE_HOST = Regex("""(?<![A-Za-z0-9.-])[A-Za-z0-9-]+\.[A-Za-z0-9.-]+""")
+
+    private fun safeMasqueText(text: String): String =
+        MASQUE_HOST.replace(redactSensitiveLogLine(text)) { match ->
+            // Preserve timestamps, measurements and numeric endpoint addresses.
+            if (match.value.any(Char::isLetter)) "[REDACTED]" else match.value
+        }
+
+    private const val SECRET_FIELDS =
+        "private_key|privateKey|preshared_key|presharedKey|identityJson|access_token|accessToken|refresh_token|refreshToken|" +
+            "auth_token|authToken|token|secret|authorization|auth|sig|signature|bearer|license|license_key|licenseKey|api_key|apiKey|api-key|password|pass|cookie"
+    private val JSON_SECRET_KEY = Regex(
+        """\\?"($SECRET_FIELDS)\\?"\s*:\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CREDENTIAL_HEADER = Regex(
+        """\b((?:set-)?cookie|(?:proxy-)?authorization|x-api-key)\s*:[^\r\n]*""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val URL_USERINFO = Regex(
+        """(\b[a-z][a-z0-9+.-]{0,20}://)[^/\s?#@]+@""",
         RegexOption.IGNORE_CASE,
     )
     private val REDACT_KV_SECRET_REGEX = Regex(
-        """\b(private_key|privateKey|preshared_key|presharedKey|identityJson|access_token|token|secret|authorization|bearer|license|license_key|licenseKey|api_key|apiKey|password|pass|sig|signature)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;|&]+)""",
+        """\b($SECRET_FIELDS)\s*[:=]\s*("[^"]*"?|'[^']*'?|[^\s,;|&]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val REDACT_BEARER_REGEX = Regex(
@@ -355,9 +555,35 @@ object VelaDiagnosticsFormatter {
         """\b(MHcCAQEE|MIGHAgEA)[A-Za-z0-9+/=_-]*""",
     )
 
+    // Repeated regex alternation over a long quoted value can exhaust a JVM stack.
+    // Scan escaped strings once and fail closed for an incomplete or nested payload.
+    private fun redactJsonValues(text: String): String {
+        var match = JSON_SECRET_KEY.find(text) ?: return text
+        val output = StringBuilder()
+        var start = 0
+        while (true) {
+            output.append(text, start, match.range.first)
+                .append('"').append(match.groupValues[1]).append("\":\"[REDACTED]\"")
+            start = match.range.last + 1
+            if (text.getOrNull(start) != '"') return output.toString()
+            start++
+            while (start < text.length) {
+                when (text[start++]) {
+                    '\\' -> if (start < text.length) start++
+                    '"' -> break
+                }
+            }
+            match = JSON_SECRET_KEY.find(text, start)
+                ?: return output.append(text, start, text.length).toString()
+        }
+    }
+
     internal fun redactSensitiveLogLine(line: String): String {
         if (line.isEmpty()) return line
         var out = line
+        if (out.contains("://") && out.contains('@')) {
+            out = URL_USERINFO.replace(out) { it.groupValues[1] + "[REDACTED]@" }
+        }
         if (out.contains("identityJson", ignoreCase = true) ||
             out.contains("private_key", ignoreCase = true) ||
             out.contains("privateKey", ignoreCase = true) ||
@@ -366,11 +592,12 @@ object VelaDiagnosticsFormatter {
             out.contains("access_token", ignoreCase = true) ||
             out.contains("token", ignoreCase = true) ||
             out.contains("secret", ignoreCase = true) ||
-            out.contains("authorization", ignoreCase = true) ||
+            out.contains("auth", ignoreCase = true) ||
             out.contains("bearer", ignoreCase = true) ||
             out.contains("basic", ignoreCase = true) ||
             out.contains("license", ignoreCase = true) ||
             out.contains("api_key", ignoreCase = true) ||
+            out.contains("api-key", ignoreCase = true) ||
             out.contains("apikey", ignoreCase = true) ||
             out.contains("password", ignoreCase = true) ||
             out.contains("pass", ignoreCase = true) ||
@@ -379,9 +606,8 @@ object VelaDiagnosticsFormatter {
             out.contains('?') ||
             out.contains('&')
         ) {
-            out = REDACT_JSON_SECRET_REGEX.replace(out) { m ->
-                "\"${m.groupValues[1]}\":\"[REDACTED]\""
-            }
+            if (out.contains('"')) out = redactJsonValues(out)
+            if (out.contains(':')) out = CREDENTIAL_HEADER.replace(out) { it.groupValues[1] + ": [REDACTED]" }
             out = REDACT_URL_QUERY_SECRET_REGEX.replace(out) { m ->
                 "${m.groupValues[1]}[REDACTED]"
             }

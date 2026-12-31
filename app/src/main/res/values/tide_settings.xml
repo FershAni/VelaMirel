@@ -1,0 +1,7 @@
+<resources>
+    <string name="tide_settings_connections">Connections</string>
+    <string name="tide_settings_network">Network settings</string>
+    <string name="tide_settings_app">Application</string>
+    <string name="tide_settings_system">Language, startup and updates</string>
+    <string name="tide_settings_permissions">Permissions and background activity</string>
+</resources>

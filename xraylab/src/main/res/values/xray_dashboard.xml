@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xd_home">Home</string>
+    <string name="xd_servers">Servers</string>
+    <string name="xd_xray">Xray</string>
+    <string name="xd_hybrid">DPI + Xray</string>
+    <string name="xd_hybrid_scope">DPI handles TCP for selected apps and sites unless an Xray rule takes priority. Other TCP, all UDP and standard DNS use Xray.</string>
+    <string name="xd_hybrid_check">These checks test Xray. Access through DPI depends on each app and site.</string>
+    <string name="xd_hybrid_verified">Xray connected · test requests passed</string>
+    <string name="xd_add">Add a profile or subscription</string>
+    <string name="xd_manage">Open subscriptions</string>
+    <string name="xd_empty">Add a file or paste a link to start.</string>
+    <string name="xd_none">No servers available. Check which subscriptions are enabled and when they expire.</string>
+    <string name="xd_manual">Select a server for a test or a manual connection. Smart connection uses all available profiles.</string>
+    <string name="xd_selected_source">Subscription %1$d · %2$s</string>
+</resources>

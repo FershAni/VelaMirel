@@ -1,0 +1,27 @@
+<resources>
+    <string name="tide_mode_title">Режим подключения</string>
+    <string name="tide_mode_current">Режим · %1$s</string>
+    <string name="tide_mode_back">Назад</string>
+    <string name="tide_mode_dpi_short">Напрямую, без VPN-сервера</string>
+    <string name="tide_mode_awg_short">Через WARP или свой сервер</string>
+    <string name="tide_mode_masque_short">WARP, если не работает AWG</string>
+    <string name="tide_mode_xray_short">Через выбранный сервер</string>
+    <string name="tide_mode_warp_short">Гибрид по правилам Vela</string>
+    <string name="tide_mode_mixed_short">Гибрид с вашими правилами</string>
+    <string name="tide_mode_dpi">Сайты и видео напрямую, без VPN-сервера.</string>
+    <string name="tide_mode_awg">Весь трафик через WARP (VPN от Cloudflare) или свой сервер AmneziaWG.</string>
+    <string name="tide_mode_masque">Другой способ подключиться к WARP, если AWG не работает.</string>
+    <string name="tide_mode_xray">Все приложения через сервер из профиля или подписки.</string>
+    <string name="tide_mode_hybrid">Если VPN нужен только для части сайтов и приложений.</string>
+    <string name="tide_mode_warp">Vela разделяет трафик между DPI и WARP по готовым правилам.</string>
+    <string name="tide_mode_mixed">Вы сами выбираете сайты и приложения для DPI. Остальное идёт через сервер Xray.</string>
+    <string name="tide_mode_intro">Выберите, что пойдёт через VPN, а что откроется напрямую.</string>
+    <string name="tide_mode_example">Пример для DPI + WARP</string>
+    <string name="tide_mode_video">Видео на YouTube</string>
+    <string name="tide_mode_calls">Звонки в Telegram</string>
+    <string name="tide_mode_via_warp">WARP</string>
+    <string name="tide_mode_about">Как работают правила?</string>
+    <string name="tide_mode_show">Показать подробности</string>
+    <string name="tide_mode_hide">Скрыть подробности</string>
+    <string name="tide_mode_rules">В DPI + WARP маршрут зависит от списка сервисов и настроек. Например, можно отправить YouTube через WARP.\n\nВ DPI + Xray через DPI идёт только TCP выбранных сайтов и приложений, если нет приоритетного правила Xray. Остальной TCP, весь UDP и обычные DNS-запросы идут через Xray.</string>
+</resources>

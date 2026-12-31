@@ -81,6 +81,195 @@ pub fn shannon_entropy_bits_per_byte(data: &[u8]) -> f64 {
 mod tests {
     use super::*;
 
+    fn assert_host(bytes: &[u8], width: usize) {
+        assert_eq!(bytes.len(), width);
+        for label in bytes.split(|&b| b == b'.') {
+            assert!((1..=63).contains(&label.len()), "bad label in {bytes:?}");
+            assert!(label.first().unwrap().is_ascii_alphanumeric());
+            assert!(label.last().unwrap().is_ascii_alphanumeric());
+            assert!(label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'));
+        }
+    }
+
+    #[test]
+    fn dpi_sni_catalog_and_target_fit() {
+        let pool: std::collections::HashSet<_> = (0..42).map(choose_fake_sni_for_seed).collect();
+        assert_eq!(pool.len(), 42);
+        for host in pool {
+            assert_host(host.as_bytes(), host.len());
+            assert_eq!(host, host.to_ascii_lowercase());
+            for seed in 0..42 {
+                let pick = choose_fake_sni_for_target(Some(host), seed, false);
+                assert_ne!(pick, host);
+                assert!(pick.len() <= host.len());
+            }
+        }
+        assert_eq!(choose_fake_sni_for_target(None, u64::MAX, true),
+                   choose_fake_sni_for_seed(u64::MAX));
+        assert_eq!(choose_fake_sni_for_target(Some("WWW.YouTube.COM."), 3, true),
+                   "www.google.com");
+        assert_ne!(choose_fake_sni_for_target(Some("notyoutube.com"), 3, true),
+                   "www.google.com");
+    }
+
+    #[test]
+    fn dpi_sni_catalog_is_separate_from_plain_http() {
+        let old = ["mail.ru", "max.ru", "www.google.com", "vk.com", "ya.ru"];
+        for seed in 0..84 {
+            assert_eq!(tls::choose_http_host_for_seed(seed), old[seed as usize % old.len()]);
+        }
+        assert_eq!(choose_fake_sni_for_seed(u64::MAX), choose_fake_sni_for_seed(u64::MAX % 42));
+    }
+
+    #[test]
+    fn dpi_sni_short_synthetic_record_has_consistent_lengths() {
+        for limit in (0..=110).chain([517]) {
+            for seed in 0..42 {
+                let name = choose_fake_sni_for_target(None, seed, true);
+                let pkt = build_fake_tls_client_hello(name, limit, seed);
+                assert!(pkt.len() <= limit);
+                if limit < 63 + name.len() {
+                    assert!(pkt.is_empty());
+                    continue;
+                }
+                let record = u16::from_be_bytes([pkt[3], pkt[4]]) as usize;
+                assert_eq!(record + 5, pkt.len(), "limit {limit} seed {seed}");
+                let handshake = u32::from_be_bytes([0, pkt[6], pkt[7], pkt[8]]) as usize;
+                assert_eq!(handshake + 9, pkt.len());
+                assert_eq!(extract_sni_hostname(&pkt), Some(name));
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_sni_all_widths_fit_with_bounded_labels() {
+        for width in 5..=253 {
+            let mut input = "x".repeat(width);
+            for pos in (60..width - 1).step_by(60) {
+                input.replace_range(pos..pos + 1, ".");
+            }
+            let original = build_fake_tls_client_hello(&input, 640, 17);
+            for seed in 0..42 {
+                let base = choose_fake_sni_for_target(Some(&input), seed, false);
+                assert!(base.len() == width || base.len() + 2 <= width);
+                let plan = build_hostfakesplit_plan(&original, base).unwrap();
+                assert_host(&plan.fake_sni_exact_len, width);
+                assert!(plan.fake_sni_exact_len.ends_with(base.as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_sni_preserves_tls_and_label_boundaries() {
+        for width in [11, 5, 14, 69, 70, 71, 133, 198, 253] {
+            let mut target = "a".repeat(width);
+            for p in (60..width - 1).step_by(60) {
+                target.replace_range(p..p + 1, ".");
+            }
+            let hello = build_fake_tls_client_hello(&target, 640, 23);
+            let span = locate_tls_client_hello_sni(&hello).unwrap();
+            for template in ["www.google.com", "ya.ru", "host.example"] {
+                let plan = build_hostfakesplit_plan(&hello, template).unwrap();
+                assert_host(&plan.fake_sni_exact_len, width);
+                assert_eq!([plan.prefix, plan.real_sni_left, plan.real_sni_right, plan.suffix].concat(), hello);
+                let cloned = clone_tls_client_hello_with_fake_sni(&hello, template, 99).unwrap();
+                let mods = FakeTlsModOptions { rndsni: true, ..Default::default() };
+                let random = clone_tls_client_hello_with_mods(&hello, template, 99, mods).unwrap();
+                for copy in [cloned, random] {
+                    assert_eq!(copy.len(), hello.len());
+                    assert_eq!(locate_tls_client_hello_sni(&copy), Some(span));
+                    assert_host(&copy[span.start..span.end], width);
+                    if width == template.len() {
+                        assert_eq!(&copy[span.start..span.end], template.as_bytes());
+                    }
+                    assert_eq!(&copy[..11], &hello[..11]);
+                    assert_eq!(&copy[43..span.start], &hello[43..span.start]);
+                    assert_eq!(&copy[span.end..], &hello[span.end..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_tls_padding_modifiers_zero_only_complete_padding() {
+        // Minimal synthetic record with server_name and no optional extensions.
+        let base = build_fake_tls_client_hello("real.example", 75, 7);
+        assert_eq!(base.len(), 75);
+        for len in [0u16, 1, 2, 3, 257] {
+            let mut hello = base.clone();
+            hello.extend_from_slice(&[0x00, 0x15]);
+            hello.extend_from_slice(&len.to_be_bytes());
+            let start = hello.len();
+            hello.resize(start + usize::from(len), 0xa5);
+            let total = hello.len();
+            hello[3..5].copy_from_slice(&((total - 5) as u16).to_be_bytes());
+            hello[6..9].copy_from_slice(&((total - 9) as u32).to_be_bytes()[1..]);
+            hello[52..54].copy_from_slice(&((total - 54) as u16).to_be_bytes());
+            let span = locate_tls_client_hello_sni(&hello).unwrap();
+            for (padencap, randext) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mods = FakeTlsModOptions {
+                    orig: true,
+                    padencap,
+                    randext,
+                    ..Default::default()
+                };
+                let copy = clone_tls_client_hello_with_mods(&hello, "copy.example", 1, mods).unwrap();
+                let mut expected = hello.clone();
+                expected[span.start..span.end].copy_from_slice(b"copy.example");
+                if padencap || randext {
+                    expected[start..].fill(0);
+                }
+                assert_eq!(copy, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_tls_padding_preserves_opaque_ech_after_late_sni() {
+        let mut hello = build_pq_tls_probe_client_hello("real.example", 9);
+        assert_eq!(hello.len(), 1820);
+        assert_eq!(&hello[56..58], &[0, 0x15]);
+        let span = locate_tls_client_hello_sni(&hello).unwrap();
+        assert!(span.start > 1100 && hello[60..span.start - 9].iter().all(|&b| b == 0));
+        // Reuse the final extension slot as opaque ECH with a padding-like byte sequence.
+        let last = hello.len() - 42;
+        hello[last..last + 8].copy_from_slice(&[0xfe, 0x0d, 0, 38, 0, 0x15, 0, 34]);
+        let mods = FakeTlsModOptions {
+            orig: true,
+            grease: true,
+            padencap: true,
+            randext: true,
+            ..Default::default()
+        };
+        let copy = clone_tls_client_hello_with_mods(&hello, "copy.example", 2, mods).unwrap();
+        assert_eq!(extract_sni_hostname(&hello), Some("real.example"));
+        assert_eq!(extract_sni_hostname(&copy), Some("copy.example"));
+        assert_eq!(locate_tls_client_hello_sni(&copy), Some(span));
+        assert!(copy[..span.start] == hello[..span.start]);
+        assert_eq!(&copy[span.end..], &hello[span.end..]);
+    }
+
+    #[test]
+    fn dpi_tls_padding_never_partially_rewrites_truncated_extension() {
+        let mut hello = build_fake_tls_client_hello("real.example", 320, 7);
+        let start = hello.len() - 220;
+        assert_eq!(&hello[start - 4..start], &[0, 0x15, 0, 220]);
+        hello[start..].fill(0xa5);
+        let mods = FakeTlsModOptions {
+            orig: true,
+            padencap: true,
+            ..Default::default()
+        };
+        for end in [start + 1, hello.len() - 1, hello.len()] {
+            if end == hello.len() {
+                hello[start - 1] += 1;
+            }
+            let copy =
+                clone_tls_client_hello_with_mods(&hello[..end], "copy.example", 1, mods).unwrap();
+            assert_eq!(&copy[start - 4..], &hello[start - 4..end]);
+        }
+    }
+
     #[test]
     fn parses_tls_sni_mid_sld_record_split_and_hostfakesplit() {
         let fake_ch = build_fake_tls_client_hello("rr2.googlevideo.com", 320, 42);

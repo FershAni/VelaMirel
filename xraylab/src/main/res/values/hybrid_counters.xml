@@ -1,0 +1,7 @@
+<resources>
+    <string name="hybrid_paused">Traffic is paused inside the VPN. Stop and reconnect. Stopping restores normal network routing.</string>
+    <string name="hybrid_dpi_busy">DPI is busy or unavailable. If standalone DPI SOCKS5 is active, stop it and reconnect.</string>
+    <string name="hybrid_received">Flows with a reply this session · DPI %1$d of %2$d · Xray %3$d of %4$d</string>
+    <string name="hybrid_reasons">DPI via app %1$d, via site %2$d. Xray via site %3$d, UDP or DNS %4$d.</string>
+    <string name="hybrid_failures">DPI connection errors · %1$d. No direct retries.</string>
+</resources>

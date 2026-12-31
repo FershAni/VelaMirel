@@ -1,0 +1,30 @@
+<resources>
+    <string name="fp_query">Найти профиль</string>
+    <string name="fp_whitelists">Белые списки</string>
+    <string name="fp_clear">Сбросить поиск</string>
+    <string name="fp_labels">Ищите по стране, протоколу или источнику. Метки автора не подтверждают страну или доступ в вашей сети.</string>
+    <string name="fp_no_matches">Ничего не найдено. Попробуйте другую страну или протокол.</string>
+    <string name="fp_count">Показано профилей · %1$d</string>
+    <string name="fp_passed">Прошли проверку</string>
+    <string name="fp_new">Новые</string>
+    <string name="fp_no_new">Все эти профили уже есть в вашем списке.</string>
+    <string name="fp_no_passed">Пока ни один профиль не прошёл проверку. Нажмите «Все», чтобы увидеть список.</string>
+    <string name="fp_check">Подобрать для моей сети</string>
+    <string name="fp_next">Проверить следующие</string>
+    <string name="fp_repeat">Проверить снова</string>
+    <string name="fp_public">При проверке устройство обратится к чужим серверам. Их владельцы увидят ваш IP-адрес.</string>
+    <string name="fp_scope">Проверим ответ HTTPS 204 напрямую и через профили, до %1$d за раз. VPN не включится. Фильтры меняют только список.</string>
+    <string name="fp_summary">Проверку прошли %1$d из %2$d</string>
+    <string name="fp_direct_passed">Сайт ответил напрямую (HTTPS 204). Эта проверка не подтверждает обход белого списка.</string>
+    <string name="fp_direct_failed">Прямая проверка HTTPS 204 не пройдена. Причина неизвестна.</string>
+    <string name="fp_profile">Профиль №%1$d</string>
+    <string name="fp_known">GitHub · Есть в моих профилях</string>
+    <string name="fp_fresh">GitHub · Новый</string>
+    <string name="fp_source">Источник №%1$d</string>
+    <string name="fp_sources">Источники · %1$s</string>
+    <string name="fp_pending">Не проверен</string>
+    <string name="fp_success">Проверка пройдена · %1$d мс</string>
+    <string name="fp_failed">Проверка не прошла</string>
+    <string name="fp_select">Выбрать</string>
+    <string name="fp_select_description">Выбрать профиль №%1$d</string>
+</resources>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ap_adjusted_handshakes">Автопилот изменил настройки после повторных ошибок при установке соединения.</string>
+    <string name="ap_adjusted_data">Автопилот изменил настройки из-за пауз в передаче данных.</string>
+    <string name="ap_restored">После изменения настроек качество связи снизилось. Автопилот вернул прежние настройки.</string>
+    <string name="ap_confirmed">Данные передавались стабильно. Автопилот оставил новые настройки.</string>
+    <string name="ap_kept">Проверка не дала однозначного результата. Автопилот оставил текущие настройки.</string>
+    <string name="ap_recovered">Передача данных возобновилась. Автопилот снял рекомендацию перейти на WARP.</string>
+    <string name="ap_selected">Автопилот выбрал этот профиль после успешной проверки.</string>
+    <string name="ap_health_data_ok">Сейчас данные передаются.</string>
+    <string name="ap_health_connect_timeout">Истекло время ожидания некоторых подключений.</string>
+    <string name="ap_health_handshake_errors">При согласовании соединения возникают ошибки.</string>
+    <string name="ap_health_data_stalls">В передаче данных возникают паузы.</string>
+    <string name="ap_health_mixed">Последние проверки дали разные результаты.</string>
+    <string name="ap_health_insufficient">Для оценки связи пока мало данных.</string>
+    <string name="ap_source_restored">Прежние настройки</string>
+    <string name="ap_source_adjusted">Автокоррекция</string>
+    <string name="ap_no_reply">Нет ответа</string>
+</resources>

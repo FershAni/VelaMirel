@@ -1,0 +1,30 @@
+<resources>
+    <string name="finder_title">Find subscriptions</string>
+    <string name="finder_close">Close</string>
+    <string name="finder_mine">Mine</string>
+    <string name="finder_github">GitHub</string>
+    <string name="finder_wifi">Wi-Fi</string>
+    <string name="finder_mobile">Mobile network</string>
+    <string name="finder_ethernet">Ethernet</string>
+    <string name="finder_other_network">Other network</string>
+    <string name="finder_searching">Searching repositories…</string>
+    <string name="finder_reading_links">Looking for subscriptions in the repository…</string>
+    <string name="finder_loading_preview">Loading subscription preview…</string>
+    <string name="finder_checking">Checking servers…</string>
+    <string name="finder_progress">Checked %1$d of %2$d</string>
+    <string name="finder_cancel">Cancel</string>
+    <string name="finder_offline">No network. Connect to the internet to search GitHub and check servers.</string>
+    <string name="finder_vpn">Disconnect the VPN to select a profile, check servers or search GitHub.</string>
+    <string name="finder_changed">The network changed. Try again on the new network.</string>
+    <string name="finder_limit">GitHub has temporarily limited requests. Try again later.</string>
+    <string name="finder_unavailable">Could not load data. Check your connection and try again.</string>
+    <string name="finder_invalid">Could not read the data. Try another source.</string>
+    <string name="finder_no_links">No suitable subscriptions found in this repository. Try another one.</string>
+    <string name="finder_no_profiles">No matching servers. Try another subscription or change the filter.</string>
+    <string name="finder_busy">Wait for the current operation to finish and try again.</string>
+    <string name="finder_bad_query">Enter keywords without links or personal information.</string>
+    <string name="finder_cancelled">Operation cancelled.</string>
+    <string name="finder_confirm">Add subscription?</string>
+    <string name="finder_confirm_info">Vela will download the file again before saving it. The contents may change. Only add subscriptions from authors you trust.</string>
+    <string name="finder_confirm_add">Add</string>
+</resources>

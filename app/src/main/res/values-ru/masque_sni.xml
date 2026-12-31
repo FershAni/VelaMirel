@@ -1,0 +1,37 @@
+<resources>
+    <string name="sni_custom">Свой домен</string>
+    <string name="sni_invalid">Введите домен без схемы, пути и порта, например example.org.</string>
+    <string name="sni_help">Ручной SNI действует во всех сетях. Для «Авто» можно подобрать и сохранить домен отдельно для Wi-Fi и мобильной сети. При подборе проверяем ответ DNS через MASQUE HTTP/2.</string>
+    <string name="sni_domain">Домен</string>
+
+    <string name="sni_search">Поиск по домену</string>
+    <string name="sni_all">Все</string>
+    <string name="sni_ru">Российские</string>
+    <string name="sni_foreign">Зарубежные</string>
+    <string name="sni_favorites">Избранные</string>
+    <string name="sni_mine">Свои</string>
+    <string name="sni_empty">Домены не найдены</string>
+    <string name="sni_star_add">Добавить %1$s в избранное</string>
+    <string name="sni_star_remove">Убрать %1$s из избранного</string>
+    <string name="sni_remove">Удалить %1$s из своих доменов</string>
+
+    <string name="sni_check">Найти рабочий SNI</string>
+    <string name="sni_stop">Остановить подбор</string>
+    <string name="sni_check_auto">Для подбора выберите «Авто».</string>
+    <string name="sni_saved">%1$s · Сохранён домен %2$s</string>
+    <string name="sni_reset">Сбросить результат</string>
+    <string name="sni_wifi">Wi-Fi</string>
+    <string name="sni_mobile">Мобильная сеть</string>
+    <string name="sni_progress">Проверяем %1$d из %2$d</string>
+    <string name="sni_found">%1$s · %2$d мс. Получен ответ DNS через MASQUE HTTP/2. Чтобы сохранить домен, нажмите «Сохранить».</string>
+    <string name="sni_none">За отведённое время не получили ответ DNS через MASQUE.</string>
+    <string name="sni_offline">Для подбора подключитесь к Wi-Fi или мобильной сети.</string>
+    <string name="sni_changed">Сеть или настройки изменились. Повторите подбор.</string>
+    <string name="sni_missing">Сначала один раз подключитесь к MASQUE, чтобы получить профиль.</string>
+    <string name="sni_custom_endpoint">Для подбора SNI выберите «Авто» в настройке «Сервер MASQUE».</string>
+    <string name="sni_search_error">Не удалось выполнить проверку. Повторите попытку.</string>
+    <string name="sni_storage_error">Не удалось сохранить изменения. Откройте список заново.</string>
+    <string name="sni_read_error">Не удалось открыть список доменов.</string>
+    <string name="sni_full">Лимит своих доменов — %1$d. Чтобы добавить новый, удалите один из списка.</string>
+    <string name="sni_removed">Чтобы удалить %1$s из своих доменов, нажмите «Сохранить».</string>
+</resources>

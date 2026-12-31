@@ -1,7 +1,8 @@
 package app.velamirel.client.warp
 
 import com.google.gson.annotations.SerializedName
-import java.util.Base64
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 data class CustomAwgProfile(
     @SerializedName("label") val label: String = "",
@@ -22,9 +23,13 @@ data class CustomAwgProfile(
     @SerializedName("s3") val s3: Int = 0,
     @SerializedName("s4") val s4: Int = 0,
     @SerializedName("h1") val h1: Long = 1L,
+    @SerializedName("h1Max") val h1Max: Long = 0L,
     @SerializedName("h2") val h2: Long = 2L,
+    @SerializedName("h2Max") val h2Max: Long = 0L,
     @SerializedName("h3") val h3: Long = 3L,
+    @SerializedName("h3Max") val h3Max: Long = 0L,
     @SerializedName("h4") val h4: Long = 4L,
+    @SerializedName("h4Max") val h4Max: Long = 0L,
     @SerializedName("i1") val i1: String = "",
     @SerializedName("i2") val i2: String = "",
     @SerializedName("i3") val i3: String = "",
@@ -33,6 +38,28 @@ data class CustomAwgProfile(
     @SerializedName("isCloudflareWarp") val isCloudflareWarp: Boolean = false,
 ) {
     fun customICount(): Int = listOf(i1, i2, i3, i4, i5).count { it.isNotBlank() }
+
+    fun effectiveH1Max(): Long = if (h1Max > h1) h1Max else h1
+
+    fun effectiveH2Max(): Long = if (h2Max > h2) h2Max else h2
+
+    fun effectiveH3Max(): Long = if (h3Max > h3) h3Max else h3
+
+    fun effectiveH4Max(): Long = if (h4Max > h4) h4Max else h4
+
+    fun hasHeaderRanges(): Boolean =
+        effectiveH1Max() > h1 ||
+            effectiveH2Max() > h2 ||
+            effectiveH3Max() > h3 ||
+            effectiveH4Max() > h4
+
+    fun isAwg2(): Boolean = s3 > 0 || s4 > 0 || hasHeaderRanges()
+
+    fun firstDnsV4(): String = dns
+        .split(',', ';', ' ', '\t', '\n', '\r')
+        .map { it.trim().substringBefore('/').trim() }
+        .firstOrNull { token -> CustomAwgConfigParser.isValidIpv4(token) }
+        .orEmpty()
 
     fun toSummary(): CustomAwgSummary = CustomAwgSummary(
         label = label.ifBlank { endpoint.substringBefore(':').ifBlank { "AWG" } },
@@ -45,7 +72,10 @@ data class CustomAwgProfile(
         customICount = customICount(),
         s1 = s1,
         s2 = s2,
+        s3 = s3,
+        s4 = s4,
         hasS3S4 = s3 > 0 || s4 > 0,
+        hasHeaderRanges = hasHeaderRanges(),
         hasPsk = presharedKey.isNotBlank(),
     )
 }
@@ -61,7 +91,10 @@ data class CustomAwgSummary(
     @SerializedName("customICount") val customICount: Int = 0,
     @SerializedName("s1") val s1: Int = 0,
     @SerializedName("s2") val s2: Int = 0,
+    @SerializedName("s3") val s3: Int = 0,
+    @SerializedName("s4") val s4: Int = 0,
     @SerializedName("hasS3S4") val hasS3S4: Boolean = false,
+    @SerializedName("hasHeaderRanges") val hasHeaderRanges: Boolean = false,
     @SerializedName("hasPsk") val hasPsk: Boolean = false,
 )
 
@@ -76,7 +109,7 @@ sealed class CustomAwgParseResult {
 
 /**
  * Pure JVM/Android parser for WireGuard / AmneziaWG 1.5 / 2.0 `.conf` files.
- * Uses `java.util.Base64` so all validation tests run identically without Robolectric.
+ * Uses Kotlin's Base64 codec so validation also works on Android API 24 and 25.
  */
 object CustomAwgConfigParser {
     const val MAX_CONFIG_BYTES = 64 * 1024
@@ -164,10 +197,10 @@ object CustomAwgConfigParser {
         val s3 = interfaceMap["s3"]?.toIntOrNull()?.coerceIn(0, 512) ?: 0
         val s4 = interfaceMap["s4"]?.toIntOrNull()?.coerceIn(0, 512) ?: 0
 
-        val h1 = parseMagicHeader(interfaceMap["h1"], 1L)
-        val h2 = parseMagicHeader(interfaceMap["h2"], 2L)
-        val h3 = parseMagicHeader(interfaceMap["h3"], 3L)
-        val h4 = parseMagicHeader(interfaceMap["h4"], 4L)
+        val (h1, h1Max) = parseMagicHeaderRange(interfaceMap["h1"], 1L)
+        val (h2, h2Max) = parseMagicHeaderRange(interfaceMap["h2"], 2L)
+        val (h3, h3Max) = parseMagicHeaderRange(interfaceMap["h3"], 3L)
+        val (h4, h4Max) = parseMagicHeaderRange(interfaceMap["h4"], 4L)
 
         val iPackets = ArrayList<String>(5)
         for (iKey in listOf("i1", "i2", "i3", "i4", "i5")) {
@@ -180,9 +213,6 @@ object CustomAwgConfigParser {
 
         val isCfWarp = peerPublicKey == CLOUDFLARE_WARP_PUBKEY || isCloudflareWarpEndpoint(endpoint)
         val warnings = ArrayList<String>(2)
-        if (s3 > 0 || s4 > 0) {
-            warnings.add("s3_s4_nonzero")
-        }
 
         val cleanLabel = fallbackLabel.trim()
             .removeSuffix(".conf")
@@ -209,9 +239,13 @@ object CustomAwgConfigParser {
             s3 = s3,
             s4 = s4,
             h1 = h1,
+            h1Max = h1Max,
             h2 = h2,
+            h2Max = h2Max,
             h3 = h3,
+            h3Max = h3Max,
             h4 = h4,
+            h4Max = h4Max,
             i1 = iPackets[0],
             i2 = iPackets[1],
             i3 = iPackets[2],
@@ -222,11 +256,12 @@ object CustomAwgConfigParser {
         return CustomAwgParseResult.Success(profile = profile, warnings = warnings)
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     internal fun isValidKey32Base64(value: String): Boolean {
         val trimmed = value.trim()
         if (trimmed.isEmpty()) return false
         return runCatching {
-            Base64.getDecoder().decode(trimmed).size == 32
+            Base64.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(trimmed).size == 32
         }.getOrDefault(false)
     }
 
@@ -270,12 +305,22 @@ object CustomAwgConfigParser {
         return sawTag
     }
 
-    private fun parseMagicHeader(raw: String?, defaultVal: Long): Long {
+    internal fun isValidIpv4(value: String): Boolean = IPV4_REGEX.matches(value.trim())
+
+    internal fun parseMagicHeaderRange(raw: String?, defaultVal: Long): Pair<Long, Long> {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return defaultVal
-        val firstPart = trimmed.substringBefore('-').trim()
-        val parsed = firstPart.toLongOrNull() ?: return defaultVal
-        return parsed.coerceIn(1L, 0xFFFF_FFFFL)
+        if (trimmed.isEmpty()) return defaultVal to defaultVal
+        val dashIdx = trimmed.indexOf('-')
+        if (dashIdx < 0) {
+            val parsed = trimmed.toLongOrNull() ?: return defaultVal to defaultVal
+            val clamped = parsed.coerceIn(1L, 0xFFFF_FFFFL)
+            return clamped to clamped
+        }
+        val minVal = trimmed.substring(0, dashIdx).trim().toLongOrNull() ?: return defaultVal to defaultVal
+        val maxVal = trimmed.substring(dashIdx + 1).trim().toLongOrNull() ?: minVal
+        val clampedMin = minVal.coerceIn(1L, 0xFFFF_FFFFL)
+        val clampedMax = maxVal.coerceIn(1L, 0xFFFF_FFFFL)
+        return if (clampedMin <= clampedMax) clampedMin to clampedMax else clampedMax to clampedMin
     }
 
     private fun normalizeEndpoint(raw: String): String? {

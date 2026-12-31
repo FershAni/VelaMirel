@@ -1,0 +1,21 @@
+<resources>
+    <string name="power211_unknown">Check unavailable</string>
+    <string name="power211_restricted">Background restricted</string>
+    <string name="power211_background">Background activity in Android</string>
+    <string name="power211_background_ok">Android reports no background restriction. Device software may apply additional limits.</string>
+    <string name="power211_background_blocked">Android restricts background activity. Check battery usage in app settings.</string>
+    <string name="power211_background_changed">Android now restricts background activity. Check battery usage in app settings.</string>
+    <string name="power211_unavailable">Android cannot report the current status. Check the setting manually.</string>
+    <string name="power211_battery_changed">Android previously confirmed the exemption. Check your battery settings again.</string>
+    <string name="power211_notifications_changed">Android previously allowed notifications. They are now off.</string>
+    <string name="power211_oem_title">Battery (%1$s)</string>
+    <string name="power211_oem_desc">If App info opens, choose Battery → Background activity → No restrictions.</string>
+    <string name="power211_review_battery">I checked battery usage</string>
+    <string name="power211_autostart">Autostart (%1$s)</string>
+    <string name="power211_review_note">Vela saves your check marks. Review device settings again if the app stops working in the background.</string>
+    <string name="power211_clear">Unrestricted</string>
+    <string name="power211_checking">Checking…</string>
+    <string name="power211_confirming">The first reading may be temporary. Checking again after 15 seconds.</string>
+    <string name="power211_hyper_status">Android does not currently confirm an exemption. HyperOS can still be set to No restrictions.</string>
+    <string name="power211_hyper_changed">Android previously confirmed the exemption twice. It is not confirmed now. Check No restrictions separately in HyperOS.</string>
+</resources>

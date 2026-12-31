@@ -37,6 +37,7 @@ class VelaKeepAliveReceiver : BroadcastReceiver() {
         }
         receiverScope.launch {
             try {
+                VelaNative.initLogFile(appCtx)
                 wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
                 when (action) {
                     ACTION_REVIVE_PROXY -> handleReviveProxy(appCtx)
@@ -54,7 +55,7 @@ class VelaKeepAliveReceiver : BroadcastReceiver() {
     }
 
     private suspend fun handleReviveProxy(appCtx: Context) {
-        if (VelaVpnService.isRunning.value || VelaVpnService.wasDesiredRunning(appCtx)) {
+        if (VelaVpnService.isRunning.value) {
             cancelProxyHeartbeat(appCtx)
             return
         }
@@ -79,17 +80,19 @@ class VelaKeepAliveReceiver : BroadcastReceiver() {
         }
         if (!started) {
             if (tgDesired) {
-                VelaTelegramProxyController.ensureRunningBlocking(appCtx)
+                VelaTelegramProxyController.ensureRunningBlocking(appCtx, source = "alarm_fallback")
             }
             if (socksDesired && !VelaDpiProxyController.state.value.running) {
-                VelaDpiProxyController.startIfNotRunning(appCtx)
+                VelaDpiProxyController.startIfNotRunning(appCtx, restoreOnly = true)
             }
         }
         scheduleProxyHeartbeat(appCtx, DEFAULT_HEARTBEAT_INTERVAL_MS)
     }
 
     private fun handleReviveVpn(appCtx: Context) {
-        if (!VelaVpnService.wasDesiredRunning(appCtx) || VpnService.prepare(appCtx) != null) {
+        val proxyMode = app.velamirel.client.settings.VelaSettingsStore.load(appCtx).vpnMode == "proxy"
+        if (!shouldReviveVpn(proxyMode, VelaVpnService.wasDesiredRunning(appCtx)) { VpnService.prepare(appCtx) == null }) {
+            VelaLifecycleLog.recovery("vpn", "alarm", "skipped_not_desired_or_not_authorized")
             cancelVpnRevive(appCtx)
             return
         }
@@ -99,9 +102,11 @@ class VelaKeepAliveReceiver : BroadcastReceiver() {
         }
         val vpnIntent = Intent(appCtx, VelaVpnService::class.java)
             .setAction(VelaVpnService.ACTION_START)
+            .putExtra(VelaLifecycleLog.EXTRA_START_SOURCE, "alarm")
         try {
             ContextCompat.startForegroundService(appCtx, vpnIntent)
         } catch (t: Throwable) {
+            VelaLifecycleLog.recovery("vpn", "alarm", "start_rejected_${t.javaClass.simpleName}")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
                 VelaNative.appendHostLog("keepalive", "VPN FGS start disallowed in background")
             } else {

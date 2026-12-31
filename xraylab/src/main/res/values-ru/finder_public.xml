@@ -1,0 +1,24 @@
+<resources>
+    <string name="fg_query">Запрос для GitHub</string>
+    <string name="fg_allowlists">Белые списки</string>
+    <string name="fg_privacy">В GitHub уйдут только слова из этого поля. Оставьте его пустым для поиска подписок под белые списки.</string>
+    <string name="fg_search">Найти на GitHub</string>
+    <string name="fg_relevance">По совпадению</string>
+    <string name="fg_recent">По дате</string>
+    <string name="fg_stars">По звёздам</string>
+    <string name="fg_found">Найдено репозиториев · %1$d</string>
+    <string name="fg_empty">Репозитории не найдены. Попробуйте другие слова.</string>
+    <string name="fg_disclaimer">Дата относится к репозиторию. Метка автора не гарантирует подключение в вашей сети.</string>
+    <string name="fg_metadata">Обновлён %1$s · Звёзд %2$d</string>
+    <string name="fg_marked">Автор упоминает белые списки</string>
+    <string name="fg_open">Показать файлы из README</string>
+    <string name="fg_pick_file">Выберите файл для загрузки и просмотра. Добавить подписку можно после просмотра.</string>
+    <string name="fg_preview">Посмотреть файл</string>
+    <string name="fg_compatible">Совместимых профилей · %1$d · Новых · %2$d</string>
+    <string name="fg_skipped">Дублей · %1$d · Пропущено · %2$d</string>
+    <string name="fg_truncated">Достигнут лимит профилей. Показаны первые %1$d.</string>
+    <string name="fg_known">Эта подписка уже есть в каталоге.</string>
+    <string name="fg_full">Свободных мест для подписок нет.</string>
+    <string name="fg_trust">Добавляйте подписку, только если доверяете её автору.</string>
+    <string name="fg_add">Добавить подписку</string>
+</resources>

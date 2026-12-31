@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_doc_text">Проверка ссылок</string>
+    <string name="xr_doc_base64">Список Base64</string>
+    <string name="xr_doc_xray">Xray · JSON</string>
+    <string name="xr_doc_sing_json">sing-box · JSON</string>
+    <string name="xr_doc_sing_bpf">sing-box · BPF</string>
+    <string name="xr_doc_openvpn">Профиль OpenVPN</string>
+    <string name="xr_doc_happ">Ссылка Happ</string>
+    <string name="xr_doc_crypt">Happ Crypt</string>
+    <string name="xr_doc_unknown">Формат не распознан</string>
+    <string name="xr_doc_unsupported">Не удалось распознать профиль. Проверьте файл или вставьте ссылку на профиль либо HTTPS-подписку.</string>
+    <string name="xr_doc_no_config">В BPF нет встроенной конфигурации. Добавьте исходную HTTPS-ссылку на подписку вручную.</string>
+    <string name="xr_doc_no_profiles">Нет подходящих профилей или подписок HTTPS.</string>
+    <string name="xr_doc_local">Новых локальных профилей · %1$d</string>
+    <string name="xr_doc_requests">Подписок для загрузки · %1$d</string>
+    <string name="xr_doc_duplicates">Повторов в списке · %1$d</string>
+    <string name="xr_doc_known">Уже в каталоге · %1$d</string>
+    <string name="xr_doc_full">Не поместится в каталог · %1$d</string>
+    <string name="xr_doc_profiles_only">Vela добавит только совместимые профили. Настройки DNS и маршруты из файла не применяются.</string>
+    <string name="xr_doc_trust">После подтверждения Vela запросит новые подписки. Продолжайте, только если доверяете этим доменам.</string>
+    <string name="xr_doc_servers">Серверов · %1$d</string>
+    <string name="xr_doc_protocol">Транспорт · %1$s</string>
+    <string name="xr_doc_unspecified">Не указан</string>
+    <string name="xr_doc_credentials">В профиле указана авторизация по логину и паролю.</string>
+    <string name="xr_doc_external_files">Профиль ссылается на дополнительные файлы.</string>
+    <string name="xr_doc_openvpn_preview">Доступен только просмотр. Vela не сохраняет профиль и не подключается через OpenVPN.</string>
+</resources>

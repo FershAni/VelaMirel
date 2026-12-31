@@ -11,7 +11,7 @@ pub struct ParsedL3Udp<'a> {
     pub payload: &'a [u8],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParsedTcpSyn {
     pub src_ip: IpAddr,
     pub src_port: u16,
@@ -87,6 +87,12 @@ pub fn parse_l3_udp(pkt: &[u8]) -> Option<ParsedL3Udp<'_>> {
 
 /// Extracts `(dst_ip, dst_port)` if `pkt` is an initial TCP `SYN` (`SYN == 1 && ACK == 0`).
 pub fn parse_l3_tcp_initial_syn(pkt: &[u8]) -> Option<ParsedTcpSyn> {
+    let (tuple, flags, _) = tcp_tuple(pkt)?;
+    (flags & 0x12 == 0x02).then_some(tuple)
+}
+
+/// Shares the SYN parser's IPv4/IPv6 bounds checks with the per-connection route table.
+pub(crate) fn tcp_tuple(pkt: &[u8]) -> Option<(ParsedTcpSyn, u8, u32)> {
     if pkt.len() < 40 {
         return None;
     }
@@ -100,28 +106,24 @@ pub fn parse_l3_tcp_initial_syn(pkt: &[u8]) -> Option<ParsedTcpSyn> {
                 return None;
             }
             let flags = pkt[ihl + 13];
-            if (flags & 0x12) != 0x02 {
-                return None; // Require SYN=1, ACK=0
-            }
+            let seq = u32::from_be_bytes(pkt[ihl + 4..ihl + 8].try_into().ok()?);
             let src_ip = IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]));
             let dst_ip = IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]));
             let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
             let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-            Some(ParsedTcpSyn {
+            Some((ParsedTcpSyn {
                 src_ip,
                 src_port,
                 dst_ip,
                 dst_port,
-            })
+            }, flags, seq))
         }
         6 => {
             if pkt.len() < 60 || pkt[6] != 6 {
                 return None;
             }
             let flags = pkt[40 + 13];
-            if (flags & 0x12) != 0x02 {
-                return None;
-            }
+            let seq = u32::from_be_bytes(pkt[44..48].try_into().ok()?);
             let mut s_oct = [0u8; 16];
             let mut d_oct = [0u8; 16];
             s_oct.copy_from_slice(&pkt[8..24]);
@@ -130,12 +132,12 @@ pub fn parse_l3_tcp_initial_syn(pkt: &[u8]) -> Option<ParsedTcpSyn> {
             let dst_ip = IpAddr::V6(Ipv6Addr::from(d_oct));
             let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
             let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
-            Some(ParsedTcpSyn {
+            Some((ParsedTcpSyn {
                 src_ip,
                 src_port,
                 dst_ip,
                 dst_port,
-            })
+            }, flags, seq))
         }
         _ => None,
     }

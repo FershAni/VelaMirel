@@ -1,0 +1,7 @@
+<resources>
+    <string name="tide_server_help">How to choose a server</string>
+    <string name="tide_empty_servers">Set up server access</string>
+    <string name="tide_empty_subscriptions">No subscriptions yet</string>
+    <string name="tide_probe_only">Checking does not turn on the VPN.</string>
+    <string name="tide_server_origin">Profiles come from enabled subscriptions and files you add.</string>
+</resources>

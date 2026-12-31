@@ -1,0 +1,14 @@
+<resources>
+    <string name="xr_catalog_check_scope">Up to %1$d profiles from this list. No new checks after %2$d seconds; the current check can finish. No VPN connection or history changes.</string>
+    <string name="xr_catalog_check_start">Check profiles</string>
+    <string name="xr_catalog_check_cancel">Cancel checks</string>
+    <string name="xr_catalog_check_progress">Checking %1$d of %2$d profiles</string>
+    <string name="xr_catalog_check_stopping">Stopping checks…</string>
+    <string name="xr_catalog_check_cancelled">Checks cancelled.</string>
+    <string name="xr_catalog_check_done">Exchange confirmed for %1$d of %2$d checked profiles (%3$d sampled). VPN was not connected.</string>
+    <string name="xr_catalog_check_unavailable">Checks stopped or are unavailable. Check your network and try again.</string>
+    <string name="xr_catalog_check_budget">Time limit (%1$d s): %2$d profiles in the sample were not checked.</string>
+    <string name="xr_catalog_check_capped">Batch limit (%1$d profiles): %2$d unchecked profiles were outside this batch.</string>
+    <string name="xr_catalog_check_continue">Continue checking</string>
+    <string name="xr_catalog_check_coverage">Checked in this list: %1$d of %2$d.</string>
+</resources>

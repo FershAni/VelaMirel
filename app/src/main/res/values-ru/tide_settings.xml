@@ -1,0 +1,7 @@
+<resources>
+    <string name="tide_settings_connections">Подключение</string>
+    <string name="tide_settings_network">Параметры сети</string>
+    <string name="tide_settings_app">Приложение</string>
+    <string name="tide_settings_system">Язык, запуск и обновления</string>
+    <string name="tide_settings_permissions">Разрешения и работа в фоне</string>
+</resources>

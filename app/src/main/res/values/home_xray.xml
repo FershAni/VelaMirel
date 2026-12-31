@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_xray_mode">Xray</string>
+    <string name="home_xray_hybrid">DPI + Xray</string>
+    <string name="home_xray_starting">Starting Xray…</string>
+    <string name="home_xray_stopping">Stopping Xray…</string>
+    <string name="home_xray_waiting">Waiting for Xray…</string>
+    <string name="home_xray_reconnecting">Reconnecting Xray…</string>
+    <string name="home_xray_checking">Checking Xray…</string>
+    <string name="home_xray_limited">Xray check failed</string>
+    <string name="home_xray_verified">Xray connection verified</string>
+    <string name="home_xray_tile_stop">%1$s. Stop Xray</string>
+    <string name="home_xray_stop_first">Stop Xray first using the button on the home screen.</string>
+</resources>

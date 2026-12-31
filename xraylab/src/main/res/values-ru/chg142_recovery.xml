@@ -1,0 +1,5 @@
+<resources>
+    <string name="xr_permission_denied">VPN не разрешён. Подтвердите подключение в Android.</string>
+    <string name="xr_permission_failed">Не удалось открыть запрос разрешения VPN. Попробуйте ещё раз.</string>
+    <string name="xr_permission_retry">Запросить снова</string>
+</resources>

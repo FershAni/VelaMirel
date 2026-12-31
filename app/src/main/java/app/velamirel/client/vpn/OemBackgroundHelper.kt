@@ -2,6 +2,7 @@ package app.velamirel.client.vpn
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
 
@@ -30,6 +32,54 @@ data class OemSurvivalProfile(
     val displayName: String,
     val aggressiveBgKiller: Boolean,
 )
+
+/** Android reports three independent checks. The firmware review is a user note only. */
+data class BackgroundAccess(
+    val restricted: Boolean? = null,
+    val restrictionUnavailable: Boolean = false,
+    val batteryReviewed: Boolean = false,
+    val confirmingBattery: Boolean = false,
+    val batteryUnavailable: Boolean = false,
+    val notificationsUnavailable: Boolean = false,
+    val batteryChanged: Boolean = false,
+    val notificationsChanged: Boolean = false,
+    val backgroundChanged: Boolean = false,
+)
+
+internal data class AndroidChecks(
+    val notifications: Boolean?,
+    val battery: Boolean?,
+    val restricted: Boolean?,
+    val confirmingBattery: Boolean = false,
+) {
+    // A positive reading immediately after a HyperOS launch can disappear without a settings change.
+    fun duringConfirmation(hyperOs: Boolean, confirmed: Boolean): AndroidChecks =
+        copy(confirmingBattery = hyperOs && battery == true && !confirmed)
+
+    // Only positive observations survive a restart. They explain changes but never grant access.
+    fun observedFlags(): Int =
+        (if (notifications == true) NOTIFICATIONS else 0) or
+            (if (battery == true && !confirmingBattery) BATTERY else 0) or
+            (if (restricted == false) BACKGROUND else 0)
+
+    fun access(previous: Int, batteryReviewed: Boolean) = BackgroundAccess(
+        restricted = restricted,
+        batteryReviewed = batteryReviewed,
+        confirmingBattery = confirmingBattery,
+        batteryUnavailable = battery == null,
+        notificationsUnavailable = notifications == null,
+        batteryChanged = battery == false && previous and BATTERY != 0,
+        notificationsChanged = notifications == false && previous and NOTIFICATIONS != 0,
+        backgroundChanged = restricted == true && previous and BACKGROUND != 0,
+    )
+
+    private companion object {
+        const val NOTIFICATIONS = 1
+        // Keep the original single-sample bit (2) out of confirmed history.
+        const val BATTERY = 8
+        const val BACKGROUND = 4
+    }
+}
 
 /**
  * OEM battery/autostart survival helper for aggressive Android skins
@@ -91,16 +141,41 @@ object OemBackgroundHelper {
     private const val PREFS_NAME = "vela_oem_bg_prefs"
     private const val KEY_BATTERY_BANNER_ACK = "battery_banner_ack_v1"
     private const val KEY_ONBOARDING_COMPLETED = "onboarding_permissions_completed_v1"
-    private const val KEY_AUTOSTART_CONFIRMED = "onboarding_autostart_confirmed_v1"
+    private const val KEY_AUTOSTART_REVIEWED = "autostart_reviewed_v1"
+    private const val KEY_BATTERY_REVIEWED = "oem_battery_reviewed_v1"
+    private const val KEY_OBSERVED = "android_observed_v1"
 
     fun currentProfile(): OemSurvivalProfile = classifyOem(Build.MANUFACTURER, Build.BRAND)
 
-    fun isNotificationPermissionGranted(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
+    internal fun notificationRuntimeGranted(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+
+    fun isNotificationPermissionGranted(context: Context): Boolean =
+        notificationRuntimeGranted(context) && NotificationManagerCompat.from(context).areNotificationsEnabled()
+
+    internal fun readChecks(context: Context) = AndroidChecks(
+        notifications = runCatching { isNotificationPermissionGranted(context) }.getOrNull(),
+        battery = batteryExemption(context),
+        restricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { context.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted }.getOrNull()
+        } else null,
+    )
+
+    internal fun recordChecks(context: Context, checks: AndroidChecks): BackgroundAccess {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val previous = prefs.getInt(KEY_OBSERVED, 0)
+        val observed = previous or checks.observedFlags()
+        if (observed != previous) prefs.edit().putInt(KEY_OBSERVED, observed).apply()
+        return checks.access(previous, prefs.getBoolean(KEY_BATTERY_REVIEWED, false)).copy(
+            restrictionUnavailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && checks.restricted == null,
+        )
+    }
+
+    internal fun setBatteryReviewed(context: Context, reviewed: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BATTERY_REVIEWED, reviewed).apply()
     }
 
     fun openNotificationSettings(context: Context): Boolean {
@@ -114,16 +189,6 @@ object OemBackgroundHelper {
         return openAppDetails(context)
     }
 
-    fun isAutostartConfirmed(context: Context): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_AUTOSTART_CONFIRMED, false)
-    }
-
-    fun markAutostartConfirmed(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(KEY_AUTOSTART_CONFIRMED, true).apply()
-    }
-
     fun isOnboardingCompleted(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
@@ -134,18 +199,35 @@ object OemBackgroundHelper {
         prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).apply()
     }
 
+    fun isAutostartReviewed(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTOSTART_REVIEWED, false)
+
+    fun setAutostartReviewed(context: Context, reviewed: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AUTOSTART_REVIEWED, reviewed).apply()
+    }
+
     fun shouldShowPermissionsOnboarding(
         onboardingCompleted: Boolean,
         notificationsGranted: Boolean,
         batteryUnrestricted: Boolean,
-        autostartConfirmed: Boolean,
-    ): Boolean = !onboardingCompleted && !(notificationsGranted && batteryUnrestricted && autostartConfirmed)
+        needsAutostartReview: Boolean = false,
+        backgroundRestricted: Boolean = false,
+    ): Boolean = !onboardingCompleted &&
+        (backgroundRestricted || needsAutostartReview || !areSystemPermissionsReady(notificationsGranted, batteryUnrestricted))
 
-    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    fun areSystemPermissionsReady(notificationsGranted: Boolean, batteryUnrestricted: Boolean): Boolean =
+        notificationsGranted && batteryUnrestricted
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean = batteryExemption(context) == true
+
+    private fun batteryExemption(context: Context): Boolean? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            ?: return false
-        return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+        return runCatching {
+            context.applicationContext.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrNull()
     }
 
     fun isBannerAcknowledged(context: Context): Boolean {
@@ -162,9 +244,6 @@ object OemBackgroundHelper {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_BATTERY_BANNER_ACK, false).apply()
     }
-
-    fun isBackgroundRestrictionClear(context: Context): Boolean =
-        isIgnoringBatteryOptimizations(context) || isBannerAcknowledged(context)
 
     fun shouldShowBatteryBanner(
         ignoringBatteryOptimizations: Boolean,
@@ -223,22 +302,10 @@ object OemBackgroundHelper {
 
     internal fun buildOemAutostartIntents(family: OemFamily, pkg: String): List<Intent> =
         if (family == OemFamily.XIAOMI_HYPEROS) {
-            listOf(
-                Intent().apply {
-                    component = ComponentName(
-                        "com.miui.securitycenter",
-                        "com.miui.permcenter.autostart.AutoStartManagementActivity",
-                    )
-                },
-                Intent().apply {
-                    component = ComponentName(
-                        "com.miui.powerkeeper",
-                        "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
-                    )
-                    putExtra("package_name", pkg)
-                    putExtra("package_label", "VelaMirel")
-                },
-            )
+            // If this menu is absent, fall back to app details, not the unrelated battery menu.
+            autostartComponentTargets(family).map { (owner, activity) ->
+                Intent().setComponent(ComponentName(owner, activity))
+            }
         } else {
             buildOemIntents(family, pkg)
         }
@@ -246,7 +313,6 @@ object OemBackgroundHelper {
     internal fun autostartComponentTargets(family: OemFamily): List<Pair<String, String>> = when (family) {
         OemFamily.XIAOMI_HYPEROS -> listOf(
             "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
-            "com.miui.powerkeeper" to "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
         )
         OemFamily.SAMSUNG_ONEUI -> listOf(
             "com.samsung.android.lool" to "com.samsung.android.sm.battery.ui.BatteryActivity",
@@ -293,12 +359,6 @@ object OemBackgroundHelper {
                 )
                 putExtra("package_name", pkg)
                 putExtra("package_label", "VelaMirel")
-            },
-            Intent().apply {
-                component = ComponentName(
-                    "com.miui.securitycenter",
-                    "com.miui.permcenter.autostart.AutoStartManagementActivity",
-                )
             },
         )
         OemFamily.SAMSUNG_ONEUI -> listOf(
@@ -430,7 +490,7 @@ object OemBackgroundHelper {
         OemFamily.GENERIC -> emptyList()
     }
 
-    private fun openAppDetails(context: Context): Boolean = tryStart(
+    internal fun openAppDetails(context: Context): Boolean = tryStart(
         context,
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)

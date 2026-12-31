@@ -1,5 +1,6 @@
 package app.velamirel.client.core
 
+import app.velamirel.client.settings.VelaTuningSettings
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
@@ -63,8 +64,8 @@ object MasqueConfigBuilder {
         }
 
     /**
-     * Aligns Android `tun0` IPv6 mode (`masqueTunIpv4Only`) with `libmasquevpn.so` `ipPolicy`
-     * so `tun0` never binds an ULA sinkhole (`fd00:7761:7270::2`) while MASQUE negotiates `v6=true`.
+     * Selects Android TUN addresses and the default transport family. An explicit
+     * outer endpoint overrides only the transport family in buildStartPayload.
      */
     fun resolveMasqueIpStack(
         ipStackMode: String,
@@ -209,6 +210,18 @@ object MasqueConfigBuilder {
         "jnn-pa.googleapis.com",
     )
 
+    /** The tunnel override and the selected provider are mutually exclusive. */
+    data class DnsUrls(val warpOverrideUrl: String? = null, val providerUrl: String? = null)
+
+    fun resolveDnsUrls(tuning: VelaTuningSettings): DnsUrls {
+        if (!tuning.dohEnabled) return DnsUrls()
+        return when (tuning.dnsProvider) {
+            "auto" -> DnsUrls(warpOverrideUrl = resolveWarpDnsOverrideUrl(tuning.warpDnsPreset))
+            "custom" -> DnsUrls(providerUrl = tuning.customDohUrl.takeIf { it.isNotBlank() })
+            else -> DnsUrls(providerUrl = resolveMasqueDnsUrl(tuning.dnsProvider))
+        }
+    }
+
     fun resolveMasqueDnsUrl(providerKey: String): String? = when (providerKey.trim().lowercase()) {
         "adguard" -> "https://dns.adguard-dns.com/dns-query"
         "yandex" -> "https://dns.yandex.net/dns-query"
@@ -236,6 +249,7 @@ object MasqueConfigBuilder {
         else -> null
     }
 
+    @Suppress("UNUSED_PARAMETER") // The local YouTube resolver is outside the MASQUE rule set.
     fun buildDomainRules(
         aiSplitEnabled: Boolean,
         gameDnsEnabled: Boolean,
@@ -250,7 +264,7 @@ object MasqueConfigBuilder {
         if (isFullCustom && aiSplitEnabled && aiTarget.isNotBlank()) {
             EXTRA_AI_DOMAINS.forEach { rules.add(MasqueDomainRule(domain = it, target = aiTarget)) }
         }
-        val _unused = youtubeEuDoh
+        // The YouTube resolver belongs to the Rust TUN path. MASQUE has no equivalent rule.
         return rules
     }
 
@@ -289,6 +303,13 @@ object MasqueConfigBuilder {
             "https://$rawAi/dns-query"
         }
 
+        // The native transport keeps its default for the other family. A manual server
+        // must pin the outer connection even when the TUN itself carries a different family.
+        val endpointPolicy = when {
+            !customEndpointV4.isNullOrBlank() && customEndpointV6.isNullOrBlank() -> "ipv4_only"
+            !customEndpointV6.isNullOrBlank() && customEndpointV4.isNullOrBlank() -> "ipv6_only"
+            else -> ipPolicy
+        }
         val cleanCustomDomains = customSmartDomains.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         return when {
             warpOverrideUrl != null -> {
@@ -301,7 +322,7 @@ object MasqueConfigBuilder {
                 )
                 MasqueStartConfigPayload(
                     transport = transport,
-                    ipPolicy = ipPolicy,
+                    ipPolicy = endpointPolicy,
                     allowLan = allowLan,
                     customEndpointV4 = customEndpointV4,
                     customEndpointV6 = customEndpointV6,
@@ -326,7 +347,7 @@ object MasqueConfigBuilder {
                 )
                 MasqueStartConfigPayload(
                     transport = transport,
-                    ipPolicy = ipPolicy,
+                    ipPolicy = endpointPolicy,
                     allowLan = allowLan,
                     customEndpointV4 = customEndpointV4,
                     customEndpointV6 = customEndpointV6,
@@ -365,7 +386,7 @@ object MasqueConfigBuilder {
                 )
                 MasqueStartConfigPayload(
                     transport = transport,
-                    ipPolicy = ipPolicy,
+                    ipPolicy = endpointPolicy,
                     allowLan = allowLan,
                     customEndpointV4 = customEndpointV4,
                     customEndpointV6 = customEndpointV6,
@@ -382,7 +403,7 @@ object MasqueConfigBuilder {
             }
             else -> MasqueStartConfigPayload(
                 transport = transport,
-                ipPolicy = ipPolicy,
+                ipPolicy = endpointPolicy,
                 allowLan = allowLan,
                 customEndpointV4 = customEndpointV4,
                 customEndpointV6 = customEndpointV6,

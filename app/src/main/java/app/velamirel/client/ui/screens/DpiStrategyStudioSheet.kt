@@ -1,6 +1,5 @@
 package app.velamirel.client.ui.screens
 
-import android.content.ClipboardManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
@@ -30,6 +29,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +46,9 @@ import androidx.compose.ui.unit.sp
 import app.velamirel.client.R
 import app.velamirel.client.core.CustomStrategyProbeResult
 import app.velamirel.client.core.DomainProbeItem
+import app.velamirel.client.core.NetworkModeProbe
+import app.velamirel.client.core.ProbeLink
+import app.velamirel.client.core.VelaNative
 import app.velamirel.client.dpi.BatchStrategyTestState
 import app.velamirel.client.dpi.BatchTestStatus
 import app.velamirel.client.dpi.DpiSnippetCategory
@@ -65,9 +69,11 @@ import app.velamirel.client.ui.mirrly.springPress
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,6 +90,65 @@ private const val BATCH_MULTI_DOMAIN_TIMEOUT_MS = 10_000
 private const val SINGLE_PROBE_TIMEOUT_MS = 9_000
 private const val SINGLE_MULTI_DOMAIN_TIMEOUT_MS = 16_000
 private const val FAST_TEST_PQ_TARGET = 5
+
+/** Separate drafts survive a slot change. Only Apply or the manual switch writes settings. */
+internal class StudioDrafts(
+    mobile: Boolean,
+    wifiName: String,
+    wifiArgs: String,
+    mobileName: String,
+    mobileArgs: String,
+) {
+    var editingMobile by mutableStateOf(mobile)
+        private set
+    private val wifiName = mutableStateOf(wifiName)
+    private val wifiArgs = mutableStateOf(wifiArgs)
+    private val mobileName = mutableStateOf(mobileName)
+    private val mobileArgs = mutableStateOf(mobileArgs)
+    val name get() = if (editingMobile) mobileName else wifiName
+    val args get() = if (editingMobile) mobileArgs else wifiArgs
+
+    // Clicks from the previous frame must not commit an older Rust inspection.
+    fun matches(mobile: Boolean, inspectedInput: String): Boolean =
+        editingMobile == mobile && args.value == inspectedInput
+
+    fun replace(mobile: Boolean, newName: String, newArgs: String): Boolean {
+        if (editingMobile != mobile) return false
+        name.value = newName
+        args.value = newArgs
+        return true
+    }
+
+    fun select(mobile: Boolean): Boolean {
+        if (editingMobile == mobile) return false
+        editingMobile = mobile
+        return true
+    }
+
+    companion object {
+        val saver = listSaver<StudioDrafts, Any>(
+            save = { listOf(it.editingMobile, it.wifiName.value, it.wifiArgs.value, it.mobileName.value, it.mobileArgs.value) },
+            restore = { StudioDrafts(it[0] as Boolean, it[1] as String, it[2] as String, it[3] as String, it[4] as String) },
+        )
+    }
+}
+
+internal data class StudioProbeKey(
+    val networkMobile: Boolean,
+    val slotMobile: Boolean,
+    val profile: StrategyProbeProfile,
+    val domains: List<String>,
+    val link: ProbeLink? = null,
+)
+
+// Fast mode cancels outstanding requests once it has enough winners. They remain untested.
+internal suspend fun <T> studioProbeOrNull(block: suspend () -> T?): T? = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    null
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -107,8 +172,19 @@ fun DpiStrategyStudioSheet(
         loc.language.lowercase(Locale.US).startsWith("ru")
     }
 
-    var studioTab by remember(visible) { mutableStateOf(StudioModeTab.EDITOR) }
-    var editingMobileSlot by remember(visible) { mutableStateOf(tuning.dpiSplitByNetwork && initialIsMobile) }
+    var studioTab by rememberSaveable(visible) { mutableStateOf(StudioModeTab.EDITOR) }
+    val drafts = rememberSaveable(visible, initialDraftName, initialDraftArgs, saver = StudioDrafts.saver) {
+        val mobile = tuning.dpiSplitByNetwork && initialIsMobile
+        val preload = !initialDraftArgs.isNullOrBlank()
+        StudioDrafts(
+            mobile = mobile,
+            wifiName = if (preload && !mobile) initialDraftName.orEmpty() else tuning.dpiActiveStrategyName,
+            wifiArgs = if (preload && !mobile) initialDraftArgs.orEmpty() else tuning.dpiCustomArgs,
+            mobileName = if (preload && mobile) initialDraftName.orEmpty() else tuning.dpiMobileActiveStrategyName,
+            mobileArgs = if (preload && mobile) initialDraftArgs.orEmpty() else tuning.dpiMobileCustomArgs,
+        )
+    }
+    val editingMobileSlot = drafts.editingMobile
     val slotIsMobile = tuning.dpiSplitByNetwork && editingMobileSlot
     val slotManualActive = if (slotIsMobile) tuning.dpiMobileManualStrategyActive else tuning.dpiManualStrategyActive
     val slotStrategyName = if (slotIsMobile) tuning.dpiMobileActiveStrategyName else tuning.dpiActiveStrategyName
@@ -132,41 +208,61 @@ fun DpiStrategyStudioSheet(
         )
     }
 
-    var draftName by remember(visible, initialDraftName, initialDraftArgs) {
-        mutableStateOf(
-            if (!initialDraftArgs.isNullOrBlank()) initialDraftName.orEmpty() else slotStrategyName,
-        )
-    }
-    var draftArgs by remember(visible, initialDraftArgs) {
-        mutableStateOf(
-            if (!initialDraftArgs.isNullOrBlank()) initialDraftArgs else slotCustomArgs,
-        )
-    }
+    var draftName by drafts.name
+    var draftArgs by drafts.args
     var selectedCategory by remember { mutableStateOf(DpiSnippetCategory.SPLIT) }
     var showFlagHelp by remember { mutableStateOf(false) }
-    var isTesting by remember(visible) { mutableStateOf(false) }
-    var probeResult by remember(visible) { mutableStateOf<CustomStrategyProbeResult?>(null) }
-    var probeProfile by remember { mutableStateOf(StrategyProbeProfile.FAST) }
-    var customDomainsText by remember {
+    var probeProfile by rememberSaveable { mutableStateOf(StrategyProbeProfile.FAST) }
+    var domainsEdited by rememberSaveable(visible) { mutableStateOf(false) }
+    var customDomainsText by rememberSaveable {
         mutableStateOf(RemoteStrategyCatalog.YOUTUBE_PROBE_DOMAINS.joinToString("\n"))
     }
-    var editorDetailsExpanded by remember(visible) { mutableStateOf(false) }
-    var expandedCatalogIds by remember(visible) { mutableStateOf<Set<String>>(emptySet()) }
-
-    var customCatalogUrl by remember { mutableStateOf("") }
-    var catalogSnapshot by remember { mutableStateOf<RemoteCatalogSnapshot?>(null) }
-    var catalogLoading by remember(visible) { mutableStateOf(false) }
-    var catalogError by remember(visible) { mutableStateOf<String?>(null) }
-    var batchResults by remember(visible) { mutableStateOf<Map<String, BatchStrategyTestState>>(emptyMap()) }
-    var batchRunning by remember(visible) { mutableStateOf(false) }
-    var batchJob by remember { mutableStateOf<Job?>(null) }
-    var singleTestJob by remember { mutableStateOf<Job?>(null) }
-    val batchRunSeq = remember { AtomicLong(0L) }
-    val singleRunSeq = remember { AtomicLong(0L) }
-
     val activeDomains = remember(probeProfile, customDomainsText) {
         RemoteStrategyCatalog.domainsForProfile(probeProfile, customDomainsText)
     }
+    var observedLink by remember(visible) { mutableStateOf<ProbeLink?>(null) }
+    val probeKey = StudioProbeKey(initialIsMobile, slotIsMobile, probeProfile, activeDomains, observedLink)
+    suspend fun stillOnProbeLink(): Boolean {
+        val current = studioProbeOrNull { NetworkModeProbe.currentLink(context) }
+        if (current != probeKey.link) observedLink = current
+        return current != null && current == probeKey.link
+    }
+    fun currentProbeInputs() = drafts.editingMobile == editingMobileSlot &&
+        probeProfile == probeKey.profile &&
+        RemoteStrategyCatalog.domainsForProfile(probeProfile, customDomainsText) == probeKey.domains
+    val singleProbe = remember(visible, initialDraftArgs, probeKey) { StudioProbeState<CustomStrategyProbeResult>() }
+    val isTesting = singleProbe.running
+    val probeResult = singleProbe.result
+    val probeStatus = RemoteStrategyCatalog.probeStatus(activeDomains, probeResult)
+    val tlsOnly = RemoteStrategyCatalog.checksTlsOnly(activeDomains)
+    var editorDetailsExpanded by remember(visible, probeKey) { mutableStateOf(false) }
+    var expandedCatalogIds by remember(visible, probeKey) { mutableStateOf<Set<String>>(emptySet()) }
+
+    var customCatalogUrl by remember { mutableStateOf("") }
+    var catalogSourceReady by remember(visible) { mutableStateOf(false) }
+    var catalogSnapshot by remember { mutableStateOf<RemoteCatalogSnapshot?>(null) }
+    var catalogLoading by remember(visible) { mutableStateOf(false) }
+    var catalogError by remember(visible) { mutableStateOf<String?>(null) }
+    var batchResults by remember(visible, probeKey) { mutableStateOf<Map<String, BatchStrategyTestState>>(emptyMap()) }
+    var batchRunning by remember(visible, probeKey) { mutableStateOf(false) }
+    var batchJob by remember { mutableStateOf<Job?>(null) }
+    var singleTestJob by remember { mutableStateOf<Job?>(null) }
+    val batchRunSeq = remember { AtomicLong(0L) }
+
+    // Track the physical link independently of the Wi-Fi and cellular draft slots.
+    LaunchedEffect(visible) {
+        while (visible && onTestStrategy != null) {
+            observedLink = studioProbeOrNull { NetworkModeProbe.currentLink(context) }
+            delay(1_000)
+        }
+    }
+
+    fun resetEditorProbe() {
+        singleProbe.reset()
+        singleTestJob?.cancel()
+        singleTestJob = null
+    }
+
     val catalogEntries = catalogSnapshot?.entries.orEmpty()
     val sortedBatchItems = remember(catalogEntries, batchResults) {
         RemoteStrategyCatalog.sortBatchResults(
@@ -190,13 +286,14 @@ fun DpiStrategyStudioSheet(
         batchRunning = false
     }
 
-    fun launchCatalogRefresh() {
+    fun launchCatalogRefresh(saveSource: Boolean) {
+        if (!catalogSourceReady || catalogLoading) return
         stopBatchTest()
         val targetUrl = customCatalogUrl.trim()
         catalogLoading = true
         catalogError = null
         scope.launch {
-            withContext(Dispatchers.IO) {
+            if (saveSource) withContext(Dispatchers.IO) {
                 RemoteStrategyCatalog.saveSourceUrl(context, targetUrl)
             }
             val result = RemoteStrategyCatalog.fetchFromUrlOrMirrors(customUrl = targetUrl)
@@ -215,11 +312,8 @@ fun DpiStrategyStudioSheet(
 
     fun launchBatchTest(fastStopPqTarget: Int?) {
         val tester = onTestStrategy ?: return
-        if (catalogEntries.isEmpty()) return
-        singleRunSeq.incrementAndGet()
-        singleTestJob?.cancel()
-        singleTestJob = null
-        isTesting = false
+        if (catalogEntries.isEmpty() || batchRunning || catalogLoading || !currentProbeInputs()) return
+        resetEditorProbe()
         batchJob?.cancel()
         val myRunId = batchRunSeq.incrementAndGet()
         val entriesToTest = catalogEntries
@@ -255,15 +349,12 @@ fun DpiStrategyStudioSheet(
                                         status = BatchTestStatus.TESTING,
                                     )
                                 )
-                                val res = runCatching {
+                                if (!stillOnProbeLink()) break
+                                val res = studioProbeOrNull {
                                     tester(entry.args, probeTimeoutMs, domainsSnapshot)
-                                }.getOrNull()
-                                if (batchRunSeq.get() != myRunId) break
-                                val status = when {
-                                    res?.ok == true && res.pqTlsOk -> BatchTestStatus.OK_PQ
-                                    res?.ok == true -> BatchTestStatus.OK_TLS
-                                    else -> BatchTestStatus.FAILED
                                 }
+                                if (batchRunSeq.get() != myRunId || !stillOnProbeLink()) break
+                                val status = RemoteStrategyCatalog.probeStatus(domainsSnapshot, res)
                                 batchResults = batchResults + (
                                     entry.id to BatchStrategyTestState(
                                         entry = entry,
@@ -316,7 +407,8 @@ fun DpiStrategyStudioSheet(
         if (customCatalogUrl.isEmpty() && savedUrl.isNotEmpty()) {
             customCatalogUrl = savedUrl
         }
-        if (savedDomains.isNotBlank()) {
+        if (!domainsEdited && savedDomains.isNotBlank() && savedDomains != customDomainsText) {
+            if (probeProfile == StrategyProbeProfile.CUSTOM) resetEditorProbe()
             customDomainsText = savedDomains
         }
         if (catalogSnapshot == null && cached != null) {
@@ -326,33 +418,44 @@ fun DpiStrategyStudioSheet(
         if (batchResults.isEmpty() && activeEntries.isNotEmpty()) {
             batchResults = activeEntries.associate { it.id to BatchStrategyTestState(entry = it) }
         }
+        catalogSourceReady = true
     }
 
-    LaunchedEffect(visible, studioTab) {
-        if (visible &&
+    LaunchedEffect(visible, studioTab, catalogSourceReady) {
+        if (visible && catalogSourceReady &&
             studioTab == StudioModeTab.CATALOG &&
             catalogSnapshot == null &&
             !catalogLoading &&
             catalogError == null
         ) {
-            launchCatalogRefresh()
+            launchCatalogRefresh(saveSource = false)
         }
     }
 
-    DisposableEffect(visible) {
+    DisposableEffect(visible, singleProbe) {
         onDispose {
             batchRunSeq.incrementAndGet()
             batchJob?.cancel()
             batchJob = null
             batchRunning = false
-            singleRunSeq.incrementAndGet()
-            singleTestJob?.cancel()
-            singleTestJob = null
-            isTesting = false
+            resetEditorProbe()
         }
     }
 
-    val validation = remember(draftArgs) { DpiStrategyCatalog.validateByeDpiStrategy(draftArgs) }
+    val inspectedInput = draftArgs
+    val normalizedDraft = remember(inspectedInput) { DpiStrategyCatalog.sanitizeArgs(inspectedInput) }
+    var inspection by remember(visible, studioTab, normalizedDraft) {
+        mutableStateOf<VelaNative.DpiStrategyInspection?>(null)
+    }
+    var inspectionFinished by remember(visible, studioTab, normalizedDraft) { mutableStateOf(false) }
+    LaunchedEffect(visible, studioTab, normalizedDraft) {
+        if (!visible || studioTab != StudioModeTab.EDITOR || normalizedDraft.isBlank()) return@LaunchedEffect
+        delay(150)
+        inspection = withContext(Dispatchers.Default) { VelaNative.inspectDpiStrategy(normalizedDraft) }
+        inspectionFinished = true
+    }
+    val canApplyDraft = inspection?.canApply == true
+    fun canCommitDraft() = canApplyDraft && drafts.matches(editingMobileSlot, inspectedInput)
     val categoryChips = remember(selectedCategory) {
         DpiStrategyCatalog.CATEGORIZED_SNIPPETS.filter { it.category == selectedCategory }
     }
@@ -367,6 +470,7 @@ fun DpiStrategyStudioSheet(
         unfocusedContainerColor = palette.bg,
     )
 
+    val studioScroll = rememberScrollState()
     MirrlyBottomSheet(
         visible = visible,
         onDismiss = onDismiss,
@@ -376,14 +480,14 @@ fun DpiStrategyStudioSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(540.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(studioScroll),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Compact 2-pill mode switcher: Editor | ByeByeDPI Catalog
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 MirrlyOutlinePill(
                     label = stringResource(R.string.studio_tab_editor),
@@ -408,12 +512,20 @@ fun DpiStrategyStudioSheet(
                     iconRes = R.drawable.ic_vela_dpi,
                     title = stringResource(R.string.studio_active_toggle),
                     checked = slotManualActive,
+                    enabled = slotManualActive || canApplyDraft,
+                    subtitle = when {
+                        slotManualActive || canApplyDraft -> null
+                        normalizedDraft.isBlank() -> stringResource(R.string.studio_enter_first)
+                        !inspectionFinished -> stringResource(R.string.studio_inspection_pending)
+                        inspection == null -> stringResource(R.string.studio_inspection_unavailable)
+                        else -> stringResource(R.string.studio_correct_first)
+                    },
                     onCheckedChange = { checked ->
-                        if (checked && !validation.ok) return@MirrlySwitchRow
+                        if (drafts.editingMobile != editingMobileSlot || (checked && !canCommitDraft())) return@MirrlySwitchRow
                         onSaveTuning(
                             copyWithSlotStrategy(
                                 base = tuning,
-                                args = if (checked) validation.normalizedArgs else slotCustomArgs,
+                                args = if (checked) normalizedDraft else slotCustomArgs,
                                 name = if (checked) {
                                     DpiStrategyCatalog.sanitizeName(draftName)
                                 } else {
@@ -431,43 +543,30 @@ fun DpiStrategyStudioSheet(
                     checked = tuning.dpiSplitByNetwork,
                     onCheckedChange = { split ->
                         onSaveTuning(tuning.copy(dpiSplitByNetwork = split))
-                        if (!split) {
-                            editingMobileSlot = false
-                            draftName = tuning.dpiActiveStrategyName
-                            draftArgs = tuning.dpiCustomArgs
-                        } else {
-                            editingMobileSlot = initialIsMobile
-                            draftName = if (initialIsMobile) tuning.dpiMobileActiveStrategyName else tuning.dpiActiveStrategyName
-                            draftArgs = if (initialIsMobile) tuning.dpiMobileCustomArgs else tuning.dpiCustomArgs
-                        }
-                        probeResult = null
+                        drafts.select(split && initialIsMobile)
+                        resetEditorProbe()
                     },
                 )
                 AnimatedVisibility(visible = tuning.dpiSplitByNetwork) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         MirrlyOutlinePill(
                             label = stringResource(R.string.studio_slot_wifi),
                             active = !editingMobileSlot,
                             onClick = {
-                                editingMobileSlot = false
-                                draftName = tuning.dpiActiveStrategyName
-                                draftArgs = tuning.dpiCustomArgs
-                                probeResult = null
+                                if (drafts.select(false)) resetEditorProbe()
                             },
                         )
                         MirrlyOutlinePill(
                             label = stringResource(R.string.studio_slot_mobile),
                             active = editingMobileSlot,
                             onClick = {
-                                editingMobileSlot = true
-                                draftName = tuning.dpiMobileActiveStrategyName
-                                draftArgs = tuning.dpiMobileCustomArgs
-                                probeResult = null
+                                if (tuning.dpiSplitByNetwork && drafts.select(true)) resetEditorProbe()
                             },
                         )
                     }
@@ -509,7 +608,7 @@ fun DpiStrategyStudioSheet(
                     value = draftArgs,
                     onValueChange = {
                         draftArgs = it.take(DpiStrategyCatalog.MAX_STRATEGY_ARGS_LEN)
-                        probeResult = null
+                        resetEditorProbe()
                     },
                     minLines = 3,
                     maxLines = 6,
@@ -539,10 +638,20 @@ fun DpiStrategyStudioSheet(
                         customDomainsText = customDomainsText,
                         fieldColors = fieldColors,
                         enabled = !isTesting && !batchRunning,
-                        showCustomFallback = probeProfile == StrategyProbeProfile.CUSTOM && activeDomains.isEmpty(),
-                        onSelectProfile = { probeProfile = it },
-                        onCustomDomainsChange = { customDomainsText = it.take(800) },
+                        onSelectProfile = {
+                            if (probeProfile != it) resetEditorProbe()
+                            probeProfile = it
+                        },
+                        onCustomDomainsChange = {
+                            resetEditorProbe()
+                            domainsEdited = true
+                            customDomainsText = it.take(800)
+                        },
                     )
+                }
+
+                if (onTestStrategy != null && observedLink == null) {
+                    Text(stringResource(R.string.net_offline), color = palette.textMuted, fontSize = 12.sp)
                 }
 
                 // Utility pills: Paste / Copy / Clear / Test
@@ -556,22 +665,14 @@ fun DpiStrategyStudioSheet(
                         label = stringResource(R.string.studio_paste),
                         active = false,
                         onClick = {
-                            val clip = runCatching {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                val data = cm?.primaryClip
-                                if (data != null && data.itemCount > 0) {
-                                    data.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                } else {
-                                    ""
-                                }
-                            }.getOrDefault("")
-                            if (clip.isNotBlank()) {
-                                singleRunSeq.incrementAndGet()
-                                singleTestJob?.cancel()
-                                singleTestJob = null
-                                isTesting = false
-                                draftArgs = clip.trim().take(DpiStrategyCatalog.MAX_STRATEGY_ARGS_LEN)
-                                probeResult = null
+                            val clip = context.pasteEditorText()?.trim() ?: return@MirrlyOutlinePill
+                            if (clip.length > DpiStrategyCatalog.MAX_STRATEGY_ARGS_LEN) {
+                                android.widget.Toast.makeText(
+                                    context, R.string.studio_paste_too_long, android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                draftArgs = clip
+                                resetEditorProbe()
                             }
                         },
                     )
@@ -586,13 +687,9 @@ fun DpiStrategyStudioSheet(
                         active = false,
                         enabled = draftArgs.isNotBlank() || draftName.isNotBlank(),
                         onClick = {
-                            singleRunSeq.incrementAndGet()
-                            singleTestJob?.cancel()
-                            singleTestJob = null
-                            isTesting = false
                             draftArgs = ""
                             draftName = ""
-                            probeResult = null
+                            resetEditorProbe()
                         },
                     )
                     if (onTestStrategy != null) {
@@ -600,12 +697,14 @@ fun DpiStrategyStudioSheet(
                             label = stringResource(
                                 if (isTesting) R.string.studio_testing else R.string.studio_test,
                             ),
-                            active = isTesting || probeResult?.ok == true,
-                            enabled = validation.ok && !isTesting && !batchRunning,
+                            active = isTesting || probeStatus == BatchTestStatus.OK_PQ || probeStatus == BatchTestStatus.OK_TLS,
+                            enabled = observedLink != null && canApplyDraft && !isTesting && !batchRunning,
                             onClick = {
-                                if (!validation.ok || isTesting || batchRunning) return@MirrlyOutlinePill
+                                if (!canCommitDraft() || !currentProbeInputs() || singleProbe.running || batchRunning) {
+                                    return@MirrlyOutlinePill
+                                }
                                 singleTestJob?.cancel()
-                                val mySingleId = singleRunSeq.incrementAndGet()
+                                val mySingleId = singleProbe.start()
                                 val domainsSnapshot = activeDomains
                                 val saveCustom = probeProfile == StrategyProbeProfile.CUSTOM
                                 val customRawToSave = customDomainsText
@@ -614,8 +713,6 @@ fun DpiStrategyStudioSheet(
                                 } else {
                                     SINGLE_MULTI_DOMAIN_TIMEOUT_MS
                                 }
-                                isTesting = true
-                                probeResult = null
                                 editorDetailsExpanded = false
                                 singleTestJob = scope.launch {
                                     try {
@@ -624,18 +721,17 @@ fun DpiStrategyStudioSheet(
                                                 RemoteStrategyCatalog.saveCustomProbeDomains(context, customRawToSave)
                                             }
                                         }
-                                        val res = runCatching {
-                                            onTestStrategy(validation.normalizedArgs, probeTimeoutMs, domainsSnapshot)
-                                        }.getOrNull()
-                                        if (singleRunSeq.get() == mySingleId) {
-                                            probeResult = res
+                                        if (!stillOnProbeLink()) return@launch
+                                        val res = studioProbeOrNull {
+                                            onTestStrategy(normalizedDraft, probeTimeoutMs, domainsSnapshot)
+                                        }
+                                        if (stillOnProbeLink() && singleProbe.complete(mySingleId, res)) {
                                             if ((res?.domains?.size ?: 0) > 0) {
                                                 editorDetailsExpanded = true
                                             }
                                         }
                                     } finally {
-                                        if (singleRunSeq.get() == mySingleId) {
-                                            isTesting = false
+                                        if (singleProbe.finish(mySingleId)) {
                                             singleTestJob = null
                                         }
                                     }
@@ -645,37 +741,8 @@ fun DpiStrategyStudioSheet(
                     }
                 }
 
-                // Live validator summary
-                if (draftArgs.isNotBlank()) {
-                    val statusText = if (validation.ok) {
-                        val tags = buildList {
-                            if (validation.hasTlsRec) add("TLSRec")
-                            if (validation.hasFake) add("Fake")
-                            if (validation.hasOob) add("OOB")
-                            if (validation.hasAnti16kb) add("16KB")
-                            if (validation.hasDropSack) add("SACK")
-                            if (validation.hasHostFilter) add("Hosts")
-                            if (validation.hasCircular) add("Circular")
-                        }.joinToString(" · ")
-                        val base = stringResource(R.string.studio_valid_groups, validation.groupCount)
-                        if (tags.isNotEmpty()) "$base · $tags" else base
-                    } else {
-                        stringResource(R.string.studio_invalid_syntax, validation.error ?: "invalid")
-                    }
-                    Text(
-                        text = statusText,
-                        color = if (validation.ok) palette.primary else palette.danger,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    for (w in validation.warnings) {
-                        Text(
-                            text = "⚠ $w",
-                            color = palette.warning,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp,
-                        )
-                    }
+                if (normalizedDraft.isNotBlank()) {
+                    StrategyInspectionSummary(inspection, inspectionFinished)
                 }
 
                 // Live canary test result banner with expandable per-domain details
@@ -687,7 +754,9 @@ fun DpiStrategyStudioSheet(
                     } else {
                         ""
                     }
-                    val text = if (res.ok) {
+                    val text = if (tlsOnly && res.domainsTotal > 0) {
+                        stringResource(R.string.studio_tls_probe_count, res.domainsPassed, maxOf(activeDomains.size, res.domainsTotal))
+                    } else if (res.ok) {
                         val pqTag = if (res.pqTlsOk) "PQ-TLS" else "TLS"
                         stringResource(R.string.studio_test_ok, pqTag, res.handshakeMs, kb) + ratioSuffix
                     } else {
@@ -696,7 +765,11 @@ fun DpiStrategyStudioSheet(
                             res.error.ifBlank { "blocked" },
                         ) + ratioSuffix
                     }
-                    val bannerColor = if (res.ok) palette.primary else palette.danger
+                    val bannerColor = when (probeStatus) {
+                        BatchTestStatus.PARTIAL -> palette.warning
+                        BatchTestStatus.FAILED -> palette.danger
+                        else -> palette.primary
+                    }
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = bannerColor.copy(alpha = 0.12f),
@@ -747,7 +820,7 @@ fun DpiStrategyStudioSheet(
                                     onCopyReport = {
                                         val report = RemoteStrategyCatalog.formatDomainProbeReport(
                                             strategyName = DpiStrategyCatalog.sanitizeName(draftName).ifBlank { "Custom" },
-                                            args = validation.normalizedArgs,
+                                            args = normalizedDraft,
                                             res = res,
                                         )
                                         onCopyText("VelaMirel Probe Report", report)
@@ -792,7 +865,7 @@ fun DpiStrategyStudioSheet(
                             border = BorderStroke(1.dp, palette.border),
                             modifier = Modifier.springPress {
                                 draftArgs = DpiStrategyCatalog.insertSnippetSmart(draftArgs, chip)
-                                probeResult = null
+                                resetEditorProbe()
                             },
                         ) {
                             Text(
@@ -841,16 +914,17 @@ fun DpiStrategyStudioSheet(
                 }
 
                 // Apply & Save actions
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     MirrlyOutlinePill(
                         label = stringResource(R.string.studio_save),
                         active = false,
-                        enabled = validation.ok,
+                        enabled = canApplyDraft,
                         onClick = {
-                            if (!validation.ok) return@MirrlyOutlinePill
+                            if (!canCommitDraft()) return@MirrlyOutlinePill
                             val cleanName = DpiStrategyCatalog.sanitizeName(draftName)
                                 .ifBlank { "Custom ${tuning.savedDpiStrategies.size + 1}" }
                             val existingIdx = tuning.savedDpiStrategies.indexOfFirst {
@@ -859,14 +933,14 @@ fun DpiStrategyStudioSheet(
                             val updatedList = tuning.savedDpiStrategies.toMutableList()
                             if (existingIdx >= 0) {
                                 val old = updatedList[existingIdx]
-                                updatedList[existingIdx] = old.copy(name = cleanName, args = validation.normalizedArgs)
+                                updatedList[existingIdx] = old.copy(name = cleanName, args = normalizedDraft)
                             } else {
                                 updatedList.add(
                                     0,
                                     SavedDpiStrategy(
                                         id = "s_${System.currentTimeMillis()}",
                                         name = cleanName,
-                                        args = validation.normalizedArgs,
+                                        args = normalizedDraft,
                                     ),
                                 )
                             }
@@ -879,16 +953,16 @@ fun DpiStrategyStudioSheet(
                     )
                     MirrlyOutlinePill(
                         label = stringResource(R.string.studio_apply),
-                        active = validation.ok,
-                        enabled = validation.ok,
+                        active = canApplyDraft,
+                        enabled = canApplyDraft,
                         onClick = {
-                            if (!validation.ok) return@MirrlyOutlinePill
+                            if (!canCommitDraft()) return@MirrlyOutlinePill
                             val cleanName = DpiStrategyCatalog.sanitizeName(draftName)
                                 .ifBlank { "Custom" }
                             onSaveTuning(
                                 copyWithSlotStrategy(
                                     base = tuning,
-                                    args = validation.normalizedArgs,
+                                    args = normalizedDraft,
                                     name = cleanName,
                                     active = true,
                                 )
@@ -909,11 +983,6 @@ fun DpiStrategyStudioSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .springPress {
-                                    draftName = item.name
-                                    draftArgs = item.args
-                                    probeResult = null
-                                }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -935,20 +1004,13 @@ fun DpiStrategyStudioSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Spacer(Modifier.width(6.dp))
                             MirrlyOutlinePill(
-                                label = stringResource(R.string.studio_apply),
-                                active = isActive,
+                                label = stringResource(R.string.studio_use),
+                                active = false,
                                 onClick = {
-                                    onSaveTuning(
-                                        copyWithSlotStrategy(
-                                            base = tuning,
-                                            args = item.args,
-                                            name = item.name,
-                                            active = true,
-                                        )
-                                    )
-                                    onDismiss()
+                                    if (!drafts.replace(editingMobileSlot, item.name, item.args)) return@MirrlyOutlinePill
+                                    resetEditorProbe()
+                                    scope.launch { studioScroll.scrollTo(0) }
                                 },
                             )
                             Spacer(Modifier.width(4.dp))
@@ -987,9 +1049,7 @@ fun DpiStrategyStudioSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .springPress {
-                                draftName = tName
-                                draftArgs = tpl.args
-                                probeResult = null
+                                if (drafts.replace(editingMobileSlot, tName, tpl.args)) resetEditorProbe()
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1016,9 +1076,7 @@ fun DpiStrategyStudioSheet(
                             label = stringResource(R.string.studio_use),
                             active = false,
                             onClick = {
-                                draftName = tName
-                                draftArgs = tpl.args
-                                probeResult = null
+                                if (drafts.replace(editingMobileSlot, tName, tpl.args)) resetEditorProbe()
                             },
                         )
                     }
@@ -1029,6 +1087,7 @@ fun DpiStrategyStudioSheet(
                 val testedCount = sortedBatchItems.count {
                     it.status == BatchTestStatus.OK_PQ ||
                         it.status == BatchTestStatus.OK_TLS ||
+                        it.status == BatchTestStatus.PARTIAL ||
                         it.status == BatchTestStatus.FAILED
                 }
                 val pqCount = sortedBatchItems.count { it.status == BatchTestStatus.OK_PQ }
@@ -1038,6 +1097,7 @@ fun DpiStrategyStudioSheet(
 
                 OutlinedTextField(
                     value = customCatalogUrl,
+                    enabled = catalogSourceReady,
                     onValueChange = { customCatalogUrl = it.take(300) },
                     singleLine = true,
                     placeholder = {
@@ -1063,9 +1123,15 @@ fun DpiStrategyStudioSheet(
                         customDomainsText = customDomainsText,
                         fieldColors = fieldColors,
                         enabled = !isTesting && !batchRunning,
-                        showCustomFallback = probeProfile == StrategyProbeProfile.CUSTOM && activeDomains.isEmpty(),
-                        onSelectProfile = { probeProfile = it },
-                        onCustomDomainsChange = { customDomainsText = it.take(800) },
+                        onSelectProfile = {
+                            if (probeProfile != it) resetEditorProbe()
+                            probeProfile = it
+                        },
+                        onCustomDomainsChange = {
+                            resetEditorProbe()
+                            domainsEdited = true
+                            customDomainsText = it.take(800)
+                        },
                     )
                 }
 
@@ -1079,20 +1145,20 @@ fun DpiStrategyStudioSheet(
                             if (catalogLoading) R.string.studio_catalog_loading else R.string.studio_catalog_refresh,
                         ),
                         active = catalogLoading,
-                        enabled = !catalogLoading,
-                        onClick = { launchCatalogRefresh() },
+                        enabled = catalogSourceReady && !catalogLoading,
+                        onClick = { launchCatalogRefresh(saveSource = true) },
                     )
                     if (onTestStrategy != null) {
                         MirrlyOutlinePill(
                             label = stringResource(R.string.studio_catalog_fast_test),
                             active = false,
-                            enabled = catalogEntries.isNotEmpty() && !batchRunning && !catalogLoading,
+                            enabled = observedLink != null && catalogEntries.isNotEmpty() && !batchRunning && !catalogLoading,
                             onClick = { launchBatchTest(FAST_TEST_PQ_TARGET) },
                         )
                         MirrlyOutlinePill(
                             label = stringResource(R.string.studio_catalog_full_test),
                             active = false,
-                            enabled = catalogEntries.isNotEmpty() && !batchRunning && !catalogLoading,
+                            enabled = observedLink != null && catalogEntries.isNotEmpty() && !batchRunning && !catalogLoading,
                             onClick = { launchBatchTest(null) },
                         )
                     }
@@ -1105,6 +1171,9 @@ fun DpiStrategyStudioSheet(
                     }
                 }
 
+                if (onTestStrategy != null && observedLink == null) {
+                    Text(stringResource(R.string.net_offline), color = palette.textMuted, fontSize = 12.sp)
+                }
                 catalogSnapshot?.let { snap ->
                     Text(
                         text = stringResource(
@@ -1197,6 +1266,11 @@ fun DpiStrategyStudioSheet(
                                             kb,
                                         )
                                     }
+                                    BatchTestStatus.PARTIAL -> stringResource(
+                                        R.string.studio_tls_probe_count,
+                                        res?.domainsPassed ?: 0,
+                                        maxOf(activeDomains.size, res?.domainsTotal ?: 0),
+                                    )
                                     BatchTestStatus.TESTING -> stringResource(R.string.studio_testing)
                                     BatchTestStatus.FAILED -> {
                                         val errTxt = res?.error?.ifBlank { "err" } ?: "err"
@@ -1217,7 +1291,7 @@ fun DpiStrategyStudioSheet(
                                     !res?.domains.isNullOrEmpty()
                                 val statusColor = when (item.status) {
                                     BatchTestStatus.OK_PQ -> palette.primary
-                                    BatchTestStatus.OK_TLS -> palette.warning
+                                    BatchTestStatus.OK_TLS, BatchTestStatus.PARTIAL -> palette.warning
                                     BatchTestStatus.FAILED -> palette.danger
                                     BatchTestStatus.TESTING, BatchTestStatus.PENDING -> palette.textMuted
                                 }
@@ -1254,17 +1328,15 @@ fun DpiStrategyStudioSheet(
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                         }
-                                        Spacer(Modifier.weight(1f))
-                                        if (statusLabel.isNotEmpty()) {
-                                            Text(
-                                                text = statusLabel,
-                                                color = statusColor,
-                                                fontSize = 10.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
+                                    }
+                                    if (statusLabel.isNotEmpty()) {
+                                        Text(
+                                            text = statusLabel,
+                                            color = statusColor,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
                                     }
                                     Text(
                                         text = item.entry.args,
@@ -1275,10 +1347,10 @@ fun DpiStrategyStudioSheet(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Row(
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                                     ) {
                                         if (res != null && res.domains.isNotEmpty()) {
                                             MirrlyOutlinePill(
@@ -1301,32 +1373,18 @@ fun DpiStrategyStudioSheet(
                                                 },
                                             )
                                         }
-                                        Spacer(Modifier.weight(1f))
                                         MirrlyOutlinePill(
                                             label = stringResource(R.string.studio_use),
                                             active = false,
                                             onClick = {
-                                                draftName = "ByeByeDPI ${item.entry.name}"
-                                                draftArgs = item.entry.args
-                                                probeResult = item.result
-                                                editorDetailsExpanded = !item.result?.domains.isNullOrEmpty()
+                                                val name = "ByeByeDPI ${item.entry.name}"
+                                                if (!drafts.replace(editingMobileSlot, name, item.entry.args)) {
+                                                    return@MirrlyOutlinePill
+                                                }
+                                                resetEditorProbe()
+                                                editorDetailsExpanded = false
                                                 studioTab = StudioModeTab.EDITOR
-                                            },
-                                        )
-                                        MirrlyOutlinePill(
-                                            label = stringResource(R.string.studio_apply),
-                                            active = item.status == BatchTestStatus.OK_PQ &&
-                                                !item.entry.validation.hasOob,
-                                            onClick = {
-                                                onSaveTuning(
-                                                    copyWithSlotStrategy(
-                                                        base = tuning,
-                                                        args = item.entry.args,
-                                                        name = "ByeByeDPI ${item.entry.name}",
-                                                        active = true,
-                                                    )
-                                                )
-                                                onDismiss()
+                                                scope.launch { studioScroll.scrollTo(0) }
                                             },
                                         )
                                     }
@@ -1355,6 +1413,91 @@ fun DpiStrategyStudioSheet(
     }
 }
 
+@Composable
+private fun StrategyInspectionSummary(
+    inspection: VelaNative.DpiStrategyInspection?,
+    finished: Boolean,
+) {
+    val palette = LocalVelaPalette.current
+    val statusText = when {
+        !finished -> stringResource(R.string.studio_inspection_pending)
+        inspection == null -> stringResource(R.string.studio_inspection_unavailable)
+        inspection.canApply -> stringResource(R.string.studio_valid_groups, inspection.groups)
+        else -> stringResource(R.string.studio_invalid_syntax, inspection.error.orEmpty())
+    }
+    val statusColor = when {
+        !finished -> palette.textMuted
+        inspection?.canApply == true -> palette.primary
+        else -> palette.danger
+    }
+    Text(statusText, color = statusColor, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+    if (inspection == null) return
+
+    if (inspection.accepted.isNotEmpty()) {
+        Text(stringResource(R.string.studio_inspection_accepted), color = palette.textPrimary, fontSize = 11.5.sp)
+        Text(
+            text = inspection.accepted.joinToString(" · "),
+            color = palette.textMuted,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+    if (inspection.inactive.isNotEmpty()) {
+        Text(stringResource(R.string.studio_inspection_inactive), color = palette.warning, fontSize = 11.5.sp)
+        Text(
+            text = inspection.inactive.distinct().joinToString(" · "),
+            color = palette.warning,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+    if (inspection.effective.any { values ->
+        values.any { it.startsWith("udp_fake_count = ") || it == "quic_rand = true" }
+    }) {
+        Text(stringResource(R.string.studio_udp_decoy_scope), color = palette.textMuted, fontSize = 11.sp)
+    }
+    if (inspection.httpReplacements.isNotEmpty()) {
+        Text(stringResource(R.string.studio_inspection_replacements), color = palette.warning, fontSize = 11.5.sp)
+        for (replacement in inspection.httpReplacements) {
+            Text(
+                stringResource(
+                    R.string.studio_inspection_replacement,
+                    replacement.group,
+                    replacement.option,
+                    replacement.removed.joinToString(", "),
+                ),
+                color = palette.warning,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+            )
+        }
+    }
+    if (inspection.effective.any { it.isNotEmpty() }) {
+        Text(stringResource(R.string.studio_inspection_effective), color = palette.textPrimary, fontSize = 11.5.sp)
+        inspection.effective.forEachIndexed { index, values ->
+            if (values.isEmpty()) return@forEachIndexed
+            if (inspection.effective.size > 1) {
+                Text(stringResource(R.string.studio_inspection_group, index + 1), color = palette.textMuted, fontSize = 11.sp)
+            }
+            Text(
+                text = values.joinToString("\n"),
+                color = palette.textMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+    }
+    if (inspection.warnings.isNotEmpty()) {
+        Text(stringResource(R.string.studio_inspection_warnings), color = palette.warning, fontSize = 11.5.sp)
+        for (warning in inspection.warnings) {
+            Text(warning, color = palette.warning, fontSize = 11.sp, lineHeight = 15.sp)
+        }
+    }
+}
+
 private fun categoryLabelRes(category: DpiSnippetCategory): Int = when (category) {
     DpiSnippetCategory.SPLIT -> R.string.studio_cat_split
     DpiSnippetCategory.FAKE -> R.string.studio_cat_fake
@@ -1363,27 +1506,28 @@ private fun categoryLabelRes(category: DpiSnippetCategory): Int = when (category
     DpiSnippetCategory.GROUPS_FILTERS -> R.string.studio_cat_groups
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DomainProbeProfileBar(
     profile: StrategyProbeProfile,
     customDomainsText: String,
     fieldColors: androidx.compose.material3.TextFieldColors,
     enabled: Boolean,
-    showCustomFallback: Boolean,
     onSelectProfile: (StrategyProbeProfile) -> Unit,
     onCustomDomainsChange: (String) -> Unit,
 ) {
     val palette = LocalVelaPalette.current
+    val showCustomFallback = remember(profile, customDomainsText) {
+        RemoteStrategyCatalog.usesCustomDomainFallback(profile, customDomainsText)
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             MirrlyOutlinePill(
                 label = stringResource(R.string.studio_profile_fast),
@@ -1398,6 +1542,12 @@ private fun DomainProbeProfileBar(
                 onClick = { onSelectProfile(StrategyProbeProfile.YOUTUBE) },
             )
             MirrlyOutlinePill(
+                label = stringResource(R.string.studio_profile_github),
+                active = profile == StrategyProbeProfile.GITHUB,
+                enabled = enabled,
+                onClick = { onSelectProfile(StrategyProbeProfile.GITHUB) },
+            )
+            MirrlyOutlinePill(
                 label = stringResource(R.string.studio_profile_full),
                 active = profile == StrategyProbeProfile.FULL,
                 enabled = enabled,
@@ -1408,6 +1558,14 @@ private fun DomainProbeProfileBar(
                 active = profile == StrategyProbeProfile.CUSTOM,
                 enabled = enabled,
                 onClick = { onSelectProfile(StrategyProbeProfile.CUSTOM) },
+            )
+        }
+        if (profile == StrategyProbeProfile.GITHUB) {
+            Text(
+                text = stringResource(R.string.studio_github_probe_hint),
+                color = palette.textMuted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
             )
         }
         AnimatedVisibility(visible = profile == StrategyProbeProfile.CUSTOM) {

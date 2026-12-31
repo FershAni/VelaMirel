@@ -201,6 +201,12 @@ pub fn is_russian_domestic_direct_domain(host: &str) -> bool {
     matches_domain_suffix(&h, RU_GLOBAL_DOMAINS)
 }
 
+/// This rule is only for an identified HTTPS stream. The address can also
+/// host t.me, so it must not turn into an IP-wide DNS split rule.
+pub fn is_telegram_web_https(host: &str, port: u16) -> bool {
+    port == 443 && host.strip_suffix('.').unwrap_or(host).eq_ignore_ascii_case("telegram.org")
+}
+
 /// Services routed through Selective WARP Split when hybrid mode is enabled (always below `AiSmartDns`).
 pub fn is_default_warp_split_domain(host: &str) -> bool {
     const WARP_SPLIT_SUFFIXES: &[&str] = &[
@@ -236,13 +242,23 @@ pub fn is_default_warp_split_domain(host: &str) -> bool {
     matches_domain_suffix(host, WARP_SPLIT_SUFFIXES)
 }
 
-/// Returns true if `ip` belongs to Rostelecom/RU GFE/GGC subnets (`142.251.148.0/20` / `148..=159`
-/// or `172.217.112.0/21`) that suffer silent post-ServerHello TSPU blackholes on TLS.
+/// Returns true if `ip` belongs to Rostelecom/RU GFE/GGC subnets (`142.251.140.0..159.255`
+/// or `172.217.112.0/21`) that suffer silent post-ServerHello TSPU blackholes or SYN timeouts.
 pub fn is_ru_throttled_google_gfe_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    (o[0] == 142 && o[1] == 251 && (148..=159).contains(&o[2]))
+    (o[0] == 142 && o[1] == 251 && (140..=159).contains(&o[2]))
         || (o[0] == 172 && o[1] == 217 && (112..=119).contains(&o[2]))
 }
+
+/// Verified European Google GFE `:443` emergency fallback VIPs (all Google-owned, none in RU GFE ranges).
+pub const CLEAN_EU_GOOGLE_GFE_FALLBACK_V4: &[Ipv4Addr] = &[
+    Ipv4Addr::new(64, 233, 162, 91),
+    Ipv4Addr::new(64, 233, 165, 91),
+    Ipv4Addr::new(173, 194, 73, 91),
+    Ipv4Addr::new(108, 177, 14, 91),
+    Ipv4Addr::new(74, 125, 131, 91),
+    Ipv4Addr::new(209, 85, 233, 91),
+];
 
 /// Returns true if `ip` belongs to Google ASN IPv4 blocks so Smart-DNS SNI-proxy verification
 /// distinguishes genuine proxy hosts from direct Google/YouTube servers.
@@ -351,6 +367,34 @@ mod tests {
         assert!(reorder_preferred_ipv4_in_place(&mut resp, ip2));
         assert_eq!(resp.len(), orig_len);
         assert_eq!(extract_ipv4_answers(&resp), vec![ip2, ip1]);
+    }
+
+    #[test]
+    fn telegram_web_hybrid_is_https_only_and_does_not_publish_the_shared_ip() {
+        let host = "telegram.org";
+        let ip = Ipv4Addr::new(149, 154, 167, 99);
+        let resolver = SmartDnsResolver::new(SmartDnsConfig {
+            warp_split_enabled: true,
+            ..SmartDnsConfig::default()
+        });
+        assert!(!resolver.should_route_host_via_warp_split(host));
+        let generation = resolver.tcp_split_generation("TELEGRAM.ORG.", ip, 443).unwrap();
+        assert!(!resolver.learn_warp_split_ip(host, ip, generation));
+        assert!(!resolver.warp_split_ips.contains(ip));
+        assert_eq!(resolver.tcp_split_generation(host, ip, 80), None);
+        assert_eq!(resolver.tcp_split_generation(host, Ipv4Addr::LOCALHOST, 443), None);
+        assert_eq!(resolver.tcp_split_generation(host, Ipv4Addr::new(10, 1, 0, 1), 443), None);
+        for other in ["t.me", "web.telegram.org", "telegram.org.example", "nottelegram.org"] {
+            assert_eq!(resolver.tcp_split_generation(other, ip, 443), None);
+        }
+        for enabled in [false, true] {
+            let blocked = SmartDnsResolver::new(SmartDnsConfig {
+                warp_split_enabled: enabled,
+                custom_bypass_domains: if enabled { vec![host.to_owned()] } else { vec![] },
+                ..SmartDnsConfig::default()
+            });
+            assert_eq!(blocked.tcp_split_generation(host, ip, 443), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,10 @@
+<resources>
+    <string name="open_source_licenses">Open source licenses</string>
+    <string name="licenses_title">Licenses and notices</string>
+    <string name="license_app">Vela Mirel · GNU GPL v3</string>
+    <string name="license_third_party">Third-party components</string>
+    <string name="license_xray">Xray</string>
+    <string name="license_zxing">ZXing Core</string>
+    <string name="license_loading">Opening document…</string>
+    <string name="license_read_error">Could not read this document. Go back and open it again.</string>
+</resources>

@@ -1,0 +1,8 @@
+<resources>
+    <string name="xr_doc_clash">Clash / Mihomo profiles</string>
+    <string name="xr_feed_limited">Links with device or installation limits · %1$d. Open in Happ or ask the provider for a compatible subscription.</string>
+    <string name="xr_feed_version">Unsupported Happ link versions · %1$d. Ask the provider for an HTTPS subscription.</string>
+    <string name="xr_feed_malformed">Invalid Happ links · %1$d. Copy the full link again.</string>
+    <string name="xr_feed_expired">The subscription has expired. Ask the provider to renew it.</string>
+    <string name="xr_feed_timed">This file has an expiration date. Use the HTTPS subscription so Vela can check its validity on refresh.</string>
+</resources>

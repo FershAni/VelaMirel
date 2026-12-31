@@ -1,0 +1,4 @@
+<resources>
+    <string name='xr_qr_image'>QR с изображения</string>
+    <string name='xr_qr_unavailable'>Не найден один поддерживаемый QR-код. Выберите PNG или JPEG с одним кодом подписки.</string>
+</resources>

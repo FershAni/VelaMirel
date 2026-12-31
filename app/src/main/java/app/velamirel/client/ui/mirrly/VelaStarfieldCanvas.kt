@@ -278,7 +278,7 @@ fun VelaStarfieldCanvas(
                 } else {
                     0.55f
                 }
-                val dotAlpha = (if (palette.isLight) 0.18f else 0.34f) * twinkle
+                val dotAlpha = (if (palette.isLight) 0.09f else 0.135f) * twinkle
 
                 drawCircle(
                     color = animDotTint.copy(alpha = dotAlpha),
@@ -321,7 +321,7 @@ fun VelaStarfieldCanvas(
 
             rotate(degrees = rollDeg, pivot = Offset(w * 0.5f, h * 0.74f)) {
                 drawLine(
-                    color = animWaveTint.copy(alpha = animHorizonAlpha),
+                    color = animWaveTint.copy(alpha = animHorizonAlpha * .55f),
                     start = Offset(waveStartX, skyBottomY + pitchPx),
                     end = Offset(waveEndX, skyBottomY + pitchPx),
                     strokeWidth = 1.dp.toPx(),
@@ -374,7 +374,7 @@ fun VelaStarfieldCanvas(
                     }
                     drawPath(
                         path = path,
-                        color = animWaveTint.copy(alpha = (animWaveAlpha * (1f - layer * 0.28f)).coerceAtLeast(0.05f)),
+                        color = animWaveTint.copy(alpha = (animWaveAlpha * .46f * (1f - layer * 0.28f)).coerceAtLeast(0.022f)),
                         style = Stroke(width = waveStrokes[layer].dp.toPx(), cap = StrokeCap.Round),
                         blendMode = blend,
                     )

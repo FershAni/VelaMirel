@@ -3,8 +3,8 @@ package app.velamirel.client.ui
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -28,48 +28,101 @@ import androidx.core.os.LocaleListCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import app.velamirel.client.BuildConfig
 import app.velamirel.client.R
 import app.velamirel.client.autopilot.VelaAutopilotController
+import app.velamirel.client.autopilot.releaseManualStrategy
+import app.velamirel.client.core.AutoSetupBackupSnapshot
+import app.velamirel.client.core.ProtocolHistory
+import app.velamirel.client.core.PersonalWarpStore
+import app.velamirel.client.core.SniStore
+import app.velamirel.client.core.PrimaryControl
+import app.velamirel.client.core.xrayControl
+import app.velamirel.client.core.rollbackServices
+import app.velamirel.client.core.startupActions
 import app.velamirel.client.core.NetworkModeProbe
 import app.velamirel.client.core.NetworkTestReport
 import app.velamirel.client.core.TunnelRoutingMode
+import app.velamirel.client.core.VelaAutoSetupEngine
 import app.velamirel.client.core.VelaNative
+import app.velamirel.xraylab.XrayEngine
 import app.velamirel.client.dpi.VelaDpiProxyController
+import app.velamirel.client.settings.BackupImportSummary
+import app.velamirel.client.settings.ConfirmedSiteRoutes
+import app.velamirel.client.settings.ParsedBackupConfig
 import app.velamirel.client.settings.VelaBackupManager
 import app.velamirel.client.settings.VelaSettingsStore
 import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.tg.VelaTelegramProxyController
+import app.velamirel.client.ui.screens.AwgConfigDraft
 import app.velamirel.client.ui.screens.VelaMirelRoot
+import app.velamirel.client.ui.screens.VpnEntryNotice
+import app.velamirel.client.ui.screens.updateIsDue
+import app.velamirel.client.vpn.TileLaunch
+import app.velamirel.client.update.AppUpdateState
+import app.velamirel.client.update.CacheMaintenance
+import app.velamirel.client.update.InstallLaunchOutcome
+import app.velamirel.client.update.VelaAppUpdater
 import app.velamirel.client.vpn.OemBackgroundHelper
+import app.velamirel.client.vpn.OemFamily
+import app.velamirel.client.vpn.BackgroundAccess
+import app.velamirel.client.vpn.VelaLifecycleLog
 import app.velamirel.client.vpn.VelaQuickTileService
 import app.velamirel.client.vpn.VelaVpnService
 import app.velamirel.client.warp.CustomAwgConfigParser
 import app.velamirel.client.warp.CustomAwgImportOutcome
 import app.velamirel.client.warp.VelaWarpController
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal fun hasCustomAwgProfileChange(
+    prev: VelaTuningSettings,
+    next: VelaTuningSettings,
+): Boolean = next.customAwgConfigEnabled != prev.customAwgConfigEnabled ||
+    (next.customAwgConfigEnabled && next.customAwgFallbackCfEndpoints != prev.customAwgFallbackCfEndpoints)
+
+// A rotation may keep the pending choice, but never serialize the backup into the activity bundle.
+internal class BackupReview : ViewModel() {
+    var pending by mutableStateOf<Pair<ParsedBackupConfig, BackupImportSummary>?>(null)
+}
+
 class MainActivity : AppCompatActivity() {
 
     private var backupNoticeState by mutableStateOf<String?>(null)
-    private var customAwgNoticeState by mutableStateOf<String?>(null)
-    private var customAwgNoticeIsErrorState by mutableStateOf(false)
+    private val backupReview by lazy { ViewModelProvider(this)[BackupReview::class.java] }
+    private val awgEditor by lazy { ViewModelProvider(this)[AwgConfigDraft::class.java] }
     private var pendingLogReport: String? = null
+    private var pendingHealthSummary: String? = null
     private var askedPostNotifications: Boolean = false
     private val batteryUnrestrictedState = MutableStateFlow(true)
+    private val backgroundAccessState = MutableStateFlow(BackgroundAccess())
+    private var pendingPermissionRefresh: Job? = null
+    private var batteryConfirmation: Job? = null
+    private var confirmedBattery = false
+    private var checkingInForeground = false
     private val batteryBannerDismissedState = MutableStateFlow(false)
     private val notificationsGrantedState = MutableStateFlow(true)
-    private val autostartConfirmedState = MutableStateFlow(false)
-    private val showPermissionsOnboardingState = MutableStateFlow(false)
-    private var pendingOemBgReturn: Boolean = false
-    private var pendingAutostartReturn: Boolean = false
+    private enum class StartupSheet { PERMISSIONS, WHATS_NEW }
+    private val startupSheetState = MutableStateFlow<StartupSheet?>(null)
+    private val autostartReviewedState = MutableStateFlow(false)
+    private val showUpdateSheetState = MutableStateFlow(false)
+    private var releaseBaseline = 0
+    private var inlineSetup by mutableStateOf(false)
+    private var entryNotice by mutableStateOf<VpnEntryNotice?>(null)
+    private var entryEvent by mutableStateOf(0)
+    private var consentPending = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -81,8 +134,12 @@ class MainActivity : AppCompatActivity() {
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        consentPending = false
         if (result.resultCode == RESULT_OK) {
-            startVelaVpnService()
+            startFromHome()
+        } else {
+            entryNotice = VpnEntryNotice.DENIED
+            entryEvent++
         }
     }
 
@@ -97,9 +154,8 @@ class MainActivity : AppCompatActivity() {
     private val importAwgConfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            importAwgConfFromUri(uri)
-        }
+        val attempt = awgEditor.pickerResult(uri != null)
+        if (uri != null && attempt != null) importAwgConfFromUri(uri, attempt)
     }
 
     private val exportBackupLauncher = registerForActivityResult(
@@ -120,48 +176,105 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Never share a pending payload or ActivityResult key with the full diagnostic log.
+    private val healthSummaryLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val summary = pendingHealthSummary
+        pendingHealthSummary = null
+        if (uri != null) {
+            if (!summary.isNullOrBlank()) exportLogToUri(uri, summary)
+            else Toast.makeText(this, R.string.diag_export_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingHealthSummary = savedInstanceState?.getString("pending_health_summary")
         enableEdgeToEdge()
         VelaNative.initLogFile(this)
+        XrayEngine.setDiagnosticSink { VelaNative.appendHostLog("xray", it) }
+        lifecycleScope.launch(Dispatchers.IO) { VelaLifecycleLog.recordPreviousExit(applicationContext) }
 
+        // Remember the install version independently from the release notes actually read.
+        val prefs = getSharedPreferences(VelaSettingsStore.PREFS_NAME, MODE_PRIVATE)
+        val baselineKey = "release_notes_install_version"
+        releaseBaseline = prefs.getInt(baselineKey, -1)
+        if (releaseBaseline < 0) {
+            releaseBaseline = if (VelaSettingsStore.getLastSeenVersionCode(this) > 0 ||
+                OemBackgroundHelper.isOnboardingCompleted(this)
+            ) 0 else BuildConfig.VERSION_CODE
+            prefs.edit().putInt(baselineKey, releaseBaseline).apply()
+        }
         val initialTuning = VelaSettingsStore.load(this)
         VelaDpiProxyController.loadSavedPreset(this)
         VelaWarpController.loadSavedState(this)
         VelaAutopilotController.loadSavedEnabled(this)
         VelaVpnService.refreshStrictPrivateDns(this)
         refreshPermissionStates()
-        showPermissionsOnboardingState.value = OemBackgroundHelper.shouldShowPermissionsOnboarding(
+        val showPermissions = OemBackgroundHelper.shouldShowPermissionsOnboarding(
             onboardingCompleted = OemBackgroundHelper.isOnboardingCompleted(this),
             notificationsGranted = notificationsGrantedState.value,
-            batteryUnrestricted = batteryUnrestrictedState.value || batteryBannerDismissedState.value,
-            autostartConfirmed = autostartConfirmedState.value,
+            batteryUnrestricted = batteryUnrestrictedState.value && !backgroundAccessState.value.confirmingBattery,
+            backgroundRestricted = backgroundAccessState.value.restricted == true,
+            needsAutostartReview = OemBackgroundHelper.currentProfile().aggressiveBgKiller &&
+                !autostartReviewedState.value,
         )
+        val restoredSheet = StartupSheet.entries.firstOrNull {
+            it.name == savedInstanceState?.getString("startup_sheet")
+        }
+        if (savedInstanceState == null) {
+            handleTileEntry(intent)
+        } else {
+            entryNotice = VpnEntryNotice.entries.firstOrNull { it.name == savedInstanceState.getString("vpn_entry") }
+            consentPending = savedInstanceState.getBoolean("vpn_consent_pending")
+            askedPostNotifications = savedInstanceState.getBoolean("notifications_asked")
+        }
+        val news = pendingWhatsNew(initialTuning.showWhatsNewOnUpdate)
+        inlineSetup = showPermissions
+        startupSheetState.value = when {
+            savedInstanceState != null -> restoredSheet
+            entryNotice != null -> null
+            news != null && showPermissions -> StartupSheet.PERMISSIONS
+            else -> news
+        }
 
         if (savedInstanceState == null) {
-            if (initialTuning.tgAutostart || VelaTelegramProxyController.wasDesiredRunning(this)) {
-                VelaTelegramProxyController.startIfNotRunning(this)
+            val startup = startupActions(
+                proxyMode = initialTuning.vpnMode == "proxy",
+                autoConnect = initialTuning.autoConnect,
+                vpnActive = VelaVpnService.isRunning.value || XrayEngine.state.value.xrayControl != null,
+                restoreSocks = VelaDpiProxyController.wasDesiredRunning(this),
+                restoreTelegram = initialTuning.tgAutostart || VelaTelegramProxyController.wasDesiredRunning(this),
+                syncTelegram = initialTuning.tgSyncWithVpn,
+            )
+            if (startup.startTelegram) {
+                VelaTelegramProxyController.startIfNotRunning(this, source = "app_start")
             }
-            if (VelaDpiProxyController.wasDesiredRunning(this) && !VelaVpnService.isRunning.value) {
-                VelaDpiProxyController.startIfNotRunning(this)
-            }
-            if (initialTuning.autoConnect && !VelaVpnService.isRunning.value) {
-                if (initialTuning.vpnMode == "proxy") {
-                    if (!VelaDpiProxyController.state.value.running) {
-                        VelaDpiProxyController.toggleStandalone(this)
-                    }
-                } else if (VpnService.prepare(this) == null) {
-                    startVelaVpnService()
+            if (startup.startSocks) VelaDpiProxyController.startIfNotRunning(this)
+            if (startup.startVpn && entryNotice == null && VpnService.prepare(this) == null) startVelaVpnService()
+        }
+        if (savedInstanceState == null && initialTuning.autoCheckUpdates) {
+            VelaAppUpdater.checkForUpdates(applicationContext, manual = false)
+        }
+        if (savedInstanceState == null) {
+            lifecycleScope.launch {
+                try {
+                    VelaAppUpdater.maintainFileCache(applicationContext, CacheMaintenance.REMOVE_EXPIRED)
+                } catch (_: IOException) {
+                    VelaNative.appendHostLog("cache", "update_part_cleanup result=io_error")
+                } catch (_: SecurityException) {
+                    VelaNative.appendHostLog("cache", "update_part_cleanup result=access_denied")
                 }
             }
-        }
-        if (!showPermissionsOnboardingState.value) {
-            ensureNotificationPermissionIfNeeded()
         }
 
         setContent {
             val tuning by VelaSettingsStore.state.collectAsStateWithLifecycle()
             val vpnActive by VelaVpnService.isRunning.collectAsStateWithLifecycle()
+            val labState = XrayEngine.state.collectAsStateWithLifecycle().value
+            val xrayHealth by XrayEngine.health.collectAsStateWithLifecycle()
+            val hybridActive by XrayEngine.hybridActive.collectAsStateWithLifecycle()
             val tunSnap by VelaVpnService.tunTelemetry.collectAsStateWithLifecycle()
             val warpState by VelaWarpController.state.collectAsStateWithLifecycle()
             val autopilotState by VelaAutopilotController.state.collectAsStateWithLifecycle()
@@ -169,10 +282,13 @@ class MainActivity : AppCompatActivity() {
             val tgState by VelaTelegramProxyController.state.collectAsStateWithLifecycle()
             val strictPrivateDnsHost by VelaVpnService.strictPrivateDnsHost.collectAsStateWithLifecycle()
             val batteryUnrestricted by batteryUnrestrictedState.collectAsStateWithLifecycle()
+            val backgroundAccess by backgroundAccessState.collectAsStateWithLifecycle()
             val batteryBannerDismissed by batteryBannerDismissedState.collectAsStateWithLifecycle()
             val notificationsGranted by notificationsGrantedState.collectAsStateWithLifecycle()
-            val autostartConfirmed by autostartConfirmedState.collectAsStateWithLifecycle()
-            val showPermissionsOnboarding by showPermissionsOnboardingState.collectAsStateWithLifecycle()
+            val startupSheet by startupSheetState.collectAsStateWithLifecycle()
+            val autostartReviewed by autostartReviewedState.collectAsStateWithLifecycle()
+            val updateState by VelaAppUpdater.state.collectAsStateWithLifecycle()
+            val showUpdateSheet by showUpdateSheetState.collectAsStateWithLifecycle()
 
             LaunchedEffect(tuning.surfaceTheme) {
                 syncSystemBars(tuning.surfaceTheme)
@@ -191,6 +307,9 @@ class MainActivity : AppCompatActivity() {
             VelaMirelRoot(
                 tuning = tuning,
                 vpnActive = vpnActive,
+                labState = labState,
+                xrayHealth = xrayHealth,
+                hybridActive = hybridActive,
                 tunSnap = tunSnap,
                 warpState = warpState,
                 autopilotState = autopilotState,
@@ -198,31 +317,57 @@ class MainActivity : AppCompatActivity() {
                 tgState = tgState,
                 strictPrivateDnsHost = strictPrivateDnsHost,
                 batteryUnrestricted = batteryUnrestricted,
+                backgroundAccess = backgroundAccess,
                 batteryBannerDismissed = batteryBannerDismissed,
                 notificationsGranted = notificationsGranted,
-                autostartConfirmed = autostartConfirmed,
-                showPermissionsOnboarding = showPermissionsOnboarding,
-                backupNotice = backupNoticeState,
-                customAwgNotice = customAwgNoticeState,
-                customAwgNoticeIsError = customAwgNoticeIsErrorState,
-                onPickCustomAwgFile = {
-                    importAwgConfLauncher.launch(arrayOf("*/*", "text/plain"))
+                showPermissionsOnboarding = startupSheet == StartupSheet.PERMISSIONS,
+                showBackgroundSetup = inlineSetup,
+                entryNotice = entryNotice,
+                entryEvent = entryEvent,
+                onDismissEntry = { entryNotice = null },
+                onRequestVpn = { requestAndStartVpn() },
+                onStopForSwitch = { xray ->
+                    if (xray) {
+                        if (XrayEngine.state.value.xrayControl != null) XrayEngine.stop()
+                    } else if (VelaVpnService.isRunning.value) stopVelaVpnService()
                 },
-                onImportCustomAwgText = { rawText ->
-                    applyCustomAwgImport(rawText, fileName = "")
+                autostartReviewed = autostartReviewed,
+                backupNotice = backupNoticeState,
+                backupReview = backupReview.pending?.second,
+                onResolveBackup = { throughWarp ->
+                    val pending = backupReview.pending
+                    backupReview.pending = null
+                    if (throughWarp != null && pending != null && !pending.second.needsAwgFile && pending.second.blockedBy == null) {
+                        val choice = ConfirmedSiteRoutes(pending.second.conflictingSites, throughWarp)
+                        applyBackup(choice) { pending.first }
+                    }
+                },
+                customAwgNotice = when (val result = awgEditor.outcome) {
+                    is CustomAwgImportOutcome.Success -> getString(R.string.custom_awg_import_ok, result.summary.endpoint)
+                    is CustomAwgImportOutcome.Error -> formatCustomAwgError(result.code)
+                    null -> if (awgEditor.deleted) getString(R.string.custom_awg_deleted) else null
+                },
+                customAwgNoticeIsError = awgEditor.outcome is CustomAwgImportOutcome.Error,
+                awgEditor = awgEditor,
+                onPickCustomAwgFile = {
+                    if (awgEditor.beginPicker()) {
+                        val opened = launchFilePicker { importAwgConfLauncher.launch(arrayOf("*/*", "text/plain")) }
+                        if (!opened) awgEditor.pickerResult(hasFile = false)
+                    }
+                },
+                onImportCustomAwgText = {
+                    awgEditor.beginTextImport()?.let { raw ->
+                        awgEditor.applyCustomAwgImport(applicationContext, raw, fileName = "")
+                    }
                 },
                 onDeleteCustomAwgConfig = {
-                    VelaWarpController.deleteCustomAwgConfig(this)
-                    customAwgNoticeState = getString(R.string.custom_awg_deleted)
-                    customAwgNoticeIsErrorState = false
-                },
-                onClearCustomAwgNotice = {
-                    customAwgNoticeState = null
-                    customAwgNoticeIsErrorState = false
+                    if (!awgEditor.busy) {
+                        VelaWarpController.deleteCustomAwgConfig(this)
+                        awgEditor.markDeleted()
+                    }
                 },
                 onCopyText = { label, text ->
-                    copyToClipboard(label, text)
-                    Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
+                    copyToClipboard(label, text, R.string.copied_to_clipboard)
                 },
                 onOpenPrivateDnsSettings = {
                     val opened = runCatching {
@@ -234,38 +379,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 },
                 onToggleVpn = {
-                    ensureNotificationPermissionIfNeeded()
-                    if (tuning.vpnMode == "proxy") {
-                        if (VelaVpnService.isRunning.value) {
-                            stopVelaVpnService()
-                        }
-                        VelaDpiProxyController.toggleStandalone(this)
-                    } else if (VelaVpnService.isRunning.value) {
-                        stopVelaVpnService()
-                    } else {
-                        requestAndStartVpn()
+                    // Keep a displayed stop action safe if the session has just finished.
+                    val control = labState.xrayControl ?: PrimaryControl.resolve(
+                        tuning.vpnMode, VelaVpnService.isRunning.value, VelaDpiProxyController.state.value.running,
+                        XrayEngine.state.value,
+                    )
+                    when (control) {
+                        PrimaryControl.XRAY_STARTING, PrimaryControl.XRAY_ON -> XrayEngine.stop()
+                        PrimaryControl.XRAY_STOPPING -> Unit
+                        PrimaryControl.VPN_ON -> stopVelaVpnService()
+                        PrimaryControl.VPN_OFF -> requestAndStartVpn()
+                        PrimaryControl.SOCKS_ON, PrimaryControl.SOCKS_OFF -> VelaDpiProxyController.toggleStandalone(this)
                     }
                 },
                 onSelectMode = { mode ->
-                    val cur = VelaSettingsStore.state.value
-                    val nextOp = when (mode) {
-                        TunnelRoutingMode.DPI_ONLY -> "dpi_only"
-                        TunnelRoutingMode.FULL_WARP_MASQUE, TunnelRoutingMode.FULL_WARP_AWG -> "warp_only"
-                        TunnelRoutingMode.HYBRID_WARP_SPLIT -> "auto_mixed"
-                    }
-                    val (vpnMobile, _) = VelaVpnService.currentNetworkContext()
-                    val isMobileNow = if (VelaVpnService.isRunning.value) vpnMobile else VelaDpiProxyController.isCellularActive(this)
-                    var updated = if (cur.engineOperatingMode != nextOp) cur.copy(engineOperatingMode = nextOp) else cur
-                    if (updated.modeSplitByNetwork) {
-                        updated = if (isMobileNow) {
-                            updated.copy(mobileRoutingMode = mode.key)
-                        } else {
-                            updated.copy(wifiRoutingMode = mode.key)
-                        }
-                    }
-                    if (updated != cur) {
-                        VelaSettingsStore.save(this, updated)
-                    }
                     VelaWarpController.setMode(this, mode)
                     VelaQuickTileService.requestSync(this)
                 },
@@ -276,12 +403,6 @@ class MainActivity : AppCompatActivity() {
                     VelaAutopilotController.dismissWarpRescue()
                 },
                 onSetAutopilotEnabled = { enabled ->
-                    if (enabled) {
-                        val cur = VelaSettingsStore.state.value
-                        if (cur.dpiManualStrategyActive) {
-                            VelaSettingsStore.save(this, cur.copy(dpiManualStrategyActive = false))
-                        }
-                    }
                     val vpnRunning = VelaVpnService.isRunning.value
                     val curMode = VelaWarpController.state.value.mode
                     val blockedByFullWarp = vpnRunning &&
@@ -289,6 +410,11 @@ class MainActivity : AppCompatActivity() {
                     val standaloneRunning = VelaDpiProxyController.state.value.running
                     val (vpnMobile, netKey) = VelaVpnService.currentNetworkContext()
                     val isMobile = if (vpnRunning) vpnMobile else VelaDpiProxyController.isCellularActive(this)
+                    if (enabled) {
+                        val current = VelaSettingsStore.state.value
+                        val automatic = current.releaseManualStrategy(isMobile)
+                        if (automatic != current) VelaSettingsStore.save(this, automatic)
+                    }
                     VelaAutopilotController.setEnabled(
                         context = this,
                         enabled = enabled,
@@ -299,23 +425,8 @@ class MainActivity : AppCompatActivity() {
                         preferredPreset = VelaDpiProxyController.state.value.preset,
                     )
                 },
-                onRescanAutopilot = {
-                    val vpnRunning = VelaVpnService.isRunning.value
-                    val curMode = VelaWarpController.state.value.mode
-                    if (vpnRunning &&
-                        (curMode == TunnelRoutingMode.FULL_WARP_MASQUE || curMode == TunnelRoutingMode.FULL_WARP_AWG)
-                    ) {
-                        return@VelaMirelRoot
-                    }
-                    val (vpnMobile, netKey) = VelaVpnService.currentNetworkContext()
-                    val isMobile = if (vpnRunning) vpnMobile else VelaDpiProxyController.isCellularActive(this)
-                    VelaAutopilotController.rescanNow(
-                        context = this,
-                        isMobile = isMobile,
-                        netKey = if (vpnRunning) netKey else if (isMobile) "standalone_cell" else "standalone_wifi",
-                        preferredPreset = VelaDpiProxyController.state.value.preset,
-                        useTunCounters = vpnRunning,
-                    )
+                onRescanAutopilot = { switchToAutomatic, expectedMobile ->
+                    VelaAutopilotController.rescanNow(this, switchToAutomatic, expectedMobile)
                 },
                 onClearAutopilotCache = {
                     VelaAutopilotController.clearTripletCache(this)
@@ -324,44 +435,31 @@ class MainActivity : AppCompatActivity() {
                     VelaDpiProxyController.setPreset(this, preset)
                 },
                 onToggleTg = {
-                    ensureNotificationPermissionIfNeeded()
                     VelaTelegramProxyController.toggle(this)
                 },
                 onConnectTgDirect = {
-                    val link = VelaTelegramProxyController.buildTgProxyDeepLink()
-                    if (link == null) {
-                        Toast.makeText(this, R.string.tg_not_running_short, Toast.LENGTH_SHORT).show()
-                    } else {
-                        val opened = runCatching {
-                            startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                            )
-                            true
-                        }.getOrDefault(false)
-                        if (!opened) {
-                            copyToClipboard("VelaMirel Telegram Proxy", link)
-                            Toast.makeText(this, R.string.tg_link_copied, Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    openTelegramProxyLink()
+                },
+                onAddTgPort = { port ->
+                    openTelegramProxyLink(port)
                 },
                 onCopyTgLink = {
                     val link = VelaTelegramProxyController.buildTgProxyDeepLink()
                     if (link == null) {
                         Toast.makeText(this, R.string.tg_not_running_short, Toast.LENGTH_SHORT).show()
                     } else {
-                        copyToClipboard("VelaMirel Telegram Proxy", link)
-                        Toast.makeText(this, R.string.tg_link_copied, Toast.LENGTH_SHORT).show()
+                        copyToClipboard("VelaMirel Telegram Proxy", link, R.string.tg_link_copied, sensitive = true)
                     }
                 },
                 onToggleSocks5 = {
-                    ensureNotificationPermissionIfNeeded()
-                    VelaDpiProxyController.toggleStandalone(this)
+                    if (XrayEngine.state.value.xrayControl == null || VelaDpiProxyController.state.value.running) {
+                        VelaDpiProxyController.toggleStandalone(this)
+                    }
                 },
                 onSaveTuning = { next ->
                     val prev = VelaSettingsStore.state.value
                     val saved = VelaSettingsStore.save(this, next)
+                    if (prev.vpnMode != saved.vpnMode) VelaQuickTileService.requestSync(this)
                     val vpnRunningNow = VelaVpnService.isRunning.value
                     val (vpnMobileNow, netKeyNow) = VelaVpnService.currentNetworkContext()
                     val isMobileNow = if (vpnRunningNow) vpnMobileNow else VelaDpiProxyController.isCellularActive(this)
@@ -385,8 +483,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    val modeChanged = saved.engineOperatingMode != prev.engineOperatingMode
-                    if (modeChanged) {
+                    val routingModeUnchanged = if (saved.engineOperatingMode != prev.engineOperatingMode) {
                         val mappedMode = when (saved.engineOperatingMode) {
                             "dpi_only" -> TunnelRoutingMode.DPI_ONLY
                             "warp_only" -> TunnelRoutingMode.FULL_WARP_MASQUE
@@ -395,11 +492,23 @@ class MainActivity : AppCompatActivity() {
                         val alreadyInTargetMode = VelaWarpController.state.value.mode == mappedMode
                         VelaWarpController.setMode(this, mappedMode)
                         VelaQuickTileService.requestSync(this)
-                        if (alreadyInTargetMode && hasVpnRelevantDiff(prev, saved)) {
-                            VelaVpnService.onLiveTuningChanged(this)
+                        alreadyInTargetMode
+                    } else {
+                        true
+                    }
+                    if (routingModeUnchanged) {
+                        val addressOrTransport = prev.masqueEndpoint != saved.masqueEndpoint ||
+                            prev.masqueTransport != saved.masqueTransport
+                        val sni = prev.masqueSni != saved.masqueSni
+                        val awg = hasCustomAwgProfileChange(prev, saved) ||
+                            (!saved.customAwgConfigEnabled && hasBuiltinAwgChange(prev, saved))
+                        when {
+                            hasSharedVpnChange(prev, saved) || (awg && (sni || addressOrTransport)) ->
+                                VelaVpnService.onLiveTuningChanged(this)
+                            addressOrTransport -> VelaVpnService.onLiveTuningChanged(this, masqueProfileOnly = true)
+                            sni -> VelaVpnService.onLiveTuningChanged(this, masqueSniOnly = true)
+                            awg -> VelaVpnService.onLiveTuningChanged(this, awgProfileOnly = true)
                         }
-                    } else if (hasVpnRelevantDiff(prev, saved)) {
-                        VelaVpnService.onLiveTuningChanged(this)
                     }
                     if (hasDpiRelevantDiff(prev, saved)) {
                         VelaDpiProxyController.onLiveTuningChanged(this)
@@ -417,44 +526,73 @@ class MainActivity : AppCompatActivity() {
                     VelaTelegramProxyController.rotateSecret(this)
                 },
                 onResetWarpOverrides = {
-                    val cur = VelaSettingsStore.load(this)
-                    VelaSettingsStore.save(
-                        this,
-                        cur.copy(
-                            warpEndpointPreset = "auto",
-                            customWarpEndpoint = "",
-                            masqueSni = "",
-                            awgJunkPreset = "auto",
-                            awgI1Preset = "auto",
-                            warpDnsPreset = "auto",
-                            customAwgConfigEnabled = false,
-                            customAwgFallbackCfEndpoints = true,
-                        ),
-                    )
-                    VelaVpnService.onLiveTuningChanged(this)
+                    lifecycleScope.launch {
+                        if (!withContext(Dispatchers.IO) {
+                            val app = applicationContext
+                            val old = SniStore.readOrNull(app) ?: return@withContext false
+                            val reset = old.copy(wifi = "", mobile = "")
+                            if (old != reset && !SniStore.save(app, old, reset)) return@withContext false
+                            if (PersonalWarpStore.clear(app)) return@withContext true
+                            // Do not discard personal AWG preferences on a failed SNI write.
+                            // Restore SNI only if nothing else changed in the meantime.
+                            if (old != reset && !SniStore.save(app, reset, old)) {
+                                ProtocolHistory.invalidatePlans()
+                                VelaVpnService.onLiveTuningChanged(app, masqueSniOnly = true)
+                            }
+                            false
+                        }) {
+                            Toast.makeText(this@MainActivity, R.string.personal_warp_error, Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        ProtocolHistory.invalidatePlans()
+                        val cur = VelaSettingsStore.load(this@MainActivity)
+                        VelaSettingsStore.save(
+                            this@MainActivity,
+                            cur.copy(
+                                warpEndpointPreset = "auto",
+                                masqueEndpoint = "",
+                                telegramWebViaAwg = false,
+                                masqueSni = "",
+                                awgJunkPreset = "auto",
+                                awgI1Preset = "auto",
+                                warpDnsPreset = "auto",
+                                customAwgConfigEnabled = false,
+                                customAwgFallbackCfEndpoints = true,
+                            ),
+                        )
+                        VelaVpnService.onLiveTuningChanged(this@MainActivity)
+                    }
                 },
                 onOpenBatterySettings = {
-                    pendingOemBgReturn = true
                     OemBackgroundHelper.requestIgnoreBatteryOptimizations(this)
                 },
                 onOpenOemBackgroundSettings = {
-                    pendingOemBgReturn = true
                     OemBackgroundHelper.openOemBackgroundSettings(this)
                 },
                 onRequestNotifications = {
                     requestNotificationsFromOnboarding()
                 },
                 onOpenAutostartSettings = {
-                    pendingAutostartReturn = true
                     OemBackgroundHelper.openOemAutostartSettings(this)
                 },
+                onSetAutostartReviewed = { reviewed ->
+                    OemBackgroundHelper.setAutostartReviewed(this, reviewed)
+                    autostartReviewedState.value = reviewed
+                },
+                onSetBatteryReviewed = { reviewed ->
+                    OemBackgroundHelper.setBatteryReviewed(this, reviewed)
+                    backgroundAccessState.value = backgroundAccessState.value.copy(batteryReviewed = reviewed)
+                },
                 onDismissPermissionsOnboarding = {
-                    OemBackgroundHelper.markOnboardingCompleted(this)
-                    showPermissionsOnboardingState.value = false
+                    if (startupSheetState.value == StartupSheet.PERMISSIONS) {
+                        OemBackgroundHelper.markOnboardingCompleted(this)
+                        inlineSetup = false
+                        startupSheetState.value = pendingWhatsNew(VelaSettingsStore.state.value.showWhatsNewOnUpdate)
+                    }
                 },
                 onOpenPermissionsWizard = {
                     refreshPermissionStates()
-                    showPermissionsOnboardingState.value = true
+                    startupSheetState.value = StartupSheet.PERMISSIONS
                 },
                 onDismissBatteryBanner = {
                     OemBackgroundHelper.acknowledgeBatteryBanner(this)
@@ -479,8 +617,7 @@ class MainActivity : AppCompatActivity() {
                         true
                     }.getOrDefault(false)
                     if (!opened) {
-                        copyToClipboard(label, url)
-                        Toast.makeText(this, R.string.link_copied_fallback, Toast.LENGTH_SHORT).show()
+                        copyToClipboard(label, url, R.string.link_copied_fallback)
                     }
                 },
                 onSelectTheme = { theme ->
@@ -506,19 +643,33 @@ class MainActivity : AppCompatActivity() {
                     }
                 },
                 onImportBackup = {
-                    importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    launchFilePicker { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
                 },
                 onExportBackup = {
-                    exportBackupLauncher.launch("velamirel-backup-${BuildConfig.VERSION_NAME}.json")
+                    launchFilePicker { exportBackupLauncher.launch("velamirel-backup-${BuildConfig.VERSION_NAME}.json") }
                 },
-                onSaveLogFile = { reportText ->
+                onSaveHealthReport = { summary ->
+                    if (pendingHealthSummary == null && pendingLogReport == null) {
+                        pendingHealthSummary = summary
+                        if (!launchFilePicker { healthSummaryLauncher.launch("vela-network.txt") }) {
+                            pendingHealthSummary = null
+                        }
+                    } else Toast.makeText(this, R.string.diag_export_failed, Toast.LENGTH_SHORT).show()
+                },
+                onSaveLogFile = save@{ reportText ->
+                    if (pendingHealthSummary != null || pendingLogReport != null) {
+                        Toast.makeText(this, R.string.diag_export_failed, Toast.LENGTH_SHORT).show()
+                        return@save
+                    }
                     pendingLogReport = reportText
                     val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                    exportLogLauncher.launch("velamirel_$stamp.log.txt")
+                    if (!launchFilePicker { exportLogLauncher.launch("velamirel_$stamp.log.txt") }) {
+                        pendingLogReport = null
+                    }
                 },
                 onClearLogs = {
-                    VelaNative.clearLogs()
-                    Toast.makeText(this, R.string.log_cleared_ok, Toast.LENGTH_SHORT).show()
+                    val cleared = withContext(Dispatchers.IO) { VelaNative.clearLogs() }
+                    Toast.makeText(this, if (cleared) R.string.log_cleared_ok else R.string.log_clear_failed, Toast.LENGTH_SHORT).show()
                 },
                 onTestCustomStrategy = { args, timeoutMs, domains ->
                     val vpnRunning = VelaVpnService.isRunning.value
@@ -536,14 +687,230 @@ class MainActivity : AppCompatActivity() {
                 onRunNetworkTest = {
                     NetworkModeProbe.runParallelTest(this, VelaSettingsStore.state.value)
                 },
+                onRunAutoSetupProbe = {
+                    val restricted = OemBackgroundHelper.readChecks(this).battery == false &&
+                        !(OemBackgroundHelper.isBannerAcknowledged(this) && OemBackgroundHelper.currentProfile().aggressiveBgKiller)
+                    VelaAutoSetupEngine.runProbe(
+                        context = this,
+                        tuning = VelaSettingsStore.state.value,
+                        strictPrivateDnsHost = VelaVpnService.strictPrivateDnsHost.value,
+                        batteryRestricted = restricted,
+                    )
+                },
+                onApplyAutoSetup = applyPlan@{ plan, startTgProxy ->
+                    if (XrayEngine.state.value.xrayControl != null) return@applyPlan null
+                    val prevTuning = VelaSettingsStore.state.value
+                    val prevMode = VelaWarpController.state.value.mode
+                    val prevApEnabled = VelaAutopilotController.state.value.enabled
+                    val prevTgRunning = VelaTelegramProxyController.state.value.running
+                    val vpnRunningNow = VelaVpnService.isRunning.value
+                    val snapshot = AutoSetupBackupSnapshot(
+                        previousTuning = prevTuning,
+                        previousMode = prevMode,
+                        previousAutopilotEnabled = prevApEnabled,
+                        previousTgRunning = prevTgRunning,
+                        previousVpnRunning = vpnRunningNow,
+                        previousVpnRequested = VelaVpnService.wasDesiredRunning(this),
+                        startedTgProxy = !prevTgRunning && (startTgProxy || (!vpnRunningNow && prevTuning.tgSyncWithVpn)),
+                    )
+                    val targetMode = plan.recommendedMode ?: return@applyPlan null
+                    val nextTuning = VelaAutoSetupEngine.buildAppliedTuning(prevTuning, prevMode, plan)
+                    VelaAutoSetupEngine.requireCurrent(plan, NetworkModeProbe.physical(this)?.second)
+                    val accepted = VelaAutoSetupEngine.saveAndRequestVpn(
+                        previous = snapshot,
+                        next = nextTuning,
+                        mode = targetMode,
+                        persist = { tuning, mode ->
+                            VelaSettingsStore.save(this, tuning)
+                            VelaWarpController.syncSavedModeOnly(this, mode)
+                        },
+                        requestStart = { startVelaVpnService(notifyFailure = false) },
+                    )
+                    if (!accepted) {
+                        VelaQuickTileService.requestSync(this)
+                        VelaNative.appendHostLog("auto_setup", "stage=apply result=start_rejected restored=true")
+                        return@applyPlan null
+                    }
+                    val (_, netKeyNow) = VelaVpnService.currentNetworkContext()
+                    val apBlocked = targetMode == TunnelRoutingMode.FULL_WARP_MASQUE ||
+                        targetMode == TunnelRoutingMode.FULL_WARP_AWG
+                    if (plan.enableAutopilot && !plan.keepManualDpi && !apBlocked) {
+                        VelaAutopilotController.setEnabled(
+                            context = this,
+                            enabled = true,
+                            vpnRunning = vpnRunningNow,
+                            standaloneRunning = VelaDpiProxyController.state.value.running,
+                            isMobile = plan.isMobile,
+                            netKey = if (vpnRunningNow) netKeyNow else if (plan.isMobile) "standalone_cell" else "standalone_wifi",
+                            preferredPreset = VelaDpiProxyController.state.value.preset,
+                        )
+                    }
+                    if (vpnRunningNow) VelaVpnService.onLiveTuningChanged(this)
+                    if (hasDpiRelevantDiff(prevTuning, nextTuning)) {
+                        VelaDpiProxyController.onLiveTuningChanged(this)
+                    }
+                    val usesInVpnMirrly = vpnRunningNow &&
+                        targetMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
+                        targetMode != TunnelRoutingMode.FULL_WARP_AWG
+                    if (startTgProxy && (vpnRunningNow || !prevTuning.tgSyncWithVpn)) {
+                        if (prevTgRunning) {
+                            if (hasTgRelevantDiff(prevTuning, nextTuning) && !usesInVpnMirrly) {
+                                VelaTelegramProxyController.onLiveTuningChanged(this)
+                            }
+                        } else {
+                            VelaTelegramProxyController.startIfNotRunning(this)
+                        }
+                    } else if (hasTgRelevantDiff(prevTuning, nextTuning) && !usesInVpnMirrly) {
+                        VelaTelegramProxyController.onLiveTuningChanged(this)
+                    }
+                    VelaQuickTileService.requestSync(this)
+                    VelaNative.appendHostLog(
+                        "auto_setup",
+                        "applied mode=${targetMode.key} tx=${nextTuning.masqueTransport} net=${if (plan.isMobile) "mobile" else "wifi"} tgProxy=${snapshot.startedTgProxy}",
+                    )
+                    snapshot
+                },
+                onRollbackAutoSetup = { snapshot ->
+                    val curTuning = VelaSettingsStore.state.value
+                    // Auto setup does not own manual addresses, profile overrides or SNI.
+                    VelaSettingsStore.save(
+                        this,
+                        snapshot.previousTuning.copy(
+                            masqueSni = curTuning.masqueSni,
+                            masqueEndpoint = curTuning.masqueEndpoint,
+                            telegramWebViaAwg = curTuning.telegramWebViaAwg,
+                            warpEndpointPreset = curTuning.warpEndpointPreset,
+                            customWarpEndpoint = curTuning.customWarpEndpoint,
+                            awgJunkPreset = curTuning.awgJunkPreset,
+                            awgI1Preset = curTuning.awgI1Preset,
+                            customAwgConfigEnabled = curTuning.customAwgConfigEnabled,
+                            customAwgFallbackCfEndpoints = curTuning.customAwgFallbackCfEndpoints,
+                        ),
+                    )
+                    val vpnRunningNow = VelaVpnService.isRunning.value
+                    val rollback = rollbackServices(snapshot, vpnRunningNow || VelaVpnService.wasDesiredRunning(this))
+                    val physical = NetworkModeProbe.physical(this)?.second
+                    val isMobileNow = physical?.transport == app.velamirel.client.core.ProbeTransport.MOBILE
+                    val restoredMode = if (physical == null) snapshot.previousMode else VelaWarpController.resolveModeForNetwork(
+                        snapshot.previousTuning, isMobileNow, snapshot.previousMode,
+                    )
+                    VelaWarpController.syncSavedModeOnly(this, restoredMode)
+                    val (_, netKeyNow) = VelaVpnService.currentNetworkContext()
+                    val apBlocked = restoredMode == TunnelRoutingMode.FULL_WARP_MASQUE ||
+                        restoredMode == TunnelRoutingMode.FULL_WARP_AWG
+                    VelaAutopilotController.setEnabled(
+                        context = this,
+                        enabled = snapshot.previousAutopilotEnabled,
+                        vpnRunning = vpnRunningNow && !rollback.stopVpn && !apBlocked,
+                        standaloneRunning = VelaDpiProxyController.state.value.running,
+                        isMobile = isMobileNow,
+                        netKey = if (vpnRunningNow) netKeyNow else if (isMobileNow) "standalone_cell" else "standalone_wifi",
+                        preferredPreset = VelaDpiProxyController.state.value.preset,
+                    )
+                    if (rollback.stopVpn) {
+                        stopVelaVpnService(keepTelegram = !rollback.stopTelegram)
+                    } else if (vpnRunningNow) {
+                        VelaVpnService.onLiveRoutingModeChanged(this, restoredMode, forceRestart = true)
+                    }
+                    if (hasDpiRelevantDiff(curTuning, snapshot.previousTuning)) {
+                        VelaDpiProxyController.onLiveTuningChanged(this)
+                    }
+                    if (rollback.stopTelegram) {
+                        VelaTelegramProxyController.stopIfRunning(this)
+                    } else if (hasTgRelevantDiff(curTuning, snapshot.previousTuning)) {
+                        VelaTelegramProxyController.onLiveTuningChanged(this)
+                    }
+                    VelaQuickTileService.requestSync(this)
+                    VelaNative.appendHostLog("auto_setup", "rolled back mode=${restoredMode.key} stopVpn=${rollback.stopVpn} stopTg=${rollback.stopTelegram}")
+                    Toast.makeText(this, R.string.auto_setup_rolled_back_toast, Toast.LENGTH_SHORT).show()
+                },
+                updateState = updateState,
+                showWhatsNewSheet = startupSheet == StartupSheet.WHATS_NEW,
+                showUpdateSheet = showUpdateSheet,
+                onDismissWhatsNew = {
+                    if (startupSheetState.value == StartupSheet.WHATS_NEW) {
+                        VelaSettingsStore.markWhatsNewSeen(this, BuildConfig.VERSION_CODE)
+                        startupSheetState.value = null
+                    }
+                },
+                onOpenWhatsNew = {
+                    startupSheetState.value = StartupSheet.WHATS_NEW
+                },
+                onCheckUpdates = {
+                    showUpdateSheetState.value = true
+                    VelaAppUpdater.checkForUpdates(applicationContext, manual = true)
+                },
+                onOpenUpdateSheet = {
+                    showUpdateSheetState.value = true
+                },
+                onDismissUpdateSheet = {
+                    showUpdateSheetState.value = false
+                },
+                onDismissUpdateBanner = {
+                    VelaAppUpdater.dismissBanner()
+                },
+                onDownloadUpdate = { info ->
+                    VelaAppUpdater.downloadAndVerify(applicationContext, info)
+                },
+                onInstallUpdate = { apkFile ->
+                    when (VelaAppUpdater.launchApkInstall(this, apkFile)) {
+                        InstallLaunchOutcome.LAUNCHED -> Unit
+                        InstallLaunchOutcome.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
+                            Toast.makeText(this, R.string.update_install_perm_toast, Toast.LENGTH_LONG).show()
+                        InstallLaunchOutcome.FILE_MISSING ->
+                            Toast.makeText(this, R.string.update_err_download, Toast.LENGTH_LONG).show()
+                    }
+                },
             )
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTileEntry(intent)
+    }
+
+    private fun handleTileEntry(intent: Intent) {
+        entryNotice = when (intent.action) {
+            TileLaunch.NEED_PERMISSION -> VpnEntryNotice.NEED_PERMISSION
+            TileLaunch.START_FAILED -> VpnEntryNotice.FAILED
+            else -> return
+        }
+        entryEvent++
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pending_health_summary", pendingHealthSummary)
+        outState.putString("startup_sheet", startupSheetState.value?.name)
+        outState.putString("vpn_entry", entryNotice?.name)
+        outState.putBoolean("vpn_consent_pending", consentPending)
+        outState.putBoolean("notifications_asked", askedPostNotifications)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onResume() {
         super.onResume()
+        checkingInForeground = true
         VelaVpnService.refreshStrictPrivateDns(this)
         refreshPermissionStates()
+        // Settings can finish before the system service publishes the new state.
+        if (startupSheetState.value == StartupSheet.PERMISSIONS) {
+            pendingPermissionRefresh = lifecycleScope.launch {
+                delay(900)
+                if (startupSheetState.value == StartupSheet.PERMISSIONS) refreshPermissionStates()
+            }
+        }
+    }
+
+    override fun onPause() {
+        checkingInForeground = false
+        batteryConfirmation?.cancel()
+        batteryConfirmation = null
+        confirmedBattery = false
+        pendingPermissionRefresh?.cancel()
+        pendingPermissionRefresh = null
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -554,40 +921,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshPermissionStates() {
-        val notifGranted = OemBackgroundHelper.isNotificationPermissionGranted(this)
-        val unrestricted = OemBackgroundHelper.isIgnoringBatteryOptimizations(this)
-        if (pendingAutostartReturn) {
-            pendingAutostartReturn = false
-            OemBackgroundHelper.markAutostartConfirmed(this)
+        val sample = OemBackgroundHelper.readChecks(this)
+        if (sample.battery != true) {
+            batteryConfirmation?.cancel()
+            batteryConfirmation = null
+            confirmedBattery = false
         }
-        if (unrestricted) {
-            pendingOemBgReturn = false
-        } else if (pendingOemBgReturn) {
-            pendingOemBgReturn = false
-            if (OemBackgroundHelper.currentProfile().aggressiveBgKiller) {
-                OemBackgroundHelper.acknowledgeBatteryBanner(this)
+        val checks = sample.duringConfirmation(
+            hyperOs = OemBackgroundHelper.currentProfile().family == OemFamily.XIAOMI_HYPEROS,
+            confirmed = confirmedBattery,
+        )
+        if (checks.confirmingBattery && checkingInForeground && batteryConfirmation == null) {
+            batteryConfirmation = lifecycleScope.launch {
+                delay(15_000)
+                batteryConfirmation = null
+                confirmedBattery = true
+                refreshPermissionStates()
             }
         }
-        val bannerAck = OemBackgroundHelper.isBannerAcknowledged(this)
-        val autostartConfirmed = OemBackgroundHelper.isAutostartConfirmed(this)
-        notificationsGrantedState.value = notifGranted
-        batteryUnrestrictedState.value = unrestricted
-        batteryBannerDismissedState.value = bannerAck
-        autostartConfirmedState.value = autostartConfirmed
-        if (notifGranted && (unrestricted || bannerAck) && autostartConfirmed &&
-            !OemBackgroundHelper.isOnboardingCompleted(this)
-        ) {
-            OemBackgroundHelper.markOnboardingCompleted(this)
-            OemBackgroundHelper.acknowledgeBatteryBanner(this)
-            batteryBannerDismissedState.value = true
-        }
+        notificationsGrantedState.value = checks.notifications == true
+        batteryUnrestrictedState.value = checks.battery == true
+        backgroundAccessState.value = OemBackgroundHelper.recordChecks(this, checks)
+        autostartReviewedState.value = OemBackgroundHelper.isAutostartReviewed(this)
+        batteryBannerDismissedState.value = OemBackgroundHelper.isBannerAcknowledged(this)
     }
 
     private fun requestNotificationsFromOnboarding() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            OemBackgroundHelper.isNotificationPermissionGranted(this)
-        ) {
-            refreshPermissionStates()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || OemBackgroundHelper.notificationRuntimeGranted(this)) {
+            OemBackgroundHelper.openNotificationSettings(this)
             return
         }
         if (!askedPostNotifications ||
@@ -601,7 +962,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hasVpnRelevantDiff(prev: VelaTuningSettings, next: VelaTuningSettings): Boolean =
+    private fun hasBuiltinAwgChange(prev: VelaTuningSettings, next: VelaTuningSettings): Boolean =
+        next.warpEndpointPreset != prev.warpEndpointPreset ||
+            next.awgJunkPreset != prev.awgJunkPreset ||
+            next.awgI1Preset != prev.awgI1Preset ||
+            (next.warpEndpointPreset == "custom" && next.customWarpEndpoint != prev.customWarpEndpoint)
+
+    private fun hasSharedVpnChange(prev: VelaTuningSettings, next: VelaTuningSettings): Boolean =
         next.lanProxyEnabled != prev.lanProxyEnabled ||
             next.ipStackMode != prev.ipStackMode ||
             next.hostAutolearnEnabled != prev.hostAutolearnEnabled ||
@@ -630,19 +997,14 @@ class MainActivity : AppCompatActivity() {
             next.autopilotWarpFallback != prev.autopilotWarpFallback ||
             next.targetWarpSplitEnabled != prev.targetWarpSplitEnabled ||
             next.hybridYoutubeAlwaysWarp != prev.hybridYoutubeAlwaysWarp ||
-            next.masqueTransport != prev.masqueTransport ||
-            next.masqueSni != prev.masqueSni ||
+            next.telegramWebViaAwg != prev.telegramWebViaAwg ||
             next.warpIpv4Only != prev.warpIpv4Only ||
-            next.warpEndpointPreset != prev.warpEndpointPreset ||
-            next.awgJunkPreset != prev.awgJunkPreset ||
-            next.awgI1Preset != prev.awgI1Preset ||
             next.warpDnsPreset != prev.warpDnsPreset ||
             next.customSplitDomains != prev.customSplitDomains ||
             next.customBypassDomains != prev.customBypassDomains ||
             next.modeSplitByNetwork != prev.modeSplitByNetwork ||
             next.wifiRoutingMode != prev.wifiRoutingMode ||
             next.mobileRoutingMode != prev.mobileRoutingMode ||
-            next.customWarpEndpoint != prev.customWarpEndpoint ||
             next.telegramSmartRouting != prev.telegramSmartRouting ||
             next.tgCfEnabled != prev.tgCfEnabled ||
             next.tgPoolSize != prev.tgPoolSize ||
@@ -696,36 +1058,58 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestAndStartVpn() {
-        val prep = runCatching { VpnService.prepare(this) }.getOrElse { err ->
-            Toast.makeText(this, err.message ?: getString(R.string.err_engine_start), Toast.LENGTH_SHORT).show()
+        if (consentPending || VelaVpnService.isRunning.value || XrayEngine.state.value.xrayControl != null) return
+        entryNotice = null
+        val prep = runCatching { VpnService.prepare(this) }.getOrElse {
+            entryNotice = VpnEntryNotice.FAILED
             return
         }
         if (prep != null) {
-            runCatching { vpnPermissionLauncher.launch(prep) }.onFailure { err ->
-                Toast.makeText(this, err.message ?: getString(R.string.err_engine_start), Toast.LENGTH_SHORT).show()
+            consentPending = true
+            runCatching { vpnPermissionLauncher.launch(prep) }.onFailure {
+                consentPending = false
+                entryNotice = VpnEntryNotice.FAILED
             }
         } else {
-            startVelaVpnService()
+            startFromHome()
         }
     }
 
-    private fun startVelaVpnService() {
+    private fun startFromHome() {
+        entryNotice = if (startVelaVpnService()) null else VpnEntryNotice.FAILED
+    }
+
+    private fun startVelaVpnService(notifyFailure: Boolean = true): Boolean {
+        if (XrayEngine.state.value.xrayControl != null) {
+            if (notifyFailure) Toast.makeText(this, R.string.home_xray_stop_first, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val previouslyRequested = VelaVpnService.wasDesiredRunning(this)
+        VelaVpnService.setDesiredRunning(this, true)
         val intent = Intent(this, VelaVpnService::class.java).setAction(VelaVpnService.ACTION_START)
-        runCatching { ContextCompat.startForegroundService(this, intent) }.onFailure { err ->
-            Toast.makeText(this, err.message ?: getString(R.string.err_engine_start), Toast.LENGTH_SHORT).show()
+        return try {
+            checkNotNull(ContextCompat.startForegroundService(this, intent))
+            true
+        } catch (failure: RuntimeException) {
+            VelaVpnService.setDesiredRunning(this, previouslyRequested)
+            VelaNative.appendHostLog("vpn", "start_rejected reason=${failure.javaClass.simpleName}")
+            if (notifyFailure) Toast.makeText(this, R.string.err_engine_start, Toast.LENGTH_SHORT).show()
+            false
         }
     }
 
-    private fun stopVelaVpnService() {
+    private fun stopVelaVpnService(keepTelegram: Boolean = false) {
         val intent = Intent(this, VelaVpnService::class.java).setAction(VelaVpnService.ACTION_STOP)
+            .putExtra(VelaVpnService.EXTRA_KEEP_TELEGRAM, keepTelegram)
         runCatching { startService(intent) }.onFailure { err ->
             Toast.makeText(this, err.message ?: getString(R.string.err_engine_start), Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun importAwgConfFromUri(uri: Uri) {
+    private fun importAwgConfFromUri(uri: Uri, attempt: AwgConfigDraft.ReadAttempt) {
+        val editor = awgEditor
         val appCtx = applicationContext
-        lifecycleScope.launch(Dispatchers.IO) {
+        editor.viewModelScope.launch(Dispatchers.IO) {
             val loaded = runCatching {
                 val displayName = appCtx.contentResolver.query(
                     uri,
@@ -754,36 +1138,10 @@ class MainActivity : AppCompatActivity() {
                 displayName to raw
             }
             withContext(Dispatchers.Main) {
-                loaded.onSuccess { (name, raw) ->
-                    applyCustomAwgImport(raw, name)
-                }.onFailure { err ->
-                    val code = if (err.message == "too_large") "too_large" else "io"
-                    customAwgNoticeState = formatCustomAwgError(code)
-                    customAwgNoticeIsErrorState = true
-                }
-            }
-        }
-    }
-
-    private fun applyCustomAwgImport(rawText: String, fileName: String) {
-        val appCtx = applicationContext
-        lifecycleScope.launch(Dispatchers.IO) {
-            val outcome = VelaWarpController.importCustomAwgConfig(
-                context = appCtx,
-                rawText = rawText,
-                fileName = fileName,
-                enableImmediately = true,
-            )
-            withContext(Dispatchers.Main) {
-                when (outcome) {
-                    is CustomAwgImportOutcome.Success -> {
-                        customAwgNoticeState = getString(R.string.custom_awg_import_ok, outcome.summary.endpoint)
-                        customAwgNoticeIsErrorState = false
-                    }
-                    is CustomAwgImportOutcome.Error -> {
-                        customAwgNoticeState = formatCustomAwgError(outcome.code)
-                        customAwgNoticeIsErrorState = true
-                    }
+                val error = loaded.exceptionOrNull()?.let { if (it.message == "too_large") "too_large" else "io" }
+                if (editor.finishRead(attempt, error)) {
+                    val (name, raw) = loaded.getOrThrow()
+                    editor.applyCustomAwgImport(appCtx, raw, name)
                 }
             }
         }
@@ -803,24 +1161,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun importBackupFromUri(uri: Uri) {
         val appCtx = applicationContext
+        applyBackup {
+            val raw = appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+                val buffer = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > VelaBackupManager.MAX_BACKUP_BYTES) error("File exceeds 2 MiB limit")
+                    out.write(buffer, 0, read)
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            }.orEmpty()
+            VelaBackupManager.parseBackupJson(raw)
+        }
+    }
+
+    private fun applyBackup(confirmed: ConfirmedSiteRoutes? = null, read: () -> ParsedBackupConfig) {
+        val appCtx = applicationContext
+        backupNoticeState = null
         lifecycleScope.launch(Dispatchers.IO) {
-            val outcome = runCatching {
-                val raw = appCtx.contentResolver.openInputStream(uri)?.use { stream ->
-                    val buffer = ByteArray(8192)
-                    val out = ByteArrayOutputStream()
-                    var total = 0
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read <= 0) break
-                        total += read
-                        if (total > VelaBackupManager.MAX_BACKUP_BYTES) {
-                            error("File exceeds 2 MiB limit")
-                        }
-                        out.write(buffer, 0, read)
-                    }
-                    String(out.toByteArray(), Charsets.UTF_8)
-                }.orEmpty()
-                VelaBackupManager.parseAndApplyBackupJson(appCtx, raw)
+            val (parsed, outcome) = runCatching {
+                val parsed = read()
+                parsed to VelaBackupManager.applyParsedBackup(appCtx, parsed, confirmed)
             }.getOrElse { err ->
                 withContext(Dispatchers.Main) {
                     backupNoticeState = getString(R.string.backup_io_error, err.message ?: "IO")
@@ -831,10 +1196,14 @@ class MainActivity : AppCompatActivity() {
                 VelaSettingsStore.load(appCtx)
             }
             withContext(Dispatchers.Main) {
-                backupNoticeState = if (outcome.ok) {
-                    getString(R.string.backup_import_ok, outcome.importedKeys, outcome.sourceFormat)
-                } else {
-                    getString(R.string.backup_io_error, outcome.error ?: "invalid")
+                when {
+                    outcome.needsAwgFile || outcome.conflictingSites.isNotEmpty() || outcome.blockedBy != null -> {
+                        backupReview.pending = parsed to outcome
+                    }
+                    outcome.ok -> backupNoticeState = getString(
+                        R.string.backup_import_ok, outcome.importedKeys, outcome.sourceFormat,
+                    )
+                    else -> backupNoticeState = getString(R.string.backup_io_error, outcome.error ?: "invalid")
                 }
             }
         }
@@ -883,16 +1252,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun ensureNotificationPermissionIfNeeded() {
-        if (askedPostNotifications || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            askedPostNotifications = true
-            runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    private fun openTelegramProxyLink(port: Int? = null) {
+        val link = VelaTelegramProxyController.buildTgProxyDeepLink(port)
+        if (link == null) {
+            Toast.makeText(this, R.string.tg_not_running_short, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val opened = runCatching {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }.isSuccess
+        if (!opened) {
+            copyToClipboard("VelaMirel Telegram Proxy", link, R.string.tg_link_copied, sensitive = true)
         }
     }
 
-    private fun copyToClipboard(label: String, text: String) {
-        val cm = getSystemService(ClipboardManager::class.java) ?: return
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    private fun pendingWhatsNew(showWhatsNewOnUpdate: Boolean): StartupSheet? =
+        StartupSheet.WHATS_NEW.takeIf {
+            updateIsDue(
+                baseline = releaseBaseline,
+                lastSeen = VelaSettingsStore.getLastSeenVersionCode(this),
+                enabled = showWhatsNewOnUpdate,
+                current = BuildConfig.VERSION_CODE,
+            )
+        }
+
+    private fun launchFilePicker(open: () -> Unit): Boolean = try {
+        open()
+        true
+    } catch (error: RuntimeException) {
+        VelaNative.appendHostLog("documents", "picker_failed=${error.javaClass.simpleName}")
+        Toast.makeText(this, R.string.picker_unavailable, Toast.LENGTH_SHORT).show()
+        false
+    }
+
+    private fun copyToClipboard(label: String, text: String, success: Int, sensitive: Boolean = false) {
+        val copied = try {
+            val cm = checkNotNull(getSystemService(ClipboardManager::class.java))
+            val clip = ClipData.newPlainText(label, text)
+            if (sensitive) {
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+            cm.setPrimaryClip(clip)
+            true
+        } catch (error: RuntimeException) {
+            VelaNative.appendHostLog("clipboard", "write_failed=${error.javaClass.simpleName}")
+            false
+        }
+        Toast.makeText(this, if (copied) success else R.string.clipboard_unavailable, Toast.LENGTH_SHORT).show()
+    }
+}
+
+// Keep the write alive through an Activity recreation without retaining the old Activity.
+private fun AwgConfigDraft.applyCustomAwgImport(appCtx: Context, rawText: String, fileName: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+        val result = try {
+            VelaWarpController.importCustomAwgConfig(
+                context = appCtx,
+                rawText = rawText,
+                fileName = fileName,
+                enableImmediately = true,
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            VelaNative.appendHostLog("awg_import", "error=${failure.javaClass.simpleName}")
+            CustomAwgImportOutcome.Error("io")
+        }
+        withContext(Dispatchers.Main) { finishWrite(result) }
     }
 }

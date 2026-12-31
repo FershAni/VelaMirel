@@ -1,0 +1,12 @@
+<resources>
+    <string name="diag_action_retry_network">Повторить тест сети</string>
+    <string name="diag_action_proxy_home">К прокси на главной</string>
+    <string name="diag_action_proxy_port">Показать текущий порт</string>
+    <string name="diag_action_clear_logs">Очистить журнал</string>
+    <string name="diag_log_delete_info">Удалятся записи текущего и предыдущего журналов Vela Mirel. Сетевой кэш и сохранённые отчёты останутся.</string>
+    <string name="diag_network_reset_info">Удалятся результаты автоподбора и история сети. Сбросятся кэш DNS и история серверов WARP. Настройки и журнал сохранятся.</string>
+    <string name="diag_network_reset_confirm">Сбросить сетевой кэш?</string>
+    <string name="diag_files_delete_confirm">Удалить временные файлы обновлений?</string>
+    <string name="diag_files_delete_info">Удалятся только временные файлы загрузчика. Журнал, результаты автоподбора и настройки сохранятся.</string>
+    <string name="diag_delete">Удалить</string>
+</resources>

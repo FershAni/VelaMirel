@@ -70,6 +70,9 @@ mod tests {
 
 pub mod coordinator;
 pub mod genome_learner;
+mod runtime_quality;
+mod quality_scope;
+pub mod connection_quality;
 pub mod probe;
 pub mod synthesizer;
 pub mod triplet_store;

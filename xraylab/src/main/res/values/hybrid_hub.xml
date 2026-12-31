@@ -1,0 +1,37 @@
+<resources>
+    <string name="hub_server">Select server</string>
+    <string name="hub_profiles">Profiles · %1$d</string>
+    <string name="hub_auto">Automatic</string>
+    <string name="hub_auto_desc">DNS and data transfer check via VPN</string>
+    <string name="hub_routing">Routing</string>
+    <string name="hub_routes">Rules · %1$d</string>
+    <string name="hub_new_rules">Choose apps and sites</string>
+    <string name="hub_full">Xray for all apps</string>
+    <string name="hub_stopped">Disconnect Xray on Home to make changes.</string>
+    <string name="hub_sort">By name</string>
+    <string name="hub_order">Feed order</string>
+    <string name="hub_manual">Choosing a server turns off automatic selection.</string>
+    <string name="hub_home">Back to Home</string>
+    <string name="hub_refresh">Refresh all</string>
+    <string name="hub_add">+ Add subscription</string>
+    <string name="hub_schedule">Scheduled updates keep the previous list if a refresh fails.</string>
+    <string name="hub_usage">%1$s of %2$s</string>
+    <string name="hub_enabled">enabled</string>
+    <string name="hub_disabled">disabled</string>
+    <plurals name="hub_days">
+        <item quantity="one">%1$d day left</item>
+        <item quantity="other">%1$d days left</item>
+    </plurals>
+    <string name="hub_gb">%1$.1f GB</string>
+    <string name="hub_today">Today, %1$s</string>
+    <string name="hub_ms">TCP · %1$d ms</string>
+    <string name="hub_start">Connect</string>
+    <string name="hub_later">Server unavailable. Choose another or turn on automatic selection.</string>
+    <string name="hub_edit">Edit rules</string>
+    <string name="hub_only">Xray only</string>
+    <string name="hub_more">Manage Xray</string>
+    <string name="hub_select">No server selected</string>
+    <string name="hub_loading">Loading profiles…</string>
+    <string name="hub_details">Details</string>
+    <string name="hub_back">Back</string>
+</resources>

@@ -1,0 +1,20 @@
+<resources>
+    <string name="qs_empty">No matches. Try a different search or reset the filters.</string>
+    <string name="qs_error">TCP · Error</string>
+    <string name="qs_out">TCP · OUT</string>
+    <string name="qs_favorite">Favorite %1$s, port %2$d</string>
+    <string name="qs_all">All</string>
+    <string name="qs_stop">Stop</string>
+    <string name="qs_ping">Ping all</string>
+    <string name="qs_count">%1$d / %2$d</string>
+    <string name="qs_explain">TCP checks the port only. OUT means no reply in time.</string>
+    <string name="qs_query">Address or protocol</string>
+    <string name="qs_filters">Filters</string>
+    <string name="qs_sort">By ping</string>
+    <string name="qs_available">TCP available</string>
+    <string name="qs_favorites">Favorites</string>
+    <string name="qs_country">Country by host</string>
+    <string name="qs_protocol">Protocol</string>
+    <string name="qs_reset">Reset</string>
+    <string name="qs_answered">Responded %1$d</string>
+</resources>

@@ -1,0 +1,7 @@
+{
+global:
+    Java_app_velamirel_xraylab_NativeBridge_open;
+    Java_app_velamirel_xraylab_NativeBridge_close;
+    Java_app_velamirel_xraylab_NativeBridge_healthEch;
+local: *;
+};

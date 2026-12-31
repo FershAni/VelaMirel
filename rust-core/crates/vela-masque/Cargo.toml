@@ -1,0 +1,24 @@
+[package]
+name = "vela-masque"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+bytes = "1"
+h2 = "0.4"
+http = "1"
+p256 = { version = "0.13", default-features = false, features = ["pkcs8", "alloc", "arithmetic"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "zeroize"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+sfv = "0.16"
+time = "0.3"
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+x509-parser = { version = "0.18", default-features = false }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

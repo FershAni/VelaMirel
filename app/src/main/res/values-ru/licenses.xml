@@ -1,0 +1,10 @@
+<resources>
+    <string name="open_source_licenses">Лицензии открытого ПО</string>
+    <string name="licenses_title">Лицензии и уведомления</string>
+    <string name="license_app">Vela Mirel · GNU GPL v3</string>
+    <string name="license_third_party">Сторонние компоненты</string>
+    <string name="license_xray">Xray</string>
+    <string name="license_zxing">ZXing Core</string>
+    <string name="license_loading">Открываем документ…</string>
+    <string name="license_read_error">Не удалось прочитать документ. Вернитесь к списку и откройте его снова.</string>
+</resources>

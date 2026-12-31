@@ -1,0 +1,7 @@
+<resources>
+    <string name="hybrid_paused">VPN удерживает трафик. Остановите его и подключитесь заново. После остановки действуют обычные настройки сети.</string>
+    <string name="hybrid_dpi_busy">Модуль DPI занят или недоступен. Если включён отдельный SOCKS5 для DPI, остановите его и повторите подключение.</string>
+    <string name="hybrid_received">Потоки с ответом за текущее подключение · DPI %1$d из %2$d · Xray %3$d из %4$d</string>
+    <string name="hybrid_reasons">Через DPI по приложению %1$d, по сайту %2$d. Через Xray по сайту %3$d, по UDP или DNS %4$d.</string>
+    <string name="hybrid_failures">Ошибки подключения DPI · %1$d. Повтор напрямую отключён.</string>
+</resources>

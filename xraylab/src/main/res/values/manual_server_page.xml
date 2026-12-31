@@ -1,0 +1,6 @@
+<resources>
+    <string name="xr_page_previous">Previous</string>
+    <string name="xr_page_next">Next</string>
+    <string name="xr_page_range">%1$d–%2$d of %3$d</string>
+    <string name="xr_page_selected">Show selected</string>
+</resources>

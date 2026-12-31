@@ -1,0 +1,7 @@
+<resources>
+    <string name="diag_xray_download_timeout">DNS succeeded. The first HTTPS check passed (204). The second HTTPS check timed out. The download over the VPN could not be verified.</string>
+    <string name='diag_xray_proof_title'>Last recorded Xray VPN check</string>
+    <string name='diag_xray_download_http'>DNS succeeded. The first HTTPS check passed (204). The second server returned HTTP %1$d for the download. VPN connectivity was only partially verified.</string>
+    <string name='diag_xray_download_content'>DNS succeeded. The first HTTPS check passed (204). The second server returned HTTP 200, but the data did not match the expected download. The full check failed.</string>
+    <string name='diag_xray_dns_timeout_desc'>Both DNS lookups timed out before the HTTPS checks began. This does not show why. If it happens again, save Diagnostics before retrying.</string>
+</resources>

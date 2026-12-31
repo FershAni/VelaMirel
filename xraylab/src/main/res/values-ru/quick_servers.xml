@@ -1,0 +1,20 @@
+<resources>
+    <string name="qs_empty">Ничего не найдено. Измените запрос или сбросьте фильтры.</string>
+    <string name="qs_error">TCP · Ошибка</string>
+    <string name="qs_out">TCP · OUT</string>
+    <string name="qs_favorite">В избранном, %1$s, порт %2$d</string>
+    <string name="qs_all">Все</string>
+    <string name="qs_stop">Остановить</string>
+    <string name="qs_ping">Пинг всех</string>
+    <string name="qs_count">%1$d / %2$d</string>
+    <string name="qs_explain">TCP проверяет только порт. OUT — ответ не пришёл вовремя.</string>
+    <string name="qs_query">Адрес или протокол</string>
+    <string name="qs_filters">Фильтры</string>
+    <string name="qs_sort">По пингу</string>
+    <string name="qs_available">Доступные по TCP</string>
+    <string name="qs_favorites">Избранное</string>
+    <string name="qs_country">Страна по адресу</string>
+    <string name="qs_protocol">Протокол</string>
+    <string name="qs_reset">Сбросить</string>
+    <string name="qs_answered">Ответили %1$d</string>
+</resources>

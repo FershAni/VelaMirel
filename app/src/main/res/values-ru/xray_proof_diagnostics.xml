@@ -1,0 +1,7 @@
+<resources>
+    <string name="diag_xray_download_timeout">DNS сработал. Первая проверка HTTPS прошла (204). Истекло время ожидания второй проверки HTTPS. Загрузку через VPN подтвердить не удалось.</string>
+    <string name='diag_xray_proof_title'>Последняя записанная проверка Xray VPN</string>
+    <string name='diag_xray_download_http'>DNS сработал. Первая проверка HTTPS прошла (204). При проверке загрузки второй сервер ответил HTTP %1$d. Передача данных через VPN подтверждена лишь частично.</string>
+    <string name='diag_xray_download_content'>DNS сработал. Первая проверка HTTPS прошла (204). Второй сервер ответил HTTP 200, но данные не совпали с ожидаемыми. Полная проверка не пройдена.</string>
+    <string name='diag_xray_dns_timeout_desc'>Оба DNS-запроса не успели завершиться, поэтому проверки HTTPS не начались. Причина по этой записи неизвестна. Если это повторится, сохраните диагностику перед повторной попыткой.</string>
+</resources>

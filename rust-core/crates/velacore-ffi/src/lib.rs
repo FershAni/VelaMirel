@@ -4,11 +4,13 @@
 
 mod jni_raw;
 mod mirrly_loader;
+#[cfg(target_os = "android")]
+mod warp_h2_probe;
 
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jni_raw::{
     JNI_VERSION_1_6, JNIEnv, JavaVM, call_static_int_method, call_static_void_method,
@@ -33,9 +35,10 @@ static HOST_CBS: OnceLock<HostCallbacks> = OnceLock::new();
 static DPI_CONTROLLER: OnceLock<vela_dpi::DpiProxyController> = OnceLock::new();
 static TUN_CONTROLLER: OnceLock<vela_tun::TunEngineController> = OnceLock::new();
 static AUTOPILOT_CONTROLLER: OnceLock<vela_autopilot::AutopilotController> = OnceLock::new();
-static AUTOPILOT_LAST_IS_MOBILE: AtomicBool = AtomicBool::new(false);
 static AUTOPILOT_WARP_FALLBACK: AtomicBool = AtomicBool::new(true);
 static FORCE_HYBRID_YT_WARP: AtomicBool = AtomicBool::new(false);
+static MIRRLY_CONFIG_MUTEX: Mutex<()> = Mutex::new(());
+static MIRRLY_LAST_TLS_ENABLED: AtomicI8 = AtomicI8::new(-1);
 
 fn dpi_controller() -> &'static vela_dpi::DpiProxyController {
     DPI_CONTROLLER.get_or_init(vela_dpi::DpiProxyController::new)
@@ -47,19 +50,28 @@ fn tun_controller() -> &'static vela_tun::TunEngineController {
 
 fn apply_cascade_to_engines(
     preset: vela_dpi::DpiProfilePreset,
+    is_mobile: bool,
     cascade: &[vela_dpi::DpiStrategyGenome],
-) {
-    if vela_dpi::current_dpi_user_overrides().has_custom_dsl() {
-        return;
+) -> bool {
+    if vela_dpi::current_dpi_user_overrides().has_custom_dsl()
+        || vela_dpi::validate_cascade_order(cascade).is_err()
+    {
+        return false;
     }
-    let groups = cascade.to_vec();
+    let mut applied = false;
     if let Some(tun) = TUN_CONTROLLER.get() {
-        let _ = tun.apply_custom_dpi_cascade(preset, groups.clone());
+        if tun.apply_custom_dpi_cascade(preset, cascade.to_vec()).is_err() {
+            return false;
+        }
+        applied = true;
     }
     if let Some(dpi) = DPI_CONTROLLER.get() {
-        let is_mobile = AUTOPILOT_LAST_IS_MOBILE.load(Ordering::Acquire);
-        let _ = dpi.apply_custom_cascade(preset, is_mobile, groups);
+        if dpi.apply_custom_cascade(preset, is_mobile, cascade.to_vec()).is_err() {
+            return false;
+        }
+        applied = true;
     }
+    applied
 }
 
 fn apply_diagnosis_to_tun(diag: vela_autopilot::NetworkDiagnosis) {
@@ -87,7 +99,9 @@ fn apply_youtube_proxy_to_tun(proxy: Option<std::net::Ipv4Addr>) {
 
 fn autopilot_controller() -> &'static vela_autopilot::AutopilotController {
     AUTOPILOT_CONTROLLER.get_or_init(|| {
-        let ctrl = vela_autopilot::AutopilotController::new();
+        let ctrl = vela_autopilot::AutopilotController::new().with_dpi_only_check(|| {
+            TUN_CONTROLLER.get().is_some_and(vela_tun::TunEngineController::is_active_dpi_only)
+        });
         ctrl.set_apply_callback(Arc::new(apply_cascade_to_engines));
         ctrl.set_diagnosis_callback(Arc::new(apply_diagnosis_to_tun));
         ctrl.set_youtube_proxy_callback(Arc::new(apply_youtube_proxy_to_tun));
@@ -146,6 +160,13 @@ pub unsafe extern "C" fn log_trampoline(level: c_int, message: *const c_char, _u
     }));
 }
 
+static DYNAMIC_JNI: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(any(target_os = "android", test))]
+fn registration_mask(bridge: bool, probe: bool) -> u8 {
+    u8::from(bridge) | (u8::from(probe) << 1)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
     catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -156,6 +177,11 @@ pub unsafe extern "system" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void
             && let Some(on_log) =
                 get_static_method_id(env, clazz, c"onNativeLog".as_ptr(), c"(I[B)V".as_ptr())
         {
+            #[cfg(target_os = "android")]
+            {
+                let (bridge, probe) = warp_h2_probe::register(env, clazz);
+                DYNAMIC_JNI.store(registration_mask(bridge, probe), std::sync::atomic::Ordering::Release);
+            }
             let _ = HOST_CBS.set(HostCallbacks {
                 vm,
                 vela_native_class: clazz,
@@ -197,6 +223,14 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeSt
     catch_unwind(AssertUnwindSafe(|| unsafe {
         vela_dpi::set_socket_protector(Some(protect_dpi_socket_fd));
         let host = read_utf8_string(env, host_utf8);
+        // A failed JNI array read yields "". Never turn an unreadable private path
+        // into a default TCP listener, or allow the standalone no-JVM protection path.
+        if preferred_port == 0 && host.is_empty() {
+            return -1;
+        }
+        if host.trim().starts_with("unix:") && (preferred_port != 0 || HOST_CBS.get().is_none()) {
+            return -1;
+        }
         let port_u16 = preferred_port.clamp(0, 65535) as u16;
         let preset = vela_dpi::DpiProfilePreset::from_code(preset_code);
         match dpi_controller().start(&host, port_u16, preset, is_mobile != 0) {
@@ -247,6 +281,7 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeGe
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedDohFlags {
     doh_provider: String,
+    dpi_only: bool,
     dual_stack: bool,
     game_dns_enabled: bool,
     warp_dns_preset: String,
@@ -261,6 +296,7 @@ fn parse_doh_provider_flags(raw_doh: &str) -> ParsedDohFlags {
     let mut parts = clean_doh.split(';');
     let base_provider = parts.next().unwrap_or("").trim();
     let mut out = ParsedDohFlags {
+        dpi_only: false,
         doh_provider: if base_provider.is_empty() {
             "auto".to_owned()
         } else {
@@ -286,6 +322,7 @@ fn parse_doh_provider_flags(raw_doh: &str) -> ParsedDohFlags {
             "no_ap_warp" => out.autopilot_warp_fallback = false,
             "yt_warp" => out.force_hybrid_youtube_warp = true,
             "no_host_cache" => out.host_autolearn_enabled = false,
+            _ if tok.starts_with("session=") => out.dpi_only = tok == "session=dpi_only",
             _ if tok.starts_with("wdns=") => {
                 let v = tok.trim_start_matches("wdns=").trim();
                 if !v.is_empty() {
@@ -380,6 +417,7 @@ unsafe fn build_tun_router_config(
 
     vela_tun::TunRouterConfig {
         mtu: mtu.clamp(1280, 9000) as usize,
+        dpi_only: flags.dpi_only,
         dpi_preset: vela_dpi::DpiProfilePreset::from_code(dpi_preset_code),
         is_mobile: mobile_flag,
         mirrly_socks5_port: mirrly_socks5_port.clamp(0, 65535) as u16,
@@ -627,7 +665,11 @@ fn build_awg_config_from_json(
     let is_cf_anycast = json_bool(json, "isCloudflareAnycast").unwrap_or(true);
     let strict_custom_endpoint = json_bool(json, "strictCustomEndpoint").unwrap_or(false);
     let mut endpoints = Vec::new();
-    if let Some(custom_ep) = json_str(json, "customEndpoint") {
+    let custom_ep = json_str(json, "customEndpoint").unwrap_or_default();
+    // Only the built-in automatic pool is represented by an empty list.
+    // Preserve the explicit order even when the pinned address is also first in that pool.
+    let automatic = is_cf_anycast && !strict_custom_endpoint && custom_ep.trim().is_empty();
+    if !automatic {
         let ep_trimmed = custom_ep.trim();
         let resolved: Vec<std::net::SocketAddr> = if let Ok(parsed_ep) = ep_trimmed.parse::<std::net::SocketAddr>() {
             vec![parsed_ep]
@@ -668,14 +710,16 @@ fn build_awg_config_from_json(
             }
         }
     }
-    if is_cf_anycast && !strict_custom_endpoint {
+    // Preserve all explicit DNS answers before appending deduplicated fallbacks.
+    let multiple_profile_endpoints = endpoints.len() > 1;
+    if !automatic && is_cf_anycast && !strict_custom_endpoint {
         for ep in vela_awg::AwgTunnelConfig::default_ru_endpoints() {
             if !endpoints.contains(&ep) {
                 endpoints.push(ep);
             }
         }
     }
-    if endpoints.is_empty() {
+    if !automatic && endpoints.is_empty() {
         return None;
     }
 
@@ -702,6 +746,33 @@ fn build_awg_config_from_json(
         vela_awg::AwgI1Preset::from_key(&i1_key)
     };
 
+    let h1 = json_int(json, "h1").unwrap_or(1).clamp(1, u32::MAX as i64) as u32;
+    let h2 = json_int(json, "h2").unwrap_or(2).clamp(1, u32::MAX as i64) as u32;
+    let h3 = json_int(json, "h3").unwrap_or(3).clamp(1, u32::MAX as i64) as u32;
+    let h4 = json_int(json, "h4").unwrap_or(4).clamp(1, u32::MAX as i64) as u32;
+    let h1_max = json_int(json, "h1Max")
+        .unwrap_or(h1 as i64)
+        .clamp(h1 as i64, u32::MAX as i64) as u32;
+    let h2_max = json_int(json, "h2Max")
+        .unwrap_or(h2 as i64)
+        .clamp(h2 as i64, u32::MAX as i64) as u32;
+    let h3_max = json_int(json, "h3Max")
+        .unwrap_or(h3 as i64)
+        .clamp(h3 as i64, u32::MAX as i64) as u32;
+    let h4_max = json_int(json, "h4Max")
+        .unwrap_or(h4 as i64)
+        .clamp(h4 as i64, u32::MAX as i64) as u32;
+    let dns_v4 = json_str(json, "customDnsV4")
+        .and_then(|s| s.split('/').next()?.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !ip.is_link_local()
+                && *ip != vela_dns::VIRTUAL_TUN_DNS_V4
+        });
+
     Some(vela_awg::AwgTunnelConfig {
         endpoints,
         local_private_key,
@@ -712,15 +783,24 @@ fn build_awg_config_from_json(
         address_v6,
         network_key,
         is_cloudflare_anycast: is_cf_anycast,
+        allow_endpoint_fallback: is_cf_anycast && !strict_custom_endpoint,
+        multiple_profile_endpoints,
         s1: json_int(json, "s1").unwrap_or(0).clamp(0, 512) as u16,
         s2: json_int(json, "s2").unwrap_or(0).clamp(0, 512) as u16,
+        s3: json_int(json, "s3").unwrap_or(0).clamp(0, 512) as u16,
+        s4: json_int(json, "s4").unwrap_or(0).clamp(0, 512) as u16,
         jc,
         jmin,
         jmax,
-        h1: json_int(json, "h1").unwrap_or(1).max(1) as u32,
-        h2: json_int(json, "h2").unwrap_or(2).max(1) as u32,
-        h3: json_int(json, "h3").unwrap_or(3).max(1) as u32,
-        h4: json_int(json, "h4").unwrap_or(4).max(1) as u32,
+        h1,
+        h1_max,
+        h2,
+        h2_max,
+        h3,
+        h3_max,
+        h4,
+        h4_max,
+        dns_v4,
         screen_on,
         i1_preset,
         custom_i_packets,
@@ -729,21 +809,39 @@ fn build_awg_config_from_json(
     })
 }
 
-fn probe_awg_handshake_json(json: &str, timeout_ms: u64) -> String {
+fn awg_probe_success(ep: std::net::SocketAddr, rtt_ms: u32, timings: Option<(u32, u32)>) -> String {
+    // Preserve the handshake-only result for callers outside personal calibration.
+    let evidence = timings
+        .map(|(http, dns)| format!(r#","httpMs":{http},"dnsMs":{dns}"#))
+        .unwrap_or_default();
+    format!(r#"{{"ok":true,"endpoint":"{ep}","rttMs":{rtt_ms}{evidence},"error":""}}"#)
+}
+
+fn is_personal_probe_target(json: &str) -> bool {
+    json_bool(json, "strictCustomEndpoint") == Some(true)
+        && json_bool(json, "isCloudflareAnycast") == Some(true)
+        && json_str(json, "customEndpoint")
+            .is_some_and(|ep| vela_awg::VERIFIED_RU_WARP_ENDPOINTS.contains(&ep.as_str()))
+}
+
+fn probe_awg_handshake_json(json: &str, timeout_ms: u64, probe_mode: jint) -> String {
+    // Validate before the general config builder can resolve a hostname or append fallbacks.
+    if probe_mode != 0 && (probe_mode != 1 || !is_personal_probe_target(json)) {
+        return r#"{"ok":false,"endpoint":"","rttMs":0,"error":"invalid_awg_probe"}"#.to_owned();
+    }
     let network_key = json_str(json, "networkKey").unwrap_or_else(|| "probe".to_owned());
     let Some(cfg) = build_awg_config_from_json(json, network_key, true) else {
         return r#"{"ok":false,"endpoint":"","rttMs":0,"error":"invalid_awg_cfg"}"#.to_owned();
     };
-    let res = vela_awg::probe_awg_handshake_blocking(
-        &cfg,
-        std::time::Duration::from_millis(timeout_ms),
-    );
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let res = if probe_mode == 1 {
+        vela_awg::tunnel::probe_awg_personal_blocking(&cfg, timeout)
+            .map(|(ep, rtt, http, dns)| (ep, rtt, Some((http, dns))))
+    } else {
+        vela_awg::probe_awg_handshake_blocking(&cfg, timeout).map(|(ep, rtt)| (ep, rtt, None))
+    };
     match res {
-        Ok((ep, rtt_ms)) => format!(
-            r#"{{"ok":true,"endpoint":"{}","rttMs":{},"error":""}}"#,
-            escape_json_str(&ep.to_string()),
-            rtt_ms
-        ),
+        Ok((ep, rtt_ms, timings)) => awg_probe_success(ep, rtt_ms, timings),
         Err(err) => format!(
             r#"{{"ok":false,"endpoint":"","rttMs":0,"error":"{}"}}"#,
             escape_json_str(&err)
@@ -751,7 +849,35 @@ fn probe_awg_handshake_json(json: &str, timeout_ms: u64) -> String {
     }
 }
 
+// A handover carries the permission to prefer a built-in endpoint for the new
+// link. It never replaces the saved tunnel configuration or its fallback pool.
+fn personal_warp_hint(json: &str, mode: vela_tun::TunWarpMode) -> String {
+    if mode != vela_tun::TunWarpMode::FullTunnel {
+        return String::new();
+    }
+    let hint = json_str(json, "personalWarpHint").unwrap_or_default();
+    if !hint.is_empty()
+        && json_bool(json, "isCloudflareAnycast") == Some(true)
+        && !json_bool(json, "strictCustomEndpoint").unwrap_or(false)
+        && json_str(json, "customEndpoint").is_none_or(|ep| ep.trim().is_empty())
+    {
+        hint
+    } else {
+        String::new()
+    }
+}
+
 fn apply_tun_warp_json(json: &str) -> jint {
+    if json_bool(json, "clearDnsCacheOnly").unwrap_or(false) {
+        if let Some(tun) = TUN_CONTROLLER.get() {
+            tun.clear_dns_cache();
+        }
+        return 0;
+    }
+    if json_bool(json, "clearAwgEndpointHistoryOnly").unwrap_or(false) {
+        vela_awg::clear_endpoint_history();
+        return 0;
+    }
     if json_bool(json, "bypassDomainsOnly").unwrap_or(false) {
         let bypass_domains = parse_domain_list(&json_str(json, "customBypassDomains").unwrap_or_default());
         tun_controller().set_custom_bypass_domains(bypass_domains);
@@ -807,6 +933,10 @@ fn apply_tun_warp_json(json: &str) -> jint {
     let network_key = json_str(json, "networkKey").unwrap_or_else(|| "default".to_owned());
     let screen_on = json_bool(json, "screenOn").unwrap_or(true);
 
+    if json_bool(json, "directUdpResetOnly").unwrap_or(false) {
+        tun_controller().reset_direct_udp();
+        return 0;
+    }
     if json_bool(json, "clockChanged").unwrap_or(false) {
         tun_controller().notify_warp_control(vela_awg::AwgControlEvent::ClockChanged);
         return 0;
@@ -815,14 +945,15 @@ fn apply_tun_warp_json(json: &str) -> jint {
         tun_controller().notify_warp_control(vela_awg::AwgControlEvent::ScreenState { screen_on });
         return 0;
     }
+    let mode_code = json_int(json, "mode").unwrap_or(0) as i32;
+    let mode = vela_tun::TunWarpMode::from_code(mode_code);
     if json_bool(json, "handoverOnly").unwrap_or(false) {
+        vela_awg::set_personal_warp_hint(&network_key, &personal_warp_hint(json, mode));
         tun_controller().notify_warp_control(vela_awg::AwgControlEvent::Handover { network_key });
         tun_controller().notify_warp_control(vela_awg::AwgControlEvent::ScreenState { screen_on });
         return 0;
     }
 
-    let mode_code = json_int(json, "mode").unwrap_or(0) as i32;
-    let mode = vela_tun::TunWarpMode::from_code(mode_code);
     let custom_domains = parse_domain_list(&json_str(json, "customSplitDomains").unwrap_or_default());
 
     if json.contains("\"customBypassDomains\"") {
@@ -831,6 +962,7 @@ fn apply_tun_warp_json(json: &str) -> jint {
     }
 
     if mode == vela_tun::TunWarpMode::Disabled {
+        vela_awg::set_personal_warp_hint(&network_key, "");
         tun_controller().configure_warp(mode, None, custom_domains);
         return 0;
     }
@@ -838,6 +970,10 @@ fn apply_tun_warp_json(json: &str) -> jint {
     let Some(cfg) = build_awg_config_from_json(json, network_key, screen_on) else {
         return -1;
     };
+    let s1 = cfg.s1;
+    let s2 = cfg.s2;
+    let s3 = cfg.s3;
+    let s4 = cfg.s4;
     let jc = cfg.jc;
     let jmin = cfg.jmin;
     let jmax = cfg.jmax;
@@ -846,12 +982,17 @@ fn apply_tun_warp_json(json: &str) -> jint {
     let strict_ep = json_bool(json, "strictCustomEndpoint").unwrap_or(false);
     let i1_key = json_str(json, "awgI1Preset").unwrap_or_else(|| "auto".to_owned());
 
+    vela_awg::set_personal_warp_hint(&cfg.network_key, &personal_warp_hint(json, mode));
     tun_controller().configure_warp(mode, Some(cfg), custom_domains);
     emit_host_log(
         0,
         &format!(
-            "vela-awg configured mode={} jc={} jmin={} jmax={} i1={} customI={} strictEp={} disableJunk={}",
+            "vela-awg configured mode={} s={}/{}/{}/{} jc={} jmin={} jmax={} i1={} customI={} strictEp={} disableJunk={}",
             mode.as_str(),
+            s1,
+            s2,
+            s3,
+            s4,
             jc,
             jmin,
             jmax,
@@ -881,6 +1022,43 @@ fn escape_json_str(s: &str) -> String {
         }
     }
     out
+}
+
+fn inspect_dpi_strategy_json(args: &str) -> String {
+    if args.len() > 4096 {
+        return r#"{"groups":0,"accepted":[],"effective":[],"inactive":[],"httpReplacements":[],"warnings":[],"error":"strategy input is too long"}"#.into();
+    }
+    let result = vela_dpi::inspect_byedpi_strategy(args);
+    let quoted = |value: &str| format!("\"{}\"", escape_json_str(value));
+    let list = |values: &[String]| {
+        let items: Vec<_> = values.iter().map(|value| quoted(value)).collect();
+        format!("[{}]", items.join(","))
+    };
+    let effective = result.effective.iter().map(|group| list(group)).collect::<Vec<_>>().join(",");
+    let http_replacements = result
+        .http_replacements
+        .iter()
+        .map(|entry| {
+            let removed: Vec<_> = entry.removed.iter().map(|flag| quoted(flag)).collect();
+            format!(
+                "{{\"group\":{},\"option\":{},\"removed\":[{}]}}",
+                entry.group,
+                quoted(&entry.option),
+                removed.join(","),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"groups\":{},\"accepted\":{},\"effective\":[{}],\"inactive\":{},\"httpReplacements\":[{}],\"warnings\":{},\"error\":{}}}",
+        result.groups,
+        list(&result.accepted),
+        effective,
+        list(&result.inactive),
+        http_replacements,
+        list(&result.warnings),
+        result.error.as_deref().map_or_else(|| "null".into(), quoted),
+    )
 }
 
 fn normalize_mirrly_doh_mode(raw: &str) -> &'static str {
@@ -1011,7 +1189,7 @@ pub fn build_core_info_json() -> String {
         vela_awg::WarpCascadePhase::Phase2Http2TcpFallback => "h2_tcp",
     };
     format!(
-        "{{\"engine\":\"velacore\",\"version\":\"{}\",\"virtualTunDnsV4\":\"{}\",\"virtualTunDnsV6\":\"{}\",\"warpSafeMss\":{},\"handshakeCapBytes\":{},\"rescueCapMs\":{},\"stunDecoySampleBytes\":{},\"initialWarpPhase\":\"{}\"}}",
+        "{{\"engine\":\"velacore\",\"version\":\"{}\",\"virtualTunDnsV4\":\"{}\",\"virtualTunDnsV6\":\"{}\",\"warpSafeMss\":{},\"handshakeCapBytes\":{},\"rescueCapMs\":{},\"stunDecoySampleBytes\":{},\"initialWarpPhase\":\"{}\",\"dynamicJniMask\":{}}}",
         env!("CARGO_PKG_VERSION"),
         vela_dns::VIRTUAL_TUN_DNS_V4,
         vela_dns::VIRTUAL_TUN_DNS_V6,
@@ -1020,6 +1198,7 @@ pub fn build_core_info_json() -> String {
         vela_autopilot::TOTAL_RESCUE_HARD_CAP_MS,
         probe_decoy.len(),
         phase_name,
+        DYNAMIC_JNI.load(std::sync::atomic::Ordering::Acquire),
     )
 }
 
@@ -1031,24 +1210,24 @@ fn push_mirrly_network_profile(
     generation: jlong,
 ) {
     unsafe {
+        (syms.set_network_profile)(if is_mobile { 1 } else { 0 });
         if let Some(set_json) = syms.set_network_profile_json {
             let transport = if is_mobile { "CELLULAR" } else { "WIFI" };
             let keep_alive_secs = if is_mobile { 25 } else { 45 };
             let payload = format!(
-                "{{\"generation\":{},\"validated\":true,\"suspended\":false,\"metered\":{},\"transport\":\"{}\",\"screen_on\":{},\"power_save_mode\":{},\"websocket_keep_alive_seconds\":{}}}",
+                "{{\"generation\":{},\"validated\":true,\"suspended\":false,\"metered\":{},\"transport\":\"{}\",\"cellular\":{},\"wifi\":{},\"screen_on\":{},\"power_save_mode\":{},\"websocket_keep_alive_seconds\":{}}}",
                 generation.max(1),
                 is_mobile,
                 transport,
+                is_mobile,
+                !is_mobile,
                 screen_on,
                 power_save,
                 keep_alive_secs,
             );
             let c_json = sanitize_c_string(&payload);
-            if set_json(c_json.as_ptr()) == 0 {
-                return;
-            }
+            let _ = set_json(c_json.as_ptr());
         }
-        (syms.set_network_profile)(if is_mobile { 1 } else { 0 });
     }
 }
 
@@ -1104,9 +1283,12 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeCo
             c"sni_mid"
         };
 
+        let _cfg_guard = MIRRLY_CONFIG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         (syms.set_auto_pilot_enabled)(0);
         (syms.set_cf_proxy_cache_dir)(cache_dir.as_ptr());
         (syms.set_doh_mode)(doh_mode.as_ptr());
+        (syms.set_screen_state)(if screen_flag { 1 } else { 0 }, if ps_flag { 1 } else { 0 });
+        (syms.set_battery_qos_level)(qos);
         push_mirrly_network_profile(syms, mobile_flag, screen_flag, ps_flag, network_generation);
         (syms.set_ipv6_only_network)(if ipv6_only != 0 { 1 } else { 0 });
         (syms.set_network_generation)(network_generation as c_longlong);
@@ -1117,7 +1299,9 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeCo
 
         (syms.set_cf_proxy_config)(if cf_disabled { 0 } else { 1 }, cf_domain.as_ptr());
         (syms.set_flowseal_per_dc_enabled)(1);
-        (syms.set_tls_enabled)(tls_enabled);
+        if MIRRLY_LAST_TLS_ENABLED.swap(tls_enabled as i8, Ordering::AcqRel) != tls_enabled as i8 {
+            (syms.set_tls_enabled)(tls_enabled);
+        }
         (syms.set_ws_http_fallback_enabled)(tls_enabled);
         (syms.set_tls_record_padding_enabled)(pad_enabled);
         (syms.set_tls_client_hello_split_enabled)(split_enabled);
@@ -1132,8 +1316,6 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeCo
         (syms.set_media_cdn_stripe_enabled)(1);
         (syms.set_socks5_optimistic)(1);
         (syms.set_socks5_uplink_mode)(if !cf_disabled && cf_raw.is_empty() { 1 } else { 0 });
-        (syms.set_screen_state)(if screen_flag { 1 } else { 0 }, if ps_flag { 1 } else { 0 });
-        (syms.set_battery_qos_level)(qos);
         0
     }))
     .unwrap_or(-102)
@@ -1229,6 +1411,15 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeGe
     .unwrap_or(0)
 }
 
+// Only action 3 comes here. Offline always suspends and never warms an idle pool.
+unsafe fn mirrly_handover(
+    soft: Option<unsafe extern "C" fn()>,
+    reset: unsafe extern "C" fn(),
+) {
+    // Older engines lack the soft entry point. Never run both on one transition.
+    unsafe { soft.unwrap_or(reset)() }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeNotifyMirrlyLifecycle(
     _env: *mut JNIEnv,
@@ -1274,7 +1465,7 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeNo
                 (syms.set_zombie_pool_max_age_secs)(
                     vela_autopilot::resolve_zombie_pool_max_age_secs(mobile_flag),
                 );
-                (syms.reset_network_sockets)();
+                mirrly_handover(syms.soft_handover_reconnect, syms.reset_network_sockets);
             }
             // 4 = Network lost / offline
             4 => {
@@ -1327,7 +1518,6 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeSt
         let network_key = read_utf8_string(env, network_key_utf8);
         let isp_asn = read_utf8_string(env, isp_asn_utf8);
         let mobile_flag = is_mobile != 0;
-        AUTOPILOT_LAST_IS_MOBILE.store(mobile_flag, Ordering::Release);
         let preset = vela_dpi::DpiProfilePreset::from_code(preferred_preset_code);
         let path = std::path::Path::new(store_path_str.trim());
         autopilot_controller().start_probe(
@@ -1443,12 +1633,18 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeQu
                     timeout_ms.clamp(2_000, 25_000) as u64,
                 )
             }
-            // 6 = Protected AWG Noise IKpsk2 UDP handshake probe (1-tap Network Test)
+            // 6 = Protected AWG probe. Mode 1 also tests HTTPS on one built-in endpoint.
             6 => {
                 vela_awg::set_socket_protector(Some(protect_dpi_socket_fd));
                 let raw_cfg = read_utf8_string(env, probe_domain_utf8);
-                probe_awg_handshake_json(&raw_cfg, timeout_ms.clamp(1_500, 10_000) as u64)
+                probe_awg_handshake_json(
+                    &raw_cfg,
+                    timeout_ms.clamp(1_500, 10_000) as u64,
+                    probe_mode,
+                )
             }
+            // 7 = Local strategy inspection. No probe, sockets, or runtime changes.
+            7 => inspect_dpi_strategy_json(&read_utf8_string(env, probe_domain_utf8)),
             _ => String::new(),
         };
         new_byte_array(env, json.as_bytes())
@@ -1462,6 +1658,55 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     static TEST_TUN_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn mirrly_handover_preserves_active_sessions_with_61_and_supports_rollback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SOFT: AtomicUsize = AtomicUsize::new(0);
+        static RESET: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn soft() {
+            SOFT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn reset() {
+            RESET.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { mirrly_handover(Some(soft), reset) };
+        assert_eq!(SOFT.load(Ordering::Relaxed), 1);
+        assert_eq!(RESET.load(Ordering::Relaxed), 0);
+        unsafe { mirrly_handover(None, reset) };
+        assert_eq!(SOFT.load(Ordering::Relaxed), 1);
+        assert_eq!(RESET.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn strategy_inspection_json_preserves_accepted_options_and_warnings() {
+        let report = inspect_dpi_strategy_json("-s1 --rcvbuf 1 --unsupported-test-option");
+        assert!(report.contains("\"groups\":1"));
+        assert!(report.contains("\"accepted\":[\"-s1\",\"--rcvbuf 1\"]"));
+        assert!(report.contains("\"effective\":[["));
+        assert!(report.contains("\"rcvbuf_init = 256\""));
+        assert!(report.contains("unsupported-test-option"));
+        assert!(report.contains("\"error\":null"));
+        assert!(inspect_dpi_strategy_json("--rcvbuf abc").contains("\"groups\":0"));
+    }
+
+    #[test]
+    fn strategy_inspection_json_exposes_inactive_flags_and_http_replacements() {
+        let report = inspect_dpi_strategy_json("-s1 --drop-quic -a1 --quic-rand -Mh -Me");
+        assert!(report.contains("\"inactive\":[\"-a1\",\"--quic-rand\"]"));
+        assert!(report.contains(
+            "\"httpReplacements\":[{\"group\":1,\"option\":\"-Me\",\"removed\":[\"hostcase\"]}]"
+        ));
+    }
+
+    #[test]
+    fn each_dynamic_jni_method_has_its_own_status() {
+        assert_eq!(registration_mask(false, false), 0);
+        assert_eq!(registration_mask(true, false), 1);
+        assert_eq!(registration_mask(false, true), 2);
+        assert_eq!(registration_mask(true, true), 3);
+        assert!(build_core_info_json().contains("\"dynamicJniMask\":0}"));
+    }
 
     #[test]
     fn core_info_json_exposes_verified_tun_dns_and_mss() {
@@ -1495,6 +1740,10 @@ mod tests {
         let snap = tun_controller().snapshot_telemetry_json();
         assert!(snap.contains("\"warpMode\":\"selective_split\""), "snap={snap}");
 
+        assert_eq!(apply_tun_warp_json(r#"{"clearDnsCacheOnly":true}"#), 0);
+        let after_clear = tun_controller().snapshot_telemetry_json();
+        assert!(after_clear.contains("\"warpMode\":\"selective_split\""));
+
         assert_eq!(apply_tun_warp_json("{\"mode\":0}"), 0);
         let snap_off = tun_controller().snapshot_telemetry_json();
         assert!(snap_off.contains("\"warpMode\":\"disabled\""), "snap_off={snap_off}");
@@ -1521,7 +1770,7 @@ mod tests {
         let cascade = vela_dpi::DpiProfilePreset::Aggressive16KbBypass.build_cascade();
         let _ = tun_controller();
         let _ = dpi_controller();
-        apply_cascade_to_engines(vela_dpi::DpiProfilePreset::Aggressive16KbBypass, &cascade);
+        assert!(apply_cascade_to_engines(vela_dpi::DpiProfilePreset::Aggressive16KbBypass, false, &cascade));
         let tun_snap = tun_controller().snapshot_telemetry_json();
         assert!(tun_snap.contains("\"preset\":\"aggressive_16kb\""), "tun={tun_snap}");
         let dpi_snap = dpi_controller().snapshot_telemetry_json();
@@ -1541,6 +1790,21 @@ mod tests {
         apply_diagnosis_to_tun(vela_autopilot::NetworkDiagnosis::DpiBypassActive);
         assert!(!tun_controller().set_hybrid_youtube_warp_failover(false));
         assert_eq!(apply_tun_warp_json("{\"mode\":0}"), 0);
+    }
+
+    #[test]
+    fn dpi_session_flag_is_explicit_and_preserves_dns_options() {
+        let base = "adguard;dual;no_game;wdns=comss;fb=9.9.9.9;no_ap_warp;yt_warp;no_host_cache";
+        let original = parse_doh_provider_flags(base);
+        assert!(!original.dpi_only);
+        let mut direct = parse_doh_provider_flags(&format!("{base};session=dpi_only"));
+        assert!(direct.dpi_only);
+        direct.dpi_only = false;
+        assert_eq!(direct, original);
+        for mode in ["hybrid_split", "full_warp_awg", "full_warp_masque", "unknown"] {
+            let other = parse_doh_provider_flags(&format!("{base};session=dpi_only;session={mode}"));
+            assert_eq!(other, original);
+        }
     }
 
     #[test]
@@ -1595,6 +1859,115 @@ mod tests {
     }
 
     #[test]
+    fn personal_probe_only_accepts_one_explicit_builtin_before_resolution() {
+        let request = |ep: &str, strict: bool, cf: bool| {
+            format!(
+                r#"{{"customEndpoint":"{ep}","strictCustomEndpoint":{strict},"isCloudflareAnycast":{cf}}}"#
+            )
+        };
+        for &ep in vela_awg::VERIFIED_RU_WARP_ENDPOINTS {
+            assert!(is_personal_probe_target(&request(ep, true, true)));
+        }
+        let ep = vela_awg::VERIFIED_RU_WARP_ENDPOINTS[0];
+        for json in [
+            request(ep, false, true),
+            request(ep, true, false),
+            request("", true, true),
+            request("example.org:443", true, true),
+            request("192.0.2.1:1014", true, true),
+        ] {
+            let reply = probe_awg_handshake_json(&json, 4200, 1);
+            assert_eq!(
+                json_str(&reply, "error").as_deref(),
+                Some("invalid_awg_probe")
+            );
+        }
+        let valid = request(ep, true, true);
+        assert!(probe_awg_handshake_json(&valid, 4200, 2).contains("invalid_awg_probe"));
+        assert!(probe_awg_handshake_json(&valid, 4200, 1).contains("invalid_awg_cfg"));
+    }
+
+    #[test]
+    fn personal_probe_reports_https_separately_from_handshake() {
+        let endpoint = vela_awg::AwgTunnelConfig::default_ru_endpoints()[0];
+        let legacy = awg_probe_success(endpoint, 31, None);
+        assert_eq!(
+            legacy,
+            format!(r#"{{"ok":true,"endpoint":"{endpoint}","rttMs":31,"error":""}}"#)
+        );
+        for (elapsed, dns) in [(0, 0), (120, 0), (120, 35)] {
+            let reply = awg_probe_success(endpoint, 31, Some((elapsed, dns)));
+            assert_eq!(json_int(&reply, "dnsMs"), Some(dns as i64));
+            assert_eq!(json_bool(&reply, "ok"), Some(true));
+            assert_eq!(json_int(&reply, "rttMs"), Some(31));
+            assert_eq!(json_int(&reply, "httpMs"), Some(elapsed as i64));
+        }
+    }
+
+    #[test]
+    fn personal_hint_needs_an_automatic_full_warp_request() {
+        use vela_tun::TunWarpMode::{Disabled, FullTunnel, SelectiveSplit};
+        let fields = r#""isCloudflareAnycast":true,"personalWarpHint":"candidate""#;
+        let request = format!("{{{fields}}}");
+        assert_eq!(personal_warp_hint(&request, FullTunnel), "candidate");
+        assert!(personal_warp_hint(&request, Disabled).is_empty());
+        assert!(personal_warp_hint(&request, SelectiveSplit).is_empty());
+        let handover = format!(r#"{{"handoverOnly":true,{fields}}}"#);
+        assert_eq!(personal_warp_hint(&handover, FullTunnel), "candidate");
+        for json in [
+            format!(r#"{{"customEndpoint":"manual",{fields}}}"#),
+            format!(r#"{{"strictCustomEndpoint":true,{fields}}}"#),
+            r#"{"isCloudflareAnycast":false,"personalWarpHint":"candidate"}"#.to_owned(),
+            r#"{"isCloudflareAnycast":true}"#.to_owned(),
+            r#"{"isCloudflareAnycast":true,"personalWarpHint":""}"#.to_owned(),
+        ] {
+            assert!(personal_warp_hint(&json, FullTunnel).is_empty());
+        }
+    }
+
+    #[test]
+    fn awg_auto_pool_differs_from_pinning_the_first_builtin_address() {
+        assert_eq!(apply_tun_warp_json(r#"{"clearAwgEndpointHistoryOnly":true}"#), 0);
+        let key = vela_awg::encode_b64(&[1; 32]);
+        let parse = |host: &str, cf: bool, strict: bool| {
+            let json = format!(
+                r#"{{"privateKey":"{key}","customEndpoint":"{host}","isCloudflareAnycast":{cf},"strictCustomEndpoint":{strict}}}"#
+            );
+            build_awg_config_from_json(&json, "wifi_1".into(), true)
+        };
+        let automatic = parse("", true, false).unwrap();
+        assert!(automatic.endpoints.is_empty());
+        assert!(automatic.allow_endpoint_fallback);
+        let builtin = vela_awg::AwgTunnelConfig::default_ru_endpoints();
+        let first = builtin[0].to_string();
+        let manual = parse(&first, true, false).unwrap();
+        assert_eq!(manual.endpoints, builtin);
+        assert!(manual.allow_endpoint_fallback);
+        assert!(!manual.multiple_profile_endpoints);
+        assert!(!automatic.multiple_profile_endpoints);
+        assert!(!automatic.same_tunnel_params(&manual));
+        let strict = parse(&first, true, true).unwrap();
+        assert_eq!(strict.endpoints, [builtin[0]]);
+        assert!(!strict.allow_endpoint_fallback);
+        assert!(parse("", false, false).is_none());
+        assert!(parse("", true, true).is_none());
+    }
+
+    #[test]
+    fn awg_non_cloudflare_profile_never_allows_endpoint_fallback() {
+        let key = vela_awg::encode_b64(&[1; 32]);
+        let addr: std::net::SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        for strict in [false, true] {
+            let json = format!(
+                r#"{{"privateKey":"{key}","customEndpoint":"{addr}","isCloudflareAnycast":false,"strictCustomEndpoint":{strict}}}"#
+            );
+            let cfg = build_awg_config_from_json(&json, "cell_1".into(), true).unwrap();
+            assert_eq!(cfg.endpoints, [addr]);
+            assert!(!cfg.allow_endpoint_fallback);
+        }
+    }
+
+    #[test]
     fn build_awg_config_parses_custom_psk_i1_headers_and_strict_endpoint() {
         let _guard = TEST_TUN_LOCK.lock().unwrap();
         let (priv_b, _) = vela_awg::generate_x25519_keypair();
@@ -1604,13 +1977,18 @@ mod tests {
         let peer_b64 = vela_awg::encode_b64(&peer_b);
         let psk_b64 = vela_awg::encode_b64(&psk_b);
         let payload = format!(
-            r#"{{"mode":2,"privateKey":"{priv_b64}","peerPublicKey":"{peer_b64}","presharedKey":"{psk_b64}","customEndpoint":"198.51.100.10:51820","strictCustomEndpoint":true,"isCloudflareAnycast":false,"s1":20,"s2":12,"h1":101,"h2":202,"h3":303,"h4":404,"jc":4,"jmin":40,"jmax":70,"customI1":"<b 0xce00000001>","awgI1Preset":"custom"}}"#
+            r#"{{"mode":2,"privateKey":"{priv_b64}","peerPublicKey":"{peer_b64}","presharedKey":"{psk_b64}","customEndpoint":"198.51.100.10:51820","strictCustomEndpoint":true,"isCloudflareAnycast":false,"s1":20,"s2":12,"s3":16,"s4":8,"h1":101,"h1Max":199,"h2":202,"h2Max":299,"h3":303,"h3Max":399,"h4":2147483648,"h4Max":3000000000,"customDnsV4":"10.8.0.1","jc":4,"jmin":40,"jmax":70,"customI1":"<b 0xce00000001>","awgI1Preset":"custom"}}"#
         );
         let cfg = build_awg_config_from_json(&payload, "custom_net".to_owned(), true).unwrap();
         assert_eq!(cfg.endpoints, vec!["198.51.100.10:51820".parse().unwrap()]);
         assert_eq!(cfg.preshared_key, psk_b);
         assert!(!cfg.is_cloudflare_anycast);
-        assert_eq!((cfg.s1, cfg.s2, cfg.h1, cfg.h2, cfg.h3, cfg.h4), (20, 12, 101, 202, 303, 404));
+        assert_eq!((cfg.s1, cfg.s2, cfg.s3, cfg.s4), (20, 12, 16, 8));
+        assert_eq!(
+            (cfg.h1, cfg.h1_max, cfg.h2, cfg.h2_max, cfg.h3, cfg.h3_max, cfg.h4, cfg.h4_max),
+            (101, 199, 202, 299, 303, 399, 2147483648, 3000000000)
+        );
+        assert_eq!(cfg.dns_v4, Some(std::net::Ipv4Addr::new(10, 8, 0, 1)));
         assert_eq!(cfg.custom_i_packets, vec!["<b 0xce00000001>".to_owned()]);
         assert_eq!(apply_tun_warp_json(&payload), 0);
         assert_eq!(apply_tun_warp_json("{\"mode\":0}"), 0);

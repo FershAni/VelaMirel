@@ -1,0 +1,31 @@
+<resources>
+    <string name="settings_next_proxy">Next start · Proxy</string>
+    <string name="settings_vpn_to_proxy">VPN is running. After you disconnect, the main button will start SOCKS5.</string>
+    <string name="settings_xray_to_proxy">Xray is active. After you disconnect, the main button will start SOCKS5.</string>
+    <string name="settings_both_active">VPN and SOCKS5</string>
+    <string name="settings_both_detail">VPN and SOCKS5 are both running. The main button disconnects the VPN first, then controls SOCKS5.</string>
+    <string name="settings_xray_both_active">Xray and SOCKS5</string>
+    <string name="settings_xray_both_detail">Xray is active and SOCKS5 is running. After you disconnect Xray, the main button will control SOCKS5.</string>
+    <string name="settings_proxy_running">SOCKS5 running</string>
+    <string name="settings_proxy_running_detail">SOCKS5 is running for apps configured to use the proxy.</string>
+    <string name="settings_next_vpn">Next start · VPN</string>
+    <string name="settings_proxy_to_vpn">SOCKS5 is running separately. The main button will start the VPN.</string>
+    <string name="settings_invalid_proxy_port">Enter a port from 1024 to 65535</string>
+    <string name="settings_invalid_warp_address">Enter an address and port, such as example.org:443</string>
+    <string name="settings_warp_address_saved">Your custom address is saved. Select Custom to use it.</string>
+    <string name="settings_forget_warp_address">Forget address</string>
+    <string name="settings_forget_warp_confirm">Delete address?</string>
+    <string name="settings_manual_auto">Excluded manually — %1$d · RU bypass on</string>
+    <string name="settings_direct_apps">What goes outside the VPN</string>
+    <string name="settings_filter_scope">Main VPN rules</string>
+    <string name="settings_filter_xray">Xray uses separate rules. These settings apply to the main VPN.</string>
+    <string name="settings_direct_system">Vela Mirel, Google Play Store and captive portal sign-in services bypass the VPN. Other exclusions depend on the filter.</string>
+    <string name="settings_direct_other">Only selected apps use the VPN. All others go directly. RU bypass is not applied in this mode.</string>
+    <string name="settings_direct_scope">The list applies your filter rules to apps visible to Vela. It does not measure live traffic.</string>
+    <string name="settings_no_visible_apps">No visible apps found for this list.</string>
+    <string name="settings_not_selected">Not selected for VPN</string>
+    <string name="settings_system_exception">System exclusion</string>
+    <string name="settings_manual_and_auto">Manual and automatic</string>
+    <string name="settings_manual">Manual</string>
+    <string name="settings_auto_ru">RU bypass</string>
+</resources>

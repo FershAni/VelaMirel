@@ -1,0 +1,19 @@
+<resources>
+    <string name="entry_address_in_backup">Копия содержит сохранённый адрес сервера WARP даже в режиме «Авто».</string>
+    <string name="entry_select_vpn_first">Для следующего запуска выбран прокси. Сначала выберите VPN в разделе «Режим и сеть».</string>
+    <string name="entry_permission_needed">Для запуска нужно разрешение VPN.</string>
+    <string name="entry_denied">VPN не запущен. Разрешите подключение в Android.</string>
+    <string name="entry_failed">Не удалось запустить VPN. Проверьте настройки VPN и повторите попытку.</string>
+    <string name="entry_request">Запросить разрешение</string>
+    <string name="entry_request_again">Запросить снова</string>
+    <string name="entry_background">Настроить работу в фоне</string>
+    <string name="entry_skip_setup">Продолжить без настройки</string>
+    <string name="entry_switch_title">Сменить режим подключения?</string>
+    <string name="entry_switch_live">Сейчас · %1$s\nВыбрано · %2$s\nПри смене режима связь может прерваться.</string>
+    <string name="entry_switch_stop">Сейчас · %1$s\nВыбрано · %2$s\nСначала отключится текущий VPN. Новое подключение нужно будет запустить вручную.</string>
+    <string name="entry_switch_to">Переключить на %1$s</string>
+    <string name="entry_stop_to_select">Отключить %1$s и выбрать %2$s</string>
+    <string name="entry_switch_wait">Дождитесь остановки VPN.</string>
+    <string name="entry_switch_failed">Остановка VPN не подтверждена. Выберите режим ещё раз.</string>
+    <string name="entry_switch_current">VPN запускается</string>
+</resources>

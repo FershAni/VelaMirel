@@ -312,6 +312,186 @@ pub struct ParsedStrategyDsl {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StrategyInspection {
+    pub groups: usize,
+    pub accepted: Vec<String>,
+    pub effective: Vec<Vec<String>>,
+    pub inactive: Vec<String>,
+    pub http_replacements: Vec<HttpModReplacement>,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HttpModReplacement {
+    pub group: usize,
+    pub option: String,
+    pub removed: Vec<&'static str>,
+}
+
+#[derive(Default)]
+struct InspectionTrace {
+    accepted: Vec<(usize, String)>,
+    udp_options: Vec<(usize, String)>,
+    http_replacements: Vec<HttpModReplacement>,
+    warnings: Vec<String>,
+}
+
+/// Inspects the same input parser used at runtime, without applying the strategy.
+pub fn inspect_byedpi_strategy(raw: &str) -> StrategyInspection {
+    let mut trace = InspectionTrace::default();
+    let parsed = parse_byedpi_strategy_inner(raw, Some(&mut trace));
+    let mut inspection = StrategyInspection {
+        warnings: trace.warnings,
+        ..StrategyInspection::default()
+    };
+    match parsed {
+        Ok(parsed) => {
+            inspection.groups = parsed.groups.len();
+            let udp_group = if parsed.groups.iter().any(|group| group.drop_quic) {
+                None
+            } else {
+                select_udp_decoy_group(parsed.groups.iter())
+            };
+            inspection.effective = parsed.groups.iter().map(|group| {
+                describe_effective_group(group, udp_group.is_some_and(|active| std::ptr::eq(active, group)))
+            }).collect();
+            inspection.http_replacements = trace
+                .http_replacements
+                .into_iter()
+                .filter(|entry| entry.group <= inspection.groups)
+                .collect();
+            for (group_index, option) in trace.accepted {
+                if group_index < inspection.groups {
+                    inspection.accepted.push(option);
+                } else {
+                    inspection.warnings.push(format!(
+                        "{option}: ignored because its group has no actions"
+                    ));
+                }
+            }
+            for (group_index, option) in trace.udp_options {
+                if parsed.groups.get(group_index).is_some_and(|group| {
+                    udp_group.is_some_and(|active| std::ptr::eq(active, group))
+                }) {
+                    inspection.accepted.push(option);
+                } else {
+                    inspection.inactive.push(option);
+                }
+            }
+            for warning in parsed.warnings {
+                if !inspection.warnings.contains(&warning) {
+                    inspection.warnings.push(warning);
+                }
+            }
+        }
+        Err(error) => {
+            inspection.error = Some(error);
+            inspection.inactive = trace.udp_options.into_iter().map(|(_, option)| option).collect();
+        }
+    }
+    inspection
+}
+
+/// Domain rules cannot be applied to this outer-header-only UDP classification.
+pub fn select_udp_decoy_group<'a>(
+    groups: impl IntoIterator<Item = &'a CustomGroupSpec>,
+) -> Option<&'a CustomGroupSpec> {
+    groups.into_iter().find(|group| {
+        (group.udp_fake_count > 0 || group.quic_rand)
+            && group.host_filters.is_empty()
+            && (group.port_filters.is_empty() || group.port_filters.contains(&443))
+            && (group.proto == ProtoMask::default() || group.proto.udp)
+    })
+}
+
+fn describe_effective_group(group: &CustomGroupSpec, udp_applies: bool) -> Vec<String> {
+    let defaults = CustomGroupSpec::new(0);
+    let mut values = Vec::new();
+    // Report the final parsed settings rather than the tokens that wrote them.
+    // Flow-dependent values and Android socket limits are determined later.
+    macro_rules! changed {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if group.$field != defaults.$field {
+                    values.push(format!("{} = {:?}", stringify!($field), group.$field));
+                }
+            )*
+        };
+    }
+    macro_rules! optional {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if let Some(value) = &group.$field {
+                    values.push(format!("{} = {value}", stringify!($field)));
+                }
+            )*
+        };
+    }
+    changed!(
+        steps, proto, host_filters, port_filters, triggers, http_mod,
+        oob_data, fake_ttl, fake_offset, fake_tls_orig, fake_tls_rand,
+        fake_tls_dupsid, fake_tls_grease, fake_tls_padencap, fake_tls_rndsni,
+        fake_tls_randext, anti_16kb_window, tiny_mss, no_tlsrec, drop_quic,
+        quic_v2_upgrade, auto_mode_swap, circular,
+        circular_fails, circular_cooldown_secs,
+    );
+    optional!(
+        disorder_ttl, fake_sni, wssize_clamp, wssize_restore, rcvbuf_init,
+        rcvbuf_restore, drop_sack, custom_mss, timeout_ms, handshake_cap_bytes,
+        host_cache, tls_minor_ver,
+    );
+    if udp_applies {
+        changed!(udp_fake_count, quic_rand);
+    }
+    values
+}
+
+fn inspect_http_mod_replacement(
+    trace: &mut InspectionTrace,
+    input: &[String],
+    group_index: usize,
+    before: HttpModFlags,
+    after: HttpModFlags,
+) {
+    let removed: Vec<_> = [
+        ("hostcase", before.host_case, after.host_case),
+        ("domcase", before.dom_case, after.dom_case),
+        ("methodspace", before.method_space, after.method_space),
+        ("unixeol", before.unix_eol, after.unix_eol),
+        ("methodeol", before.method_eol, after.method_eol),
+    ]
+    .into_iter()
+    .filter_map(|(name, was_set, is_set)| (was_set && !is_set).then_some(name))
+    .collect();
+    if !removed.is_empty() {
+        trace.http_replacements.push(HttpModReplacement {
+            group: group_index + 1,
+            option: input.join(" "),
+            removed,
+        });
+    }
+}
+
+fn inspect_option(
+    trace: &mut InspectionTrace,
+    input: &[String],
+    group_index: usize,
+    changed: bool,
+    warnings: &[String],
+) {
+    if changed {
+        trace.accepted.push((group_index, input.join(" ")));
+    } else if warnings.is_empty() {
+        trace.warnings.push(format!(
+            "{}: no change (missing/invalid value, compatibility marker, or repeated setting)",
+            input[0],
+        ));
+    }
+    trace.warnings.extend_from_slice(warnings);
+}
+
 /// Tokenizes a ByeDPI command-line string honoring whitespace, single quotes, and double quotes.
 pub fn tokenize_args(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -899,6 +1079,13 @@ fn is_pos_token(s: &str) -> bool {
 /// Parses a ByeDPI / ByeByeDPI / Flowseal-compatible CLI strategy string into ordered
 /// `CustomGroupSpec` entries plus non-fatal warnings for unsupported root/WinDivert flags.
 pub fn parse_byedpi_strategy(raw: &str) -> Result<ParsedStrategyDsl, String> {
+    parse_byedpi_strategy_inner(raw, None)
+}
+
+fn parse_byedpi_strategy_inner(
+    raw: &str,
+    mut inspection: Option<&mut InspectionTrace>,
+) -> Result<ParsedStrategyDsl, String> {
     let tokens = tokenize_args(raw);
     if tokens.is_empty() {
         return Err("strategy is empty".to_owned());
@@ -946,12 +1133,16 @@ pub fn parse_byedpi_strategy(raw: &str) -> Result<ParsedStrategyDsl, String> {
     };
 
     while i < tokens.len() {
+        let token_start = i;
         let tok = tokens[i].trim();
         i += 1;
 
         if tok.is_empty() {
             continue;
         }
+        let prior = inspection
+            .as_ref()
+            .map(|_| (cur.clone(), groups.len(), warnings.len()));
 
         // Long flags (`--name` or `--name=value`)
         if let Some(long_body) = tok.strip_prefix("--") {
@@ -1268,6 +1459,41 @@ pub fn parse_byedpi_strategy(raw: &str) -> Result<ParsedStrategyDsl, String> {
                     push_warning(&mut warnings, format!("unknown option '--{other}' ignored"));
                 }
             }
+            if let Some((before, group_count, warning_count)) = prior
+                && let Some(inspection) = inspection.as_deref_mut()
+            {
+                let changed = cur != before || groups.len() != group_count;
+                let option = &tokens[token_start..i];
+                if matches!(name.as_str(), "udp-fake" | "quic-rand") {
+                    inspection.udp_options.push((group_count, option.join(" ")));
+                    continue;
+                }
+                if name == "mod-http" {
+                    inspect_http_mod_replacement(inspection, option, group_count, before.http_mod, cur.http_mod);
+                }
+                if name == "rcvbuf" {
+                    let value = eq_val.or_else(|| option.get(1).map(String::as_str));
+                    if value.is_none_or(|value| {
+                        value.split(':').any(|value| value.trim().parse::<u32>().is_err())
+                    }) {
+                        inspection.warnings.push(
+                            "--rcvbuf: missing or invalid buffer size; expected unsigned integers"
+                                .to_owned(),
+                        );
+                        if changed {
+                            inspection.accepted.push((group_count, option.join(" ")));
+                        }
+                        continue;
+                    }
+                }
+                inspect_option(
+                    inspection,
+                    option,
+                    group_count,
+                    changed,
+                    &warnings[warning_count..],
+                );
+            }
             continue;
         }
 
@@ -1443,6 +1669,25 @@ pub fn parse_byedpi_strategy(raw: &str) -> Result<ParsedStrategyDsl, String> {
                     push_warning(&mut warnings, format!("unknown flag '-{other}' ignored"));
                 }
             }
+            if let Some((before, group_count, warning_count)) = prior
+                && let Some(inspection) = inspection.as_deref_mut()
+            {
+                let option = &tokens[token_start..i];
+                if flag == 'a' {
+                    inspection.udp_options.push((group_count, option.join(" ")));
+                    continue;
+                }
+                if flag == 'M' {
+                    inspect_http_mod_replacement(inspection, option, group_count, before.http_mod, cur.http_mod);
+                }
+                inspect_option(
+                    inspection,
+                    option,
+                    group_count,
+                    cur != before || groups.len() != group_count,
+                    &warnings[warning_count..],
+                );
+            }
             continue;
         }
 
@@ -1464,7 +1709,11 @@ pub fn parse_byedpi_strategy(raw: &str) -> Result<ParsedStrategyDsl, String> {
             continue;
         }
 
-        push_warning(&mut warnings, format!("unexpected token '{tok}' ignored"));
+        let warning = format!("unexpected token '{tok}' ignored");
+        if let Some(inspection) = inspection.as_deref_mut() {
+            inspection.warnings.push(warning.clone());
+        }
+        push_warning(&mut warnings, warning);
     }
 
     let final_triggers = cur.triggers;
@@ -1809,7 +2058,102 @@ pub fn format_cascade_as_dsl(groups: &[DpiStrategyGenome]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inspection_separates_udp_flags_when_quic_is_blocked() {
+        let args = "-s1 --drop-quic -a1 --udp-fake=2 --quic-rand --quic-rand";
+        let report = inspect_byedpi_strategy(args);
+        assert_eq!(report.accepted, ["-s1", "--drop-quic"]);
+        assert_eq!(report.inactive, ["-a1", "--udp-fake=2", "--quic-rand", "--quic-rand"]);
+        assert!(report.warnings.is_empty());
+        assert!(!report.effective[0].iter().any(|entry| {
+            entry.starts_with("udp_fake_count") || entry.starts_with("quic_rand")
+        }));
+        let parsed = parse_byedpi_strategy(args).unwrap();
+        assert_eq!(parsed.groups[0].udp_fake_count, 2);
+        assert!(parsed.groups[0].quic_rand);
+    }
+
+    #[test]
+    fn inspection_exposes_only_the_matching_udp_group() {
+        let report = inspect_byedpi_strategy("-s1 -H example.test -a1 -Ac -s2 -a3 --quic-rand -Ac -s3 -a4");
+        assert_eq!(report.inactive, ["-a1", "-a4"]);
+        assert!(report.effective[0].iter().all(|value| !value.contains("udp_fake_count")));
+        assert!(report.effective[1].contains(&"udp_fake_count = 3".to_owned()));
+        assert!(report.effective[1].contains(&"quic_rand = true".to_owned()));
+        assert!(report.effective[2].iter().all(|value| !value.contains("udp_fake_count")));
+    }
+
+    #[test]
+    fn inspection_reports_http_modifiers_removed_within_each_group() {
+        let args = "-s1 -Mhd --mod-http d,e -Me -Ac -s2 -Mr -Mr";
+        let report = inspect_byedpi_strategy(args);
+        assert_eq!(report.groups, 2);
+        assert_eq!(report.http_replacements, [
+            HttpModReplacement {
+                group: 1,
+                option: "--mod-http d,e".into(),
+                removed: vec!["hostcase"],
+            },
+            HttpModReplacement {
+                group: 1,
+                option: "-Me".into(),
+                removed: vec!["domcase"],
+            },
+        ]);
+        let parsed = parse_byedpi_strategy(args).unwrap();
+        assert!(parsed.groups[0].http_mod.unix_eol);
+        assert!(!parsed.groups[0].http_mod.host_case);
+        assert!(!parsed.groups[0].http_mod.dom_case);
+        assert!(parsed.groups[1].http_mod.method_space);
+    }
     use super::*;
+
+    #[test]
+    fn inspection_reports_accepted_options_and_why_others_were_skipped() {
+        let raw = "-s1 --rcvbuf invalid --seqovl=12 --unknown-option --rcvbuf 4096";
+        let parsed = parse_byedpi_strategy(raw).expect("strategy with valid actions");
+        let report = inspect_byedpi_strategy(raw);
+
+        assert_eq!(report.groups, parsed.groups.len());
+        assert_eq!(report.accepted, ["-s1", "--rcvbuf 4096"]);
+        assert_eq!(parsed.groups[0].rcvbuf_init, Some(4096));
+        assert!(report.error.is_none());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("--rcvbuf") && w.contains("invalid")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("--seqovl") && w.contains("raw sockets")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("--unknown-option") && w.contains("ignored")));
+    }
+
+    #[test]
+    fn inspection_preserves_skip_reason_when_no_strategy_can_be_applied() {
+        let raw = "--rcvbuf invalid";
+        let report = inspect_byedpi_strategy(raw);
+
+        assert_eq!(report.groups, 0);
+        assert!(report.accepted.is_empty());
+        assert_eq!(report.error, parse_byedpi_strategy(raw).err());
+        assert!(report.warnings.iter().any(|w| w.contains("--rcvbuf")));
+    }
+
+    #[test]
+    fn inspection_marks_discarded_trailing_group_options() {
+        let report = inspect_byedpi_strategy("-s1 --auto --no-host-cache");
+
+        assert_eq!(report.groups, 1);
+        assert_eq!(report.accepted, ["-s1", "--auto"]);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("--no-host-cache") && w.contains("group has no actions")));
+    }
     use crate::DpiProfilePreset;
 
     #[test]
@@ -2120,3 +2464,12 @@ mod tests {
         );
     }
 }
+    #[test]
+    fn inspection_reports_final_numbers_after_clamping_and_overwriting() {
+        let report = inspect_byedpi_strategy("-s1 --rcvbuf 512 --rcvbuf 1:32 -Ac -s2 --rcvbuf 4096");
+        assert_eq!(report.groups, 2);
+        assert!(report.effective[0].contains(&"rcvbuf_init = 256".to_owned()));
+        assert!(report.effective[0].contains(&"rcvbuf_restore = 65536".to_owned()));
+        assert!(!report.effective[0].contains(&"rcvbuf_init = 512".to_owned()));
+        assert!(report.effective[1].contains(&"rcvbuf_init = 4096".to_owned()));
+    }

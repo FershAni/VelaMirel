@@ -6,6 +6,52 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OemBackgroundHelperTest {
+    @Test fun temporaryHyperOsReadingIsNotSavedAsALostExemption() {
+        val granted = AndroidChecks(true, true, false)
+        val first = granted.duringConfirmation(hyperOs = true, confirmed = false)
+        assertTrue(first.access(0, false).confirmingBattery)
+        val later = granted.copy(battery = false)
+        assertFalse(later.access(first.observedFlags(), true).batteryChanged)
+        assertFalse(later.access(2, true).batteryChanged)
+        val stable = granted.duringConfirmation(hyperOs = true, confirmed = true)
+        assertTrue(later.access(stable.observedFlags(), true).batteryChanged)
+        assertFalse(granted.duringConfirmation(hyperOs = false, confirmed = false).confirmingBattery)
+        assertFalse(later.duringConfirmation(hyperOs = true, confirmed = false).confirmingBattery)
+    }
+
+
+    @Test fun backgroundRestrictionDoesNotCancelTheBatteryExemptionOrDismissal() {
+        val earlier = AndroidChecks(notifications = true, battery = true, restricted = false)
+        val restricted = earlier.copy(restricted = true).access(earlier.observedFlags(), batteryReviewed = true)
+        assertTrue(restricted.backgroundChanged)
+        assertFalse(restricted.batteryChanged)
+        assertFalse(restricted.notificationsChanged)
+        assertTrue(OemBackgroundHelper.shouldShowPermissionsOnboarding(false, true, true, backgroundRestricted = true))
+        assertFalse(OemBackgroundHelper.shouldShowPermissionsOnboarding(true, true, true, backgroundRestricted = true))
+    }
+
+    @Test fun failedReadsAreNotReportedAsLossOfAccess() {
+        val previous = AndroidChecks(true, true, false).observedFlags()
+        val unknown = AndroidChecks(null, null, null).access(previous, batteryReviewed = true)
+        assertTrue(unknown.batteryUnavailable)
+        assertTrue(unknown.notificationsUnavailable)
+        assertFalse(unknown.batteryChanged)
+        assertFalse(unknown.notificationsChanged)
+        assertFalse(unknown.backgroundChanged)
+        assertTrue(unknown.batteryReviewed)
+    }
+
+    @Test fun onlyExplicitChangesToPreviouslyConfirmedChecksAreReported() {
+        val blocked = AndroidChecks(false, false, true)
+        assertEquals(0, blocked.observedFlags())
+        assertFalse(blocked.access(0, batteryReviewed = true).batteryChanged)
+        val history = AndroidChecks(null, true, null).observedFlags() or AndroidChecks(true, null, null).observedFlags()
+        val current = blocked.access(history, batteryReviewed = true)
+        assertTrue(current.batteryChanged)
+        assertTrue(current.notificationsChanged)
+        assertFalse(current.backgroundChanged)
+        assertFalse(AndroidChecks(true, true, false).access(history, batteryReviewed = true).batteryChanged)
+    }
 
     @Test
     fun classifyXiaomiFamily() {
@@ -106,6 +152,19 @@ class OemBackgroundHelperTest {
     }
 
     @Test
+    fun hiddenBatteryBannerDoesNotChangeThePermissionCheck() {
+        val androidExemption = false
+        assertFalse(
+            OemBackgroundHelper.shouldShowBatteryBanner(
+                ignoringBatteryOptimizations = androidExemption,
+                bannerAcknowledged = true,
+                anyEngineRunning = true,
+            )
+        )
+        assertFalse(OemBackgroundHelper.areSystemPermissionsReady(true, androidExemption))
+    }
+
+    @Test
     fun shouldShowPermissionsOnboardingCases() {
         // Fresh install or cleared data
         assertTrue(
@@ -113,7 +172,6 @@ class OemBackgroundHelperTest {
                 onboardingCompleted = false,
                 notificationsGranted = false,
                 batteryUnrestricted = false,
-                autostartConfirmed = false,
             )
         )
         // Partial setup still prompts onboarding until completed
@@ -121,17 +179,15 @@ class OemBackgroundHelperTest {
             OemBackgroundHelper.shouldShowPermissionsOnboarding(
                 onboardingCompleted = false,
                 notificationsGranted = true,
-                batteryUnrestricted = true,
-                autostartConfirmed = false,
+                batteryUnrestricted = false,
             )
         )
-        // All 3 permissions already granted
+        // Android-confirmed permissions are ready; OEM autostart is checked manually.
         assertFalse(
             OemBackgroundHelper.shouldShowPermissionsOnboarding(
                 onboardingCompleted = false,
                 notificationsGranted = true,
                 batteryUnrestricted = true,
-                autostartConfirmed = true,
             )
         )
         // User already completed or dismissed onboarding
@@ -140,19 +196,35 @@ class OemBackgroundHelperTest {
                 onboardingCompleted = true,
                 notificationsGranted = false,
                 batteryUnrestricted = false,
-                autostartConfirmed = false,
             )
         )
     }
 
     @Test
-    fun buildOemAutostartIntentsPrioritizesXiaomiAutostartAndCoversAllFamilies() {
+    fun oemReviewCanPromptWhenSystemPermissionsAreReady() {
+        assertTrue(OemBackgroundHelper.shouldShowPermissionsOnboarding(false, true, true, needsAutostartReview = true))
+        assertFalse(OemBackgroundHelper.shouldShowPermissionsOnboarding(true, true, true, needsAutostartReview = true))
+        assertFalse(OemBackgroundHelper.shouldShowPermissionsOnboarding(false, true, true, needsAutostartReview = false))
+    }
+
+    @Test
+    fun grantedNotificationsAloneDoNotCountAsBatteryExemption() {
+        assertFalse(OemBackgroundHelper.areSystemPermissionsReady(
+            notificationsGranted = true,
+            batteryUnrestricted = false,
+        ))
+        assertTrue(OemBackgroundHelper.areSystemPermissionsReady(
+            notificationsGranted = true,
+            batteryUnrestricted = true,
+        ))
+    }
+
+    @Test
+    fun xiaomiAutostartDoesNotPointToBatterySettingsAndOtherFamiliesRemainCovered() {
         val xiaomi = OemBackgroundHelper.autostartComponentTargets(OemFamily.XIAOMI_HYPEROS)
-        assertEquals(2, xiaomi.size)
+        assertEquals(1, xiaomi.size)
         assertEquals("com.miui.securitycenter", xiaomi[0].first)
         assertEquals("com.miui.permcenter.autostart.AutoStartManagementActivity", xiaomi[0].second)
-        assertEquals("com.miui.powerkeeper", xiaomi[1].first)
-        assertEquals("com.miui.powerkeeper.ui.HiddenAppsConfigActivity", xiaomi[1].second)
 
         val coveredFamilies = listOf(
             OemFamily.SAMSUNG_ONEUI,

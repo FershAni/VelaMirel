@@ -1,0 +1,12 @@
+<resources>
+    <string name="diag_action_retry_network">Run network test again</string>
+    <string name="diag_action_proxy_home">Go to proxy on Home</string>
+    <string name="diag_action_proxy_port">Show current port</string>
+    <string name="diag_action_clear_logs">Clear log</string>
+    <string name="diag_log_delete_info">This deletes entries from the current and previous Vela Mirel logs. Network cache and exported reports are kept.</string>
+    <string name="diag_network_reset_info">This clears automatic selection results, network history, DNS cache and WARP server history. Your settings and log are kept.</string>
+    <string name="diag_network_reset_confirm">Reset network cache?</string>
+    <string name="diag_files_delete_confirm">Delete temporary update files?</string>
+    <string name="diag_files_delete_info">Only temporary update files are deleted. The log, automatic selection results and settings are kept.</string>
+    <string name="diag_delete">Delete</string>
+</resources>

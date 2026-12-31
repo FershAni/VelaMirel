@@ -11,6 +11,7 @@ parking_lot.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+smoltcp.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

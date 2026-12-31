@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +23,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import app.velamirel.client.settings.SiteEdit
+import app.velamirel.client.settings.SiteEditError
+import app.velamirel.client.settings.SiteFilterRules
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +99,26 @@ private val PRESET_RU_MEDIA = listOf(
     "rutube.ru",
 )
 
+// Keep ordinary edits across Activity recreation without putting an unbounded paste in a Bundle.
+private val siteDraftSaver = Saver<String, String>(
+    save = { draft -> draft.takeIf { it.length <= 65_536 } },
+    restore = { it },
+)
+
+/** A callback from an old tab must never move sites in the newly selected list. */
+internal fun editSiteTab(
+    renderedTab: Int,
+    activeTab: Int,
+    warp: List<String>,
+    bypass: List<String>,
+    input: String,
+): SiteEdit? = when {
+    renderedTab != activeTab -> null
+    activeTab == 0 -> SiteFilterRules.add(warp, bypass, input)
+    activeTab == 1 -> SiteFilterRules.add(bypass, warp, input, addingWarp = false)
+    else -> null
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SiteFilterSheet(
@@ -96,47 +128,89 @@ fun SiteFilterSheet(
     onDismiss: () -> Unit,
     onApply: (warpDomainsCsv: String, bypassDomainsCsv: String) -> Unit,
 ) {
+    if (!visible) return
     val palette = LocalVelaPalette.current
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = via WARP, 1 = direct bypass
-    var draftInput by remember { mutableStateOf("") }
-    var warpDomains by remember { mutableStateOf(VelaSettingsStore.normalizeDomainList(initialWarpDomainsCsv)) }
-    var bypassDomains by remember { mutableStateOf(VelaSettingsStore.normalizeDomainList(initialBypassDomainsCsv)) }
+    var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var draftInput by rememberSaveable(stateSaver = siteDraftSaver) { mutableStateOf("") }
+    val initialWarp = remember(initialWarpDomainsCsv) { VelaSettingsStore.normalizeDomainList(initialWarpDomainsCsv) }
+    val initialBypass = remember(initialBypassDomainsCsv) { VelaSettingsStore.normalizeDomainList(initialBypassDomainsCsv) }
+    var warpDomains by rememberSaveable(initialWarp) { mutableStateOf(initialWarp) }
+    var bypassDomains by rememberSaveable(initialBypass) { mutableStateOf(initialBypass) }
+    val existingConflict = remember(warpDomains, bypassDomains) {
+        SiteFilterRules.directParent(warpDomains, bypassDomains)
+    }
+    var feedback by remember { mutableStateOf<SiteEdit?>(null) }
+    var pendingInput by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var discard by remember { mutableStateOf(false) }
+    val renderedTab = activeTab
+    val currentDomains = if (renderedTab == 0) warpDomains else bypassDomains
+    val clearArmed = confirmClear
 
-    LaunchedEffect(visible, initialWarpDomainsCsv, initialBypassDomainsCsv) {
-        if (visible) {
-            warpDomains = VelaSettingsStore.normalizeDomainList(initialWarpDomainsCsv)
-            bypassDomains = VelaSettingsStore.normalizeDomainList(initialBypassDomainsCsv)
-            draftInput = ""
+    LaunchedEffect(confirmClear) {
+        if (confirmClear) {
+            kotlinx.coroutines.delay(4_000)
+            confirmClear = false
         }
     }
 
-    fun addDomainsToActive(raw: String) {
-        val parsed = VelaSettingsStore.normalizeDomainList(raw)
-        if (parsed.isEmpty()) return
-        if (activeTab == 0) {
-            val merged = LinkedHashSet<String>(warpDomains)
-            merged.addAll(parsed)
-            warpDomains = merged.take(256)
-            // Mutual exclusion: moving a site to "via WARP" removes it from direct bypass
-            val addedSet = parsed.toSet()
-            bypassDomains = bypassDomains.filterNot { it in addedSet }
-        } else {
-            val merged = LinkedHashSet<String>(bypassDomains)
-            merged.addAll(parsed)
-            bypassDomains = merged.take(256)
-            // Mutual exclusion: moving a site to direct bypass removes it from "via WARP"
-            val addedSet = parsed.toSet()
-            warpDomains = warpDomains.filterNot { it in addedSet }
-        }
+    fun requestClose() {
+        confirmClear = false
+        if (discard) discard = false
+        else if (warpDomains != initialWarp || bypassDomains != initialBypass || draftInput.isNotBlank()) discard = true
+        else onDismiss()
     }
-
-    val currentDomains = if (activeTab == 0) warpDomains else bypassDomains
 
     MirrlyBottomSheet(
         visible = visible,
-        onDismiss = onDismiss,
-        title = stringResource(R.string.site_filter_title),
+        onDismiss = ::requestClose,
+        title = stringResource(if (discard) R.string.site_filter_unsaved else R.string.site_filter_title),
+        headerClose = !discard,
     ) {
+        // The dialog owns its own focus and IME. The Activity cannot clear this field.
+        val focus = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        fun selectTab(index: Int) {
+            if (activeTab == index) return
+            if (draftInput.isNotBlank()) {
+                pendingInput = true
+                return
+            }
+            activeTab = index
+            feedback = null
+            pendingInput = false
+            confirmClear = false
+            focus.clearFocus()
+        }
+
+        fun addDomainsToActive(raw: String, fromInput: Boolean = false): Boolean {
+            // Read both lists at tap time, including earlier edits in the same frame.
+            if (discard || raw.isBlank()) return false
+            val edit = editSiteTab(renderedTab, activeTab, warpDomains, bypassDomains, raw) ?: return false
+            feedback = edit
+            pendingInput = false
+            confirmClear = false
+            if (edit.error != null) return false
+            warpDomains = if (activeTab == 0) edit.selected else edit.other
+            bypassDomains = if (activeTab == 1) edit.selected else edit.other
+            if (fromInput) {
+                draftInput = ""
+                focus.clearFocus()
+                keyboard?.hide()
+            }
+            return true
+        }
+
+        if (discard) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MirrlyOutlinePill(stringResource(R.string.site_filter_keep), true, { discard = false })
+                MirrlyOutlinePill(stringResource(R.string.site_filter_discard), false, onDismiss)
+            }
+            return@MirrlyBottomSheet
+        }
         // 2-way selector tabs: via WARP vs direct bypass
         Row(
             modifier = Modifier
@@ -157,13 +231,13 @@ fun SiteFilterSheet(
             MirrlyOutlinePill(
                 label = warpLabel,
                 active = activeTab == 0,
-                onClick = { activeTab = 0 },
+                onClick = { selectTab(0) },
                 modifier = Modifier.weight(1f),
             )
             MirrlyOutlinePill(
                 label = bypassLabel,
                 active = activeTab == 1,
-                onClick = { activeTab = 1 },
+                onClick = { selectTab(1) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -183,6 +257,12 @@ fun SiteFilterSheet(
                 fontSize = 12.sp,
                 lineHeight = 16.sp,
             )
+            if (existingConflict != null) {
+                Text(
+                    stringResource(R.string.site_direct_parent, existingConflict.parent, existingConflict.child),
+                    color = palette.warning, fontSize = 12.sp, lineHeight = 16.sp,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -191,17 +271,26 @@ fun SiteFilterSheet(
             ) {
                 OutlinedTextField(
                     value = draftInput,
-                    onValueChange = { draftInput = it },
+                    onValueChange = {
+                        if (renderedTab != activeTab || discard) return@OutlinedTextField
+                        draftInput = it
+                        feedback = null
+                        pendingInput = false
+                        confirmClear = false
+                    },
                     placeholder = {
                         Text(
-                            text = stringResource(
-                                if (activeTab == 0) R.string.site_filter_warp_hint else R.string.site_filter_hint
-                            ),
-                            color = palette.textMuted,
-                            fontSize = 13.sp,
+                            text = stringResource(R.string.site_rule_hint),
+                            color = palette.textMuted, fontSize = 13.sp,
                         )
                     },
                     singleLine = true,
+                    isError = feedback?.error != null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (draftInput.isNotBlank()) addDomainsToActive(draftInput, fromInput = true)
+                        else focus.clearFocus()
+                    }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = palette.textPrimary,
                         unfocusedTextColor = palette.textPrimary,
@@ -215,10 +304,7 @@ fun SiteFilterSheet(
                     label = stringResource(R.string.action_add),
                     active = draftInput.isNotBlank(),
                     enabled = draftInput.isNotBlank(),
-                    onClick = {
-                        addDomainsToActive(draftInput)
-                        draftInput = ""
-                    },
+                    onClick = { addDomainsToActive(draftInput, fromInput = true) },
                 )
             }
 
@@ -290,6 +376,9 @@ fun SiteFilterSheet(
                             modifier = Modifier
                                 .velaFocusBorder(chipShape, palette.primary.copy(alpha = 0.55f), 1.dp)
                                 .springPress {
+                                    if (renderedTab != activeTab || discard) return@springPress
+                                    feedback = null
+                                    confirmClear = false
                                     if (activeTab == 0) {
                                         warpDomains = warpDomains.filterNot { it == host }
                                     } else {
@@ -327,31 +416,69 @@ fun SiteFilterSheet(
             }
         }
 
+        val edit = feedback
+        if (pendingInput || edit != null) {
+            val message = if (pendingInput) {
+                stringResource(R.string.site_filter_save_blocked)
+            } else {
+                val result = checkNotNull(edit)
+                when {
+                    result.blockedBy != null -> stringResource(
+                        R.string.site_direct_parent_rejected, result.blockedBy.parent, result.blockedBy.child,
+                    )
+                    result.error == SiteEditError.FULL -> stringResource(R.string.site_too_many, SiteFilterRules.MAX_SITES)
+                    result.error == SiteEditError.INVALID -> stringResource(R.string.site_bad_input)
+                    result.hosts.size == 1 -> stringResource(
+                        when {
+                            result.moved > 0 -> R.string.site_moved
+                            result.added > 0 -> R.string.site_added
+                            else -> R.string.site_duplicate
+                        }, result.hosts.first(),
+                    )
+                    result.moved + result.added == 0 -> stringResource(R.string.site_duplicates)
+                    else -> stringResource(R.string.site_added_count, result.added, result.moved)
+                }
+            }
+            Text(
+                text = message,
+                color = if (pendingInput || edit?.error != null) palette.warning else palette.primary,
+                fontSize = 12.sp, lineHeight = 16.sp,
+                maxLines = if (edit?.blockedBy != null) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 8.dp).heightIn(max = 86.dp).verticalScroll(rememberScrollState()),
+            )
+        }
         Spacer(Modifier.height(12.dp))
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             MirrlyOutlinePill(
-                label = stringResource(R.string.action_clear),
-                active = false,
+                label = stringResource(if (confirmClear) R.string.site_clear_confirm else R.string.action_clear),
+                active = confirmClear,
                 enabled = currentDomains.isNotEmpty(),
                 accentColor = if (currentDomains.isNotEmpty()) palette.warning else Color.Transparent,
                 onClick = {
-                    if (activeTab == 0) warpDomains = emptyList() else bypassDomains = emptyList()
+                    if (renderedTab != activeTab || discard) return@MirrlyOutlinePill
+                    if (!clearArmed || !confirmClear) confirmClear = true
+                    else {
+                        if (activeTab == 0) warpDomains = emptyList() else bypassDomains = emptyList()
+                        feedback = null
+                        confirmClear = false
+                    }
                 },
             )
             MirrlyOutlinePill(
                 label = stringResource(R.string.action_apply_selection),
                 active = true,
                 onClick = {
-                    if (draftInput.isNotBlank()) {
-                        addDomainsToActive(draftInput)
+                    if (renderedTab != activeTab || discard) return@MirrlyOutlinePill
+                    if (draftInput.isBlank() || addDomainsToActive(draftInput, fromInput = true)) {
+                        onApply(
+                            VelaSettingsStore.formatDomainList(warpDomains),
+                            VelaSettingsStore.formatDomainList(bypassDomains),
+                        )
                     }
-                    onApply(
-                        VelaSettingsStore.formatDomainList(warpDomains),
-                        VelaSettingsStore.formatDomainList(bypassDomains),
-                    )
                 },
             )
         }

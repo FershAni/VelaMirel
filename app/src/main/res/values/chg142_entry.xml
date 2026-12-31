@@ -1,0 +1,19 @@
+<resources>
+    <string name="entry_address_in_backup">The backup includes your saved WARP server address even when Auto is selected.</string>
+    <string name="entry_select_vpn_first">Proxy is selected for the next start. Choose VPN in Mode and network before switching.</string>
+    <string name="entry_permission_needed">VPN permission is required to start.</string>
+    <string name="entry_denied">VPN did not start. Allow the connection in Android.</string>
+    <string name="entry_failed">VPN could not start. Check your VPN settings and try again.</string>
+    <string name="entry_request">Request permission</string>
+    <string name="entry_request_again">Request again</string>
+    <string name="entry_background">Set up background operation</string>
+    <string name="entry_skip_setup">Continue without setup</string>
+    <string name="entry_switch_title">Change connection mode?</string>
+    <string name="entry_switch_live">Now · %1$s\nSelected · %2$s\nThe connection may be interrupted.</string>
+    <string name="entry_switch_stop">Now · %1$s\nSelected · %2$s\nTurn off the active VPN first. Start the new connection manually.</string>
+    <string name="entry_switch_to">Switch to %1$s</string>
+    <string name="entry_stop_to_select">Disconnect %1$s and select %2$s</string>
+    <string name="entry_switch_wait">Wait for the VPN to stop.</string>
+    <string name="entry_switch_failed">Could not confirm disconnection. Select the mode again.</string>
+    <string name="entry_switch_current">VPN · starting</string>
+</resources>

@@ -26,11 +26,19 @@ $abiMatrix = @(
     @{ Abi = "x86";         Machine = "Intel 80386";                   MinLoadHex = 0x1000 }
 )
 
-$shippedLibs = @("libvelacore.so", "libmirrlyengine.so", "libmasquevpn.so")
-$expectedExports = Get-Content (Join-Path $repoRoot "rust-core\expected-exports.txt") |
+$shippedLibs = @("libvelacore.so", "libmirrlyengine.so", "libmasquevpn.so", "libvelaxray.so")
+$coreExports = Get-Content (Join-Path $repoRoot "rust-core\expected-exports.txt") |
     ForEach-Object { $_.Trim() } |
     Where-Object { $_ -ne "" } |
     Sort-Object -Unique
+$expectedExportsByLib = @{
+    "libvelacore.so" = $coreExports
+    "libvelaxray.so" = @(
+        "Java_app_velamirel_xraylab_NativeBridge_open",
+        "Java_app_velamirel_xraylab_NativeBridge_close",
+        "Java_app_velamirel_xraylab_NativeBridge_healthEch"
+    )
+}
 
 foreach ($row in $abiMatrix) {
     $abi = $row.Abi
@@ -62,7 +70,8 @@ foreach ($row in $abiMatrix) {
             }
         }
 
-        if ($lib -eq "libvelacore.so") {
+        if ($expectedExportsByLib.ContainsKey($lib)) {
+            $expectedExports = $expectedExportsByLib[$lib]
             # 3. DT_NEEDED system-only check
             $needed = & $readelf -d $soPath |
                 Select-String "\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]" |
@@ -70,14 +79,14 @@ foreach ($row in $abiMatrix) {
             $allowedSystemLibs = @("libc.so", "libm.so", "libdl.so", "liblog.so")
             foreach ($dep in $needed) {
                 if ($dep -notin $allowedSystemLibs) {
-                    throw "$abi/libvelacore.so has non-system DT_NEEDED dependency: $dep"
+                    throw "$abi/$lib has non-system DT_NEEDED dependency: $dep"
                 }
             }
 
             # 4. Build-ID check
             $notes = & $readelf -n $soPath
             if (-not ($notes | Select-String "Build ID:\s+[0-9a-fA-F]{16,}")) {
-                throw "$abi/libvelacore.so is missing GNU Build-ID (--build-id=sha1)"
+                throw "$abi/$lib is missing GNU Build-ID (--build-id=sha1)"
             }
 
             # 5. Exported JNI boundary allowlist check
@@ -85,23 +94,27 @@ foreach ($row in $abiMatrix) {
                 ForEach-Object {
                     $parts = $_.Trim() -split "\s+"
                     if ($parts.Count -ge 8 -and
-                        $parts[3] -in @("FUNC", "OBJECT") -and
+                        ($lib -eq "libvelaxray.so" -or $parts[3] -in @("FUNC", "OBJECT")) -and
                         $parts[4] -in @("GLOBAL", "WEAK") -and
                         $parts[6] -ne "UND") {
                         # Strip optional @version suffix if present
-                        ($parts[7] -split "@")[0]
+                        $symbol = ($parts[7] -split "@")[0]
+                        if ($lib -eq "libvelaxray.so" -and $parts[3] -ne "FUNC") {
+                            throw "$abi/$lib exports non-function symbol: $symbol"
+                        }
+                        $symbol
                     }
                 } |
-                Where-Object { $_ -and $_ -notin @("__bss_start", "_edata", "_end") } |
-                Sort-Object -Unique
+                Where-Object { $_ -and ($lib -eq "libvelaxray.so" -or $_ -notin @("__bss_start", "_edata", "_end")) } |
+                Sort-Object -CaseSensitive -Unique
 
-            $missing = $expectedExports | Where-Object { $_ -notin $actualExports }
-            $unexpected = $actualExports | Where-Object { $_ -notin $expectedExports }
+            $missing = $expectedExports | Where-Object { $_ -cnotin $actualExports }
+            $unexpected = $actualExports | Where-Object { $_ -cnotin $expectedExports }
             if ($missing.Count -gt 0) {
-                throw "$abi/libvelacore.so is missing expected JNI exports: $($missing -join ', ')"
+                throw "$abi/$lib is missing expected JNI exports: $($missing -join ', ')"
             }
             if ($unexpected.Count -gt 0) {
-                throw "$abi/libvelacore.so leaked unexpected dynamic exports: $($unexpected -join ', ')"
+                throw "$abi/$lib leaked unexpected dynamic exports: $($unexpected -join ', ')"
             }
         }
 

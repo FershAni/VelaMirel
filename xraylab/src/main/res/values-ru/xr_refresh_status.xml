@@ -1,0 +1,9 @@
+<resources>
+    <string name="xr_doc_json_links">Список ссылок JSON</string>
+    <string name="xr_refresh_sources">Обновлено подписок · %1$d из %2$d</string>
+    <string name="xr_refresh_empty">Нет включённых подписок для обновления.</string>
+    <string name="xr_saved_catalog">Используется сохранённый список</string>
+    <string name="xr_last_subscription_update">Последнее успешное обновление · %1$s</string>
+    <string name="xr_server_retry">Повтор возможен после %1$s.</string>
+    <string name="xr_recovery_queued">Запланирована одна повторная проверка недоступных источников. Она пройдёт при наличии сети, не раньше чем через 15 минут.</string>
+</resources>

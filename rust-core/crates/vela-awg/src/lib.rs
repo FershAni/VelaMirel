@@ -2,6 +2,7 @@
 //! clean-room `/v0a5641/reg` enrollment, and 3-phase low-TTL STUN decoy burst anti-ML TSPU cascade.
 
 pub mod crypto;
+mod endpoint_history;
 pub mod enroll;
 pub mod stun_burst;
 pub mod tunnel;
@@ -12,6 +13,7 @@ pub use crypto::{
     NoiseSession, NoiseWireConfig, decode_b64_key32, encode_b64, generate_x25519_keypair,
     parse_client_id_reserved,
 };
+pub use endpoint_history::{clear_endpoint_history, set_personal_warp_hint};
 pub use enroll::{
     AwgEnrolledIdentity, VERIFIED_CF_REG_BOOTSTRAP_V4, enroll_warp_account,
     enroll_warp_account_blocking, parse_reg_response,

@@ -1,0 +1,30 @@
+<resources>
+    <string name="finder_title">Поиск подписок</string>
+    <string name="finder_close">Закрыть</string>
+    <string name="finder_mine">Мои</string>
+    <string name="finder_github">GitHub</string>
+    <string name="finder_wifi">Wi-Fi</string>
+    <string name="finder_mobile">Мобильная сеть</string>
+    <string name="finder_ethernet">Ethernet</string>
+    <string name="finder_other_network">Другая сеть</string>
+    <string name="finder_searching">Ищем репозитории…</string>
+    <string name="finder_reading_links">Ищем подписки в репозитории…</string>
+    <string name="finder_loading_preview">Загружаем подписку для просмотра…</string>
+    <string name="finder_checking">Проверяем серверы…</string>
+    <string name="finder_progress">Проверено %1$d из %2$d</string>
+    <string name="finder_cancel">Отменить</string>
+    <string name="finder_offline">Нет сети. Для поиска на GitHub и проверки серверов подключитесь к интернету.</string>
+    <string name="finder_vpn">Отключите VPN, чтобы выбрать профиль, проверить серверы или искать на GitHub.</string>
+    <string name="finder_changed">Сеть изменилась. Повторите попытку в новой сети.</string>
+    <string name="finder_limit">GitHub временно ограничил число запросов. Попробуйте позже.</string>
+    <string name="finder_unavailable">Не удалось загрузить данные. Проверьте подключение и повторите попытку.</string>
+    <string name="finder_invalid">Не удалось прочитать данные. Попробуйте другой источник.</string>
+    <string name="finder_no_links">В этом репозитории не нашли подходящих подписок. Выберите другой.</string>
+    <string name="finder_no_profiles">Нет подходящих серверов. Выберите другую подписку или измените фильтр.</string>
+    <string name="finder_busy">Дождитесь завершения текущей операции и повторите попытку.</string>
+    <string name="finder_bad_query">Введите ключевые слова без ссылок и личных данных.</string>
+    <string name="finder_cancelled">Операция отменена.</string>
+    <string name="finder_confirm">Добавить подписку?</string>
+    <string name="finder_confirm_info">Перед сохранением Vela загрузит файл ещё раз. Его содержимое может измениться. Доверяйте только знакомым авторам.</string>
+    <string name="finder_confirm_add">Добавить</string>
+</resources>

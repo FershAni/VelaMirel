@@ -42,6 +42,7 @@ enum class StrategyProbeProfile {
     YOUTUBE,
     FULL,
     CUSTOM,
+    GITHUB,
 }
 
 enum class BatchTestStatus {
@@ -49,6 +50,7 @@ enum class BatchTestStatus {
     TESTING,
     OK_PQ,
     OK_TLS,
+    PARTIAL,
     FAILED,
 }
 
@@ -97,11 +99,34 @@ object RemoteStrategyCatalog {
         "instagram.com",
     )
 
+    val GITHUB_PROBE_DOMAINS: List<String> = listOf(
+        "github.com",
+        "github.githubassets.com",
+        "raw.githubusercontent.com",
+        "avatars.githubusercontent.com",
+        "api.github.com",
+    )
+
     fun domainsForProfile(profile: StrategyProbeProfile, customRaw: String): List<String> = when (profile) {
         StrategyProbeProfile.FAST -> emptyList()
         StrategyProbeProfile.YOUTUBE -> YOUTUBE_PROBE_DOMAINS
         StrategyProbeProfile.FULL -> FULL_PROBE_DOMAINS
+        StrategyProbeProfile.GITHUB -> GITHUB_PROBE_DOMAINS
         StrategyProbeProfile.CUSTOM -> parseCustomDomainsText(customRaw).ifEmpty { YOUTUBE_PROBE_DOMAINS }
+    }
+
+    internal fun usesCustomDomainFallback(profile: StrategyProbeProfile, raw: String): Boolean =
+        profile == StrategyProbeProfile.CUSTOM && parseCustomDomainsText(raw).isEmpty()
+
+    // Rust only attempts an HTTP body transfer in the fast probe or when www.youtube.com is requested.
+    internal fun checksTlsOnly(domains: List<String>): Boolean =
+        domains.isNotEmpty() && "www.youtube.com" !in domains
+
+    internal fun probeStatus(domains: List<String>, result: CustomStrategyProbeResult?): BatchTestStatus = when {
+        result?.ok != true -> BatchTestStatus.FAILED
+        checksTlsOnly(domains) && result.domainsPassed < maxOf(domains.size, result.domainsTotal) -> BatchTestStatus.PARTIAL
+        result.pqTlsOk -> BatchTestStatus.OK_PQ
+        else -> BatchTestStatus.OK_TLS
     }
 
     fun parseCustomDomainsText(raw: String): List<String> {
@@ -112,7 +137,7 @@ object RemoteStrategyCatalog {
             if (h.isEmpty()) continue
             if (h.startsWith("https://")) h = h.removePrefix("https://")
             if (h.startsWith("http://")) h = h.removePrefix("http://")
-            h = h.substringBefore('/').substringBefore(':').trimEnd('.')
+            h = h.substringBefore('/').substringBefore('?').substringBefore('#').substringBefore(':').trimEnd('.')
             if (h.length !in 3..253 || !h.contains('.') || h.contains("..")) continue
             if (!h.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' }) continue
             if (seen.add(h)) {
@@ -235,7 +260,9 @@ object RemoteStrategyCatalog {
         )
 
     private fun passRatioKey(item: BatchStrategyTestState): Int {
-        if (item.status != BatchTestStatus.OK_PQ && item.status != BatchTestStatus.OK_TLS) return -1
+        if (item.status != BatchTestStatus.OK_PQ && item.status != BatchTestStatus.OK_TLS &&
+            item.status != BatchTestStatus.PARTIAL
+        ) return -1
         val res = item.result ?: return -1
         if (res.domainsTotal <= 0) return 10_000
         return (res.domainsPassed * 10_000) / res.domainsTotal
@@ -244,9 +271,10 @@ object RemoteStrategyCatalog {
     private fun statusRank(item: BatchStrategyTestState): Int = when (item.status) {
         BatchTestStatus.OK_PQ -> if (!item.entry.validation.hasOob) 0 else 1
         BatchTestStatus.OK_TLS -> if (!item.entry.validation.hasOob) 2 else 3
-        BatchTestStatus.TESTING -> 4
-        BatchTestStatus.PENDING -> 5
-        BatchTestStatus.FAILED -> 6
+        BatchTestStatus.PARTIAL -> 4
+        BatchTestStatus.TESTING -> 5
+        BatchTestStatus.PENDING -> 6
+        BatchTestStatus.FAILED -> 7
     }
 
     private fun parseJsonCandidates(trimmed: String): List<Pair<String?, String>> {

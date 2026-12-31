@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -27,24 +28,34 @@ import app.velamirel.client.ui.mirrly.MirrlyBottomSheet
 import app.velamirel.client.ui.mirrly.MirrlyGroupCard
 import app.velamirel.client.ui.mirrly.MirrlyHairlineDivider
 import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
+import app.velamirel.client.ui.mirrly.MirrlySwitchRow
+import app.velamirel.client.vpn.BackgroundAccess
 import app.velamirel.client.vpn.OemBackgroundHelper
+import app.velamirel.client.vpn.OemFamily
 
 @Composable
 fun PermissionsOnboardingSheet(
     visible: Boolean,
     notificationsGranted: Boolean,
     batteryUnrestricted: Boolean,
-    batteryBannerDismissed: Boolean,
-    autostartConfirmed: Boolean,
+    autostartReviewed: Boolean,
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAutostartSettings: () -> Unit,
+    onSetAutostartReviewed: (Boolean) -> Unit,
+    backgroundAccess: BackgroundAccess,
+    onOpenOemBackgroundSettings: () -> Unit,
+    onSetBatteryReviewed: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalVelaPalette.current
     val oemProfile = OemBackgroundHelper.currentProfile()
-    val batteryReady = batteryUnrestricted || batteryBannerDismissed
-    val allReady = notificationsGranted && batteryReady && autostartConfirmed
+    val hyperOs = oemProfile.family == OemFamily.XIAOMI_HYPEROS
+    val context = LocalContext.current
+    val reviewed = (!oemProfile.aggressiveBgKiller || autostartReviewed) &&
+        (!hyperOs || backgroundAccess.batteryReviewed)
+    val ready = notificationsGranted && batteryUnrestricted && !backgroundAccess.confirmingBattery && reviewed &&
+        backgroundAccess.restricted != true && !backgroundAccess.restrictionUnavailable
 
     MirrlyBottomSheet(
         visible = visible,
@@ -58,18 +69,17 @@ fun PermissionsOnboardingSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = stringResource(R.string.onboarding_perm_subtitle),
-                color = palette.textMuted,
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp,
-            )
-
             MirrlyGroupCard {
                 PermissionStepRow(
                     iconRes = R.drawable.ic_vela_notification,
                     title = stringResource(R.string.onboarding_perm_notif_title),
-                    description = stringResource(R.string.onboarding_perm_notif_desc),
+                    description = stringResource(
+                        when {
+                            backgroundAccess.notificationsUnavailable -> R.string.power211_unavailable
+                            backgroundAccess.notificationsChanged -> R.string.power211_notifications_changed
+                            else -> R.string.onboarding_perm_notif_desc
+                        },
+                    ),
                     granted = notificationsGranted,
                     grantedLabel = stringResource(R.string.onboarding_perm_granted_badge),
                     actionLabel = stringResource(R.string.onboarding_perm_grant_btn),
@@ -79,69 +89,110 @@ fun PermissionsOnboardingSheet(
                 PermissionStepRow(
                     iconRes = R.drawable.ic_vela_settings,
                     title = stringResource(R.string.onboarding_perm_battery_title),
-                    description = stringResource(R.string.onboarding_perm_battery_desc),
-                    granted = batteryReady,
-                    grantedLabel = stringResource(R.string.onboarding_perm_granted_badge),
-                    actionLabel = stringResource(R.string.onboarding_perm_grant_btn),
+                    description = stringResource(
+                        when {
+                            backgroundAccess.batteryUnavailable -> R.string.power211_unavailable
+                            backgroundAccess.confirmingBattery -> R.string.power211_confirming
+                            hyperOs && backgroundAccess.batteryChanged -> R.string.power211_hyper_changed
+                            hyperOs && !batteryUnrestricted -> R.string.power211_hyper_status
+                            backgroundAccess.batteryChanged -> R.string.power211_battery_changed
+                            batteryUnrestricted -> R.string.onboarding_perm_battery_desc
+                            else -> R.string.onboarding_perm_battery_unconfirmed
+                        },
+                    ),
+                    granted = batteryUnrestricted,
+                    grantedLabel = stringResource(
+                        if (backgroundAccess.confirmingBattery) R.string.power211_checking
+                        else R.string.onboarding_perm_battery_confirmed,
+                    ),
+                    actionLabel = stringResource(R.string.onboarding_perm_open_settings),
                     onAction = onOpenBatterySettings,
                 )
-                MirrlyHairlineDivider()
-                PermissionStepRow(
-                    iconRes = R.drawable.ic_vela_autopilot,
-                    title = stringResource(R.string.onboarding_perm_autostart_title, oemProfile.displayName),
-                    description = stringResource(R.string.onboarding_perm_autostart_desc),
-                    granted = autostartConfirmed,
-                    grantedLabel = stringResource(R.string.onboarding_perm_configured_badge),
-                    actionLabel = stringResource(R.string.onboarding_perm_setup_btn),
-                    onAction = onOpenAutostartSettings,
+                if (backgroundAccess.restricted != null || backgroundAccess.restrictionUnavailable) {
+                    MirrlyHairlineDivider()
+                    PermissionStepRow(
+                        iconRes = R.drawable.ic_vela_settings,
+                        title = stringResource(R.string.power211_background),
+                        description = stringResource(
+                            when {
+                                backgroundAccess.restrictionUnavailable -> R.string.power211_unavailable
+                                backgroundAccess.backgroundChanged -> R.string.power211_background_changed
+                                backgroundAccess.restricted == true -> R.string.power211_background_blocked
+                                else -> R.string.power211_background_ok
+                            },
+                        ),
+                        granted = backgroundAccess.restricted == false,
+                        grantedLabel = stringResource(R.string.power211_clear),
+                        actionLabel = stringResource(R.string.onboarding_perm_open_settings),
+                        onAction = { OemBackgroundHelper.openAppDetails(context) },
+                    )
+                }
+            }
+            if (oemProfile.aggressiveBgKiller) {
+                Text(
+                    text = stringResource(R.string.power211_review_note),
+                    color = palette.textMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
                 )
+                MirrlyGroupCard {
+                    if (hyperOs) {
+                        PermissionStepRow(
+                            iconRes = R.drawable.ic_vela_settings,
+                            title = stringResource(R.string.power211_oem_title, oemProfile.displayName),
+                            description = stringResource(R.string.power211_oem_desc),
+                            granted = false,
+                            grantedLabel = stringResource(R.string.onboarding_perm_granted_badge),
+                            actionLabel = stringResource(R.string.onboarding_perm_open_settings),
+                            onAction = onOpenOemBackgroundSettings,
+                        )
+                        MirrlySwitchRow(
+                            iconRes = R.drawable.ic_vela_settings,
+                            title = stringResource(R.string.power211_review_battery),
+                            checked = backgroundAccess.batteryReviewed,
+                            onCheckedChange = onSetBatteryReviewed,
+                        )
+                        MirrlyHairlineDivider()
+                    }
+                    PermissionStepRow(
+                        iconRes = R.drawable.ic_vela_autopilot,
+                        title = stringResource(
+                            if (hyperOs) R.string.power211_autostart else R.string.onboarding_perm_autostart_title,
+                            oemProfile.displayName,
+                        ),
+                        description = stringResource(
+                            if (autostartReviewed) R.string.onboarding_perm_autostart_reviewed_desc
+                            else R.string.onboarding_perm_autostart_desc
+                        ),
+                        granted = false,
+                        grantedLabel = stringResource(R.string.onboarding_perm_granted_badge),
+                        actionLabel = stringResource(R.string.onboarding_perm_open_settings),
+                        onAction = onOpenAutostartSettings,
+                    )
+                    MirrlyHairlineDivider()
+                    MirrlySwitchRow(
+                        iconRes = R.drawable.ic_vela_autopilot,
+                        title = stringResource(R.string.onboarding_perm_autostart_reviewed),
+                        checked = autostartReviewed,
+                        onCheckedChange = onSetAutostartReviewed,
+                    )
+                }
             }
 
-            Text(
-                text = stringResource(R.string.onboarding_perm_saved_note),
-                color = palette.textMuted,
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp,
-            )
         }
 
-        if (allReady) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 14.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                MirrlyOutlinePill(
-                    label = stringResource(R.string.action_done),
-                    active = true,
-                    onClick = onDismiss,
-                )
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-            ) {
-                MirrlyOutlinePill(
-                    label = stringResource(R.string.action_later),
-                    active = false,
-                    onClick = onDismiss,
-                )
-                MirrlyOutlinePill(
-                    label = stringResource(R.string.onboarding_perm_grant_next),
-                    active = true,
-                    onClick = {
-                        when {
-                            !notificationsGranted -> onRequestNotifications()
-                            !batteryReady -> onOpenBatterySettings()
-                            else -> onOpenAutostartSettings()
-                        }
-                    },
-                )
-            }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 14.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            MirrlyOutlinePill(
+                label = stringResource(if (ready) R.string.action_done else R.string.entry_skip_setup),
+                maxLines = Int.MAX_VALUE,
+                active = true,
+                onClick = onDismiss,
+            )
         }
     }
 }
@@ -161,7 +212,7 @@ private fun PermissionStepRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
     ) {
         Icon(
             painter = painterResource(iconRes),
@@ -183,25 +234,24 @@ private fun PermissionStepRow(
             Text(
                 text = description,
                 color = palette.textMuted,
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
             )
-        }
-        Spacer(Modifier.width(10.dp))
-        if (granted) {
-            Text(
-                text = grantedLabel,
-                color = palette.primary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        } else {
-            MirrlyOutlinePill(
-                label = actionLabel,
-                active = true,
-                onClick = onAction,
-            )
+            if (granted) {
+                Text(
+                    text = grantedLabel,
+                    color = palette.primary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            } else {
+                MirrlyOutlinePill(
+                    label = actionLabel,
+                    active = true,
+                    onClick = onAction,
+                    maxLines = Int.MAX_VALUE,
+                )
+            }
         }
     }
 }

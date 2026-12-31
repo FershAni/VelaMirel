@@ -75,7 +75,24 @@ impl StrategyGenomeLearner {
         self.split_phase = 0;
     }
 
+    pub(crate) fn reanchor(&mut self, sample: DpiCounterSample) {
+        self.last_sample = Some(sample);
+        self.degraded_ticks = 0;
+    }
+
     pub fn evaluate_tick(&mut self, sample: DpiCounterSample, now_ms: u64) -> LearnerDecision {
+        let mut decision = self.monitor_tick(sample, now_ms, None);
+        if !decision.mutated {
+            decision.active_cascade.clone_from(&self.active_cascade);
+        }
+        decision
+    }
+
+    /// The coordinator needs a copy only when actually applying a change.
+    /// Capture the last verified state lazily, before updating the learner.
+    pub(crate) fn monitor_tick(
+        &mut self, sample: DpiCounterSample, now_ms: u64, checkpoint: Option<&mut Vec<DpiStrategyGenome>>,
+    ) -> LearnerDecision {
         let Some(prev) = self.last_sample else {
             self.last_sample = Some(sample);
             return LearnerDecision {
@@ -83,20 +100,21 @@ impl StrategyGenomeLearner {
                 recommend_warp_rescue: false,
                 request_silent_rescan: false,
                 reason: "baseline_captured",
-                active_cascade: self.active_cascade.clone(),
+                active_cascade: Vec::new(),
                 mutation_generation: self.mutation_generation,
             };
         };
         self.last_sample = Some(sample);
 
         // Counter reset (engine restarted) resets deltas cleanly without false alarms
-        if sample.total_connections < prev.total_connections {
+        if crate::runtime_quality::regressed(sample, prev) {
+            self.degraded_ticks = 0;
             return LearnerDecision {
                 mutated: false,
                 recommend_warp_rescue: false,
                 request_silent_rescan: false,
                 reason: "counters_reset",
-                active_cascade: self.active_cascade.clone(),
+                active_cascade: Vec::new(),
                 mutation_generation: self.mutation_generation,
             };
         }
@@ -124,7 +142,7 @@ impl StrategyGenomeLearner {
                 recommend_warp_rescue: false,
                 request_silent_rescan: false,
                 reason: "healthy",
-                active_cascade: self.active_cascade.clone(),
+                active_cascade: Vec::new(),
                 mutation_generation: self.mutation_generation,
             };
         }
@@ -138,6 +156,9 @@ impl StrategyGenomeLearner {
         if d_throttled >= 2 || (self.mutation_generation > 0 && d_throttled > 0) {
             self.degraded_ticks = self.degraded_ticks.saturating_add(1);
             if cooldown_ready {
+                if let Some(previous) = checkpoint {
+                    previous.clone_from(&self.active_cascade);
+                }
                 let (mutated, silent_rescan) = if self.mutation_generation == 0 {
                     (self.apply_16kb_anti_shaping_mutation(), false)
                 } else {
@@ -152,7 +173,7 @@ impl StrategyGenomeLearner {
                     recommend_warp_rescue: recommend,
                     request_silent_rescan: silent_rescan && !recommend,
                     reason: "anti_16kb_mutated",
-                    active_cascade: self.active_cascade.clone(),
+                    active_cascade: if mutated { self.active_cascade.clone() } else { Vec::new() },
                     mutation_generation: self.mutation_generation,
                 };
             }
@@ -161,7 +182,7 @@ impl StrategyGenomeLearner {
                 recommend_warp_rescue: false,
                 request_silent_rescan: false,
                 reason: "cooldown_16kb_hold",
-                active_cascade: self.active_cascade.clone(),
+                active_cascade: Vec::new(),
                 mutation_generation: self.mutation_generation,
             };
         }
@@ -179,6 +200,9 @@ impl StrategyGenomeLearner {
         if handshake_failing {
             self.degraded_ticks = self.degraded_ticks.saturating_add(1);
             if cooldown_ready {
+                if let Some(previous) = checkpoint {
+                    previous.clone_from(&self.active_cascade);
+                }
                 self.mutate_client_hello_desync();
                 self.last_mutation_ms = now_ms;
                 let recommend = self.mutation_generation >= MAX_MUTATIONS_BEFORE_WARP_HINT
@@ -201,7 +225,7 @@ impl StrategyGenomeLearner {
                 recommend_warp_rescue: false,
                 request_silent_rescan: false,
                 reason: "cooldown_handshake_hold",
-                active_cascade: self.active_cascade.clone(),
+                active_cascade: Vec::new(),
                 mutation_generation: self.mutation_generation,
             };
         }
@@ -213,7 +237,7 @@ impl StrategyGenomeLearner {
             recommend_warp_rescue: recommend,
             request_silent_rescan: false,
             reason: "idle_stable",
-            active_cascade: self.active_cascade.clone(),
+            active_cascade: Vec::new(),
             mutation_generation: self.mutation_generation,
         }
     }
@@ -227,7 +251,8 @@ impl StrategyGenomeLearner {
             return None;
         };
         self.last_sample = Some(sample);
-        if sample.total_connections < prev.total_connections {
+        if crate::runtime_quality::regressed(sample, prev) {
+            self.degraded_ticks = 0;
             return None;
         }
         let d_ok = sample.handshake_ok.saturating_sub(prev.handshake_ok);
@@ -246,6 +271,7 @@ impl StrategyGenomeLearner {
             && d_zero_eof == 0
             && d_rst == 0
             && d_blackhole == 0
+            && sample.syn_timeout_count == prev.syn_timeout_count
         {
             self.degraded_ticks = 0;
             Some(true)

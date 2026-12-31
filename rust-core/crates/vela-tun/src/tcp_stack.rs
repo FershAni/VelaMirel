@@ -2,7 +2,8 @@
 //! `vela-dpi` cascades or `libmirrlyengine.so` Telegram SOCKS5 uplink without localhost hops,
 //! while intercepting `:53` Smart-DNS and `:443` QUIC in fast L3 paths.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -18,13 +19,15 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use vela_awg::{
     AwgControlEvent, AwgTunnelConfig, AwgTunnelHandle, WarpDegradationCache,
-    spawn_awg_tunnel_on_current_runtime,
+    tunnel::{AwgWriteWatch, spawn_awg_tunnel_with_writes},
 };
+#[cfg(test)]
+use vela_awg::spawn_awg_tunnel_on_current_runtime;
 use vela_dns::{SmartDnsConfig, SmartDnsResolver};
 use vela_dpi::sys::{
     ConnectedSocketOptions, connect_protected_tcp, emit_log, release_post_handshake_clamps,
@@ -39,13 +42,54 @@ use crate::is_telegram_dc_ip;
 use crate::l3_nat;
 use crate::l3_udp::{build_l3_udp_packet, parse_l3_tcp_initial_syn, parse_l3_udp};
 
+#[path = "warp_dns_tcp.rs"]
+mod warp_dns_tcp;
+#[path = "hybrid_tcp.rs"]
+mod hybrid_tcp;
+#[path = "hybrid_replies.rs"]
+mod hybrid_replies;
+#[path = "dns_window.rs"]
+mod dns_window;
+#[path = "dpi_idle.rs"]
+mod dpi_idle;
+#[path = "gfe_lookup.rs"]
+mod gfe_lookup;
+#[path = "relay_timing.rs"]
+mod relay_timing;
+pub use warp_dns_tcp::probe_masque_dns;
+#[cfg(any(unix, test))]
+#[path = "masque_dns_server.rs"]
+mod masque_dns_server;
+#[cfg(any(unix, test))]
+#[path = "masque_udp_retry.rs"]
+mod masque_udp_retry;
+#[cfg(unix)]
+#[path = "masque_bridge.rs"]
+mod masque_bridge;
+#[cfg(unix)]
+pub use masque_bridge::MasqueBridge;
+
+#[path = "route_log.rs"]
+mod route_log;
+#[path = "client_delivery.rs"]
+mod client_delivery;
+#[cfg(any(unix, test))]
+#[path = "dpi_input.rs"]
+mod dpi_input;
+#[path = "video_trial.rs"]
+mod video_trial;
+#[path = "quic_health.rs"]
+mod quic_health;
+#[path = "direct_quic.rs"]
+mod direct_quic;
+
 const MAX_ACTIVE_TUN_TCP_SOCKETS: usize = 384;
 const MAX_CONCURRENT_DNS_TASKS: usize = 128;
 const MAX_UDP_NAT_FLOWS: usize = 64;
 const UDP_NAT_IDLE_SECS: u64 = 30;
 const SMOL_TCP_BUF_BYTES: usize = 262_144;
 const FLOW_CHANNEL_DEPTH: usize = 128;
-const DEAD_VIDEO_CDN_TTL_SECS: u64 = 300;
+const DEAD_VIDEO_CDN_TTL_SECS: u64 = 90;
 const MAX_DEAD_VIDEO_CDN_IPS: usize = 128;
 const MAX_DEAD_VIDEO_CDN_CLUSTERS: usize = 2;
 const MAX_PROVEN_VIDEO_CDN_CLUSTERS: usize = 64;
@@ -87,6 +131,8 @@ pub enum TunWarpMode {
     Disabled = 0,
     SelectiveSplit = 1,
     FullTunnel = 2,
+    /// Optional HTTPS route to the Telegram web frontend in an otherwise direct DPI session.
+    TelegramWeb = 3,
 }
 
 impl TunWarpMode {
@@ -94,6 +140,7 @@ impl TunWarpMode {
         match code {
             1 => Self::SelectiveSplit,
             2 => Self::FullTunnel,
+            3 => Self::TelegramWeb,
             _ => Self::Disabled,
         }
     }
@@ -103,13 +150,19 @@ impl TunWarpMode {
             Self::Disabled => "disabled",
             Self::SelectiveSplit => "selective_split",
             Self::FullTunnel => "full_tunnel",
+            Self::TelegramWeb => "telegram_web",
         }
+    }
+
+    fn uses_direct_policy(self) -> bool {
+        matches!(self, Self::Disabled | Self::TelegramWeb)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct TunRouterConfig {
     pub mtu: usize,
+    pub dpi_only: bool,
     pub dpi_preset: DpiProfilePreset,
     pub is_mobile: bool,
     pub mirrly_socks5_port: u16,
@@ -121,6 +174,7 @@ impl Default for TunRouterConfig {
     fn default() -> Self {
         Self {
             mtu: 1280,
+            dpi_only: false,
             dpi_preset: DpiProfilePreset::AutoBalanced,
             is_mobile: false,
             mirrly_socks5_port: 0,
@@ -137,9 +191,11 @@ pub struct TunTelemetry {
     pub dpi_routed_flows: AtomicU64,
     pub telegram_routed_flows: AtomicU64,
     pub dropped_quic_packets: AtomicU64,
+    direct_quic: Arc<quic_health::QuicHealth>,
     pub tun_rx_packets: AtomicU64,
     pub tun_tx_packets: AtomicU64,
     pub warp_routed_packets: AtomicU64,
+    telegram_warp_udp: AtomicU64,
     pub warp_mss_clamped: AtomicU64,
 }
 
@@ -163,8 +219,10 @@ impl TunTelemetry {
             ),
             None => (0, false, 0, 0, 0, false),
         };
+        let sample = awg.map(|h| h.telemetry.sample_snapshot()).unwrap_or_default();
+        let quic = self.direct_quic.snapshot();
         format!(
-            "{{\"running\":{},\"preset\":\"{}\",\"activeTcpFlows\":{},\"dpiFlows\":{},\"telegramFlows\":{},\"droppedQuic\":{},\"tunRxPkts\":{},\"tunTxPkts\":{},\"dnsQueries\":{},\"dnsCacheHits\":{},\"dnsFastSynth\":{},\"dnsAiSplit\":{},\"dnsRttMs\":{},\"dpiHandshakeOk\":{},\"dpiZeroEof\":{},\"dpiThrottled16kb\":{},\"rxBytes\":{},\"txBytes\":{},\"warpMode\":\"{}\",\"warpPhase\":{},\"awgConnected\":{},\"awgHandshakes\":{},\"warpSplitPkts\":{},\"warpMssClamped\":{},\"awgRxBytes\":{},\"awgTxBytes\":{},\"awgEscalatedH2\":{}}}",
+            "{{\"running\":{},\"preset\":\"{}\",\"activeTcpFlows\":{},\"dpiFlows\":{},\"telegramFlows\":{},\"droppedQuic\":{},\"tunRxPkts\":{},\"tunTxPkts\":{},\"dnsQueries\":{},\"dnsCacheHits\":{},\"dnsFastSynth\":{},\"dnsAiSplit\":{},\"dnsRttMs\":{},\"dpiHandshakeOk\":{},\"dpiZeroEof\":{},\"dpiThrottled16kb\":{},\"rxBytes\":{},\"txBytes\":{},\"warpMode\":\"{}\",\"warpPhase\":{},\"awgConnected\":{},\"awgHandshakes\":{},\"warpSplitPkts\":{},\"telegramWarpUdp\":{},\"warpMssClamped\":{},\"awgRxBytes\":{},\"awgTxBytes\":{},\"awgEscalatedH2\":{},\"awgSampleNetwork\":\"{}\",\"awgTcpDataAgeMs\":{},\"awgIssueAgeMs\":{},\"awgIssue\":\"{}\",\"awgIssueCount\":{},\"awgTcpDataPackets\":{},\"directQuicSent\":{},\"directQuicReply\":{},\"directQuicData\":{},\"directQuicTimeout\":{},\"directQuicFallback\":{}}}",
             self.running.load(Ordering::Acquire),
             preset.as_str(),
             self.active_tcp_flows.load(Ordering::Relaxed),
@@ -188,10 +246,22 @@ impl TunTelemetry {
             awg_conn,
             awg_hs,
             self.warp_routed_packets.load(Ordering::Relaxed),
+            self.telegram_warp_udp.load(Ordering::Relaxed),
             self.warp_mss_clamped.load(Ordering::Relaxed),
             awg_rx,
             awg_tx,
             awg_h2,
+            sample.network,
+            sample.tcp_data_age_ms.unwrap_or(-1),
+            sample.issue_age_ms.unwrap_or(-1),
+            sample.issue,
+            sample.issue_count,
+            sample.tcp_data_packets,
+            quic.sent,
+            quic.reply,
+            quic.data,
+            quic.timeout,
+            quic.fallback,
         )
     }
 }
@@ -262,24 +332,144 @@ impl Device for QueuePhyDevice {
 
 // --- Per-Flow Bridge State ---
 
+// A split IP can become known after a local TCP handshake. Keep the two
+// sequence spaces separate until this particular client socket is removed.
+#[derive(Default)]
+struct LocalTcpFlows {
+    bridges: HashMap<SocketHandle, ActiveFlowBridge>,
+    tuples: HashSet<crate::ParsedTcpSyn>,
+}
+
+impl LocalTcpFlows {
+    fn insert(&mut self, handle: SocketHandle, flow: ActiveFlowBridge) {
+        self.tuples.insert(flow.key);
+        self.bridges.insert(handle, flow);
+    }
+
+    fn remove(&mut self, handle: SocketHandle) {
+        if let Some(flow) = self.bridges.remove(&handle) {
+            self.tuples.remove(&flow.key);
+        }
+    }
+
+    fn owns(&self, pkt: &[u8]) -> bool {
+        crate::l3_udp::tcp_tuple(pkt).is_some_and(|(key, _, _)| self.tuples.contains(&key))
+    }
+
+    fn telegram_web_target(&self, pkt: &[u8], ctx: &TunSharedContext) -> bool {
+        // Never move a socket accepted by smoltcp into a different TCP sequence space.
+        // The two web names share an IP. Respect explicit exclusions even with cached DNS.
+        let Some((key, _, _)) = crate::l3_udp::tcp_tuple(pkt) else { return false };
+        key.dst_ip == IpAddr::V4(crate::TELEGRAM_WEB_FRONTEND_V4)
+            && key.dst_port == 443
+            && pkt[6] & 0x20 == 0 // no first fragment of a fragmented IPv4 datagram
+            && !self.tuples.contains(&key)
+            && ctx.current_warp_mode() == TunWarpMode::TelegramWeb
+            && ctx.dpi_only.load(Ordering::Acquire)
+            && !ctx.dns_resolver.bypass_domain_ips.contains(crate::TELEGRAM_WEB_FRONTEND_V4)
+            && (ctx.router_cfg.read().dns_config.custom_bypass_domains.is_empty()
+                || (!ctx.dns_resolver.is_custom_bypass_domain("telegram.org")
+                    && !ctx.dns_resolver.is_custom_bypass_domain("t.me")))
+    }
+}
+
 struct ActiveFlowBridge {
-    dst_addr: SocketAddr,
-    upstream_spawned: bool,
+    key: crate::ParsedTcpSyn,
+    upstream_lifetime: Option<oneshot::Sender<()>>,
     up_tx: Option<mpsc::Sender<Vec<u8>>>,
     down_rx: mpsc::Receiver<Vec<u8>>,
     pending_down_chunk: Option<(Vec<u8>, usize)>,
+    delivery: Option<client_delivery::Handle>,
     upstream_eof: bool,
     abort_on_eof: Arc<AtomicBool>,
     created_at: Instant,
     last_activity: Instant,
 }
 
+impl ActiveFlowBridge {
+    fn new(key: crate::ParsedTcpSyn) -> Self {
+        let (_, down_rx) = mpsc::channel(1);
+        let now = Instant::now();
+        Self {
+            key,
+            upstream_lifetime: None,
+            up_tx: None,
+            down_rx,
+            pending_down_chunk: None,
+            delivery: None,
+            upstream_eof: false,
+            abort_on_eof: Arc::new(AtomicBool::new(false)),
+            created_at: now,
+            last_activity: now,
+        }
+    }
+
+    fn spawn_upstream(
+        &mut self,
+        ctx: &Arc<TunSharedContext>,
+        wakeup: &Arc<Notify>,
+        dns_sem: &Arc<Semaphore>,
+    ) {
+        let (up_tx, up_rx) = mpsc::channel(FLOW_CHANNEL_DEPTH);
+        let (down_tx, down_rx) = mpsc::channel(FLOW_CHANNEL_DEPTH);
+        // The lifetime sender is dropped with the flow. Closing only up_tx is a client FIN.
+        let (lifetime, flow_ended) = oneshot::channel();
+        self.upstream_lifetime = Some(lifetime);
+        self.up_tx = Some(up_tx);
+        self.down_rx = down_rx;
+
+        let key = self.key;
+        let dst_addr = SocketAddr::new(key.dst_ip, key.dst_port);
+        self.delivery = (key.dst_port == 443).then(client_delivery::Handle::default);
+        let delivery = self.delivery.clone();
+        let ctx = Arc::clone(ctx);
+        let wakeup = Arc::clone(wakeup);
+        let abort_on_eof = Arc::clone(&self.abort_on_eof);
+        let dns_limit = is_virtual_tcp_dns(dst_addr).then(|| Arc::clone(dns_sem));
+        ctx.tun_telemetry.active_tcp_flows.fetch_add(1, Ordering::Relaxed);
+
+        tokio::spawn(async move {
+            let worker = async {
+                if let Some(dns_limit) = dns_limit {
+                    serve_virtual_tcp_dns(up_rx, down_tx, &ctx, &wakeup, &dns_limit).await;
+                } else {
+                    let _ = run_upstream_flow_task(
+                        dst_addr, key.src_port, up_rx, down_tx, &ctx, &wakeup, &abort_on_eof, delivery,
+                    )
+                    .await;
+                }
+            };
+            tokio::select! {
+                biased;
+                Err(_) = flow_ended => {}
+                () = worker => {}
+            }
+            ctx.tun_telemetry.active_tcp_flows.fetch_sub(1, Ordering::Relaxed);
+            wakeup.notify_one();
+        });
+    }
+
+    fn finish_upstream(&mut self) {
+        if self.upstream_eof
+            && !self.abort_on_eof.load(Ordering::Acquire)
+            && let Some(lifetime) = self.upstream_lifetime.take()
+        {
+            // After an orderly EOF the upstream write half can drain buffered client data.
+            let _ = lifetime.send(());
+        }
+    }
+}
+
 /// Shared hot-reloadable state across the TUN router loop, WARP/AWG session, and spawned flow tasks.
 pub struct TunSharedContext {
     pub router_cfg: RwLock<TunRouterConfig>,
+    // Hot-path mirror of the host's explicit mode, updated with router_cfg.
+    dpi_only: AtomicBool,
     pub dpi_cfg: RwLock<Arc<DpiRuntimeConfig>>,
     pub dns_resolver: Arc<SmartDnsResolver>,
     pub dpi_telemetry: Arc<DpiTelemetry>,
+    // At most one update per qualified flow, independent of packet count.
+    verified_flows: Mutex<(u64, u64)>,
     pub tun_telemetry: Arc<TunTelemetry>,
     pub syn_tracker: Arc<Mutex<SynDeadIpTracker>>,
     custom_cascade_active: AtomicBool,
@@ -293,12 +483,23 @@ pub struct TunSharedContext {
     dead_video_cdn_clusters: Mutex<HashMap<String, Instant>>,
     dead_video_cdn_cluster_strikes: Mutex<HashMap<String, (HashSet<IpAddr>, Instant)>>,
     proven_video_cdn_clusters: Mutex<HashSet<String>>,
+    proven_google_gfe_v4: Mutex<Vec<Ipv4Addr>>,
+    telegram_socks5_fail_streak: AtomicU8,
+    telegram_warp_failover: AtomicBool,
     warp_voip_udp_ips: Mutex<HashSet<IpAddr>>,
     warp_mode: AtomicU8,
     warp_cfg: RwLock<Option<AwgTunnelConfig>>,
     warp_degrad_cache: Arc<WarpDegradationCache>,
     warp_handle: Mutex<Option<AwgTunnelHandle>>,
+    warp_write_watch: Arc<AwgWriteWatch>,
     warp_gen: AtomicU64,
+    published_warp_gen: AtomicU64,
+    direct_udp_gen: AtomicU64,
+    warp_dns_tcp: warp_dns_tcp::WarpDnsTcp,
+    hybrid_tcp: hybrid_replies::Replies,
+    dns_window: dns_window::Window,
+    warp_route_log: route_log::WarpRouteLog,
+    video_routes: video_trial::Routes,
     warp_reload_notify: Arc<Notify>,
     abort_smoltcp_flows: AtomicBool,
 }
@@ -314,10 +515,12 @@ impl TunSharedContext {
         };
         let init_hybrid = cfg.dns_config.hybrid_youtube_warp_failover;
         let ctx = Self {
+            dpi_only: AtomicBool::new(cfg.dpi_only),
             router_cfg: RwLock::new(cfg),
             dpi_cfg: RwLock::new(dpi_cfg),
             dns_resolver,
             dpi_telemetry: Arc::new(DpiTelemetry::default()),
+            verified_flows: Mutex::new((0, 0)),
             tun_telemetry: Arc::new(TunTelemetry::default()),
             syn_tracker: Arc::new(Mutex::new(SynDeadIpTracker::new())),
             custom_cascade_active: AtomicBool::new(false),
@@ -331,12 +534,23 @@ impl TunSharedContext {
             dead_video_cdn_clusters: Mutex::new(HashMap::new()),
             dead_video_cdn_cluster_strikes: Mutex::new(HashMap::new()),
             proven_video_cdn_clusters: Mutex::new(HashSet::new()),
+            proven_google_gfe_v4: Mutex::new(Vec::new()),
+            telegram_socks5_fail_streak: AtomicU8::new(0),
+            telegram_warp_failover: AtomicBool::new(false),
             warp_voip_udp_ips: Mutex::new(HashSet::new()),
             warp_mode: AtomicU8::new(init_mode),
             warp_cfg: RwLock::new(None),
             warp_degrad_cache: Arc::new(WarpDegradationCache::default()),
             warp_handle: Mutex::new(None),
+            warp_write_watch: Arc::default(),
             warp_gen: AtomicU64::new(0),
+            published_warp_gen: AtomicU64::new(u64::MAX),
+            direct_udp_gen: AtomicU64::new(0),
+            warp_dns_tcp: warp_dns_tcp::WarpDnsTcp::default(),
+            hybrid_tcp: hybrid_replies::Replies::default(),
+            dns_window: dns_window::Window::default(),
+            warp_route_log: route_log::WarpRouteLog::default(),
+            video_routes: video_trial::Routes::default(),
             warp_reload_notify: Arc::new(Notify::new()),
             abort_smoltcp_flows: AtomicBool::new(false),
         };
@@ -355,11 +569,33 @@ impl TunSharedContext {
             r_cfg.dns_config.drop_quic_https_svcb = effective;
             r_cfg.dns_config.clone()
         };
+        self.tun_telemetry.direct_quic.reset();
         self.dns_resolver.update_config(next_dns);
     }
 
     pub fn current_warp_mode(&self) -> TunWarpMode {
         TunWarpMode::from_code(self.warp_mode.load(Ordering::Acquire) as i32)
+    }
+
+    // UDP and TCP must see the same DNS policy, including after a live reload.
+    async fn resolve_local_dns(&self, query: &[u8], tcp: bool) -> Option<Vec<u8>> {
+        let link = self.direct_udp_gen.load(Ordering::Acquire);
+        let direct = self.is_dpi_only();
+        let answer = if direct {
+            self.dns_resolver.resolve_dpi_wire_query(query, tcp).await
+        } else {
+            self.dns_resolver.resolve_wire_query(query).await
+        };
+        if direct != self.is_dpi_only()
+            || (direct && link != self.direct_udp_gen.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        answer
+    }
+
+    pub(super) fn is_dpi_only(&self) -> bool {
+        self.dpi_only.load(Ordering::Acquire) && self.current_warp_mode().uses_direct_policy()
     }
 
     pub fn is_warp_udp_blocked(&self) -> bool {
@@ -378,7 +614,7 @@ impl TunSharedContext {
 
     pub fn should_use_dead_video_cdn_fast_failover(&self) -> bool {
         match self.current_warp_mode() {
-            TunWarpMode::Disabled => true,
+            TunWarpMode::Disabled | TunWarpMode::TelegramWeb => true,
             TunWarpMode::SelectiveSplit => {
                 !self.is_awg_connected()
                     || !self.router_cfg.read().dns_config.hybrid_youtube_warp_failover
@@ -405,6 +641,29 @@ impl TunSharedContext {
         self.dead_video_cdn_clusters.lock().clear();
         self.dead_video_cdn_cluster_strikes.lock().clear();
         self.proven_video_cdn_clusters.lock().clear();
+    }
+
+    pub fn record_proven_google_gfe_v4(&self, ip: Ipv4Addr) {
+        if ip.is_private()
+            || ip.is_loopback()
+            || ip.is_unspecified()
+            || !vela_dns::is_google_owned_ipv4(ip)
+            || vela_dns::is_ru_throttled_google_gfe_ipv4(ip)
+        {
+            return;
+        }
+        let mut guard = self.proven_google_gfe_v4.lock();
+        guard.retain(|&existing| existing != ip);
+        guard.insert(0, ip);
+        guard.truncate(4);
+    }
+
+    pub fn evict_proven_google_gfe_v4(&self, ip: Ipv4Addr) {
+        self.proven_google_gfe_v4.lock().retain(|&existing| existing != ip);
+    }
+
+    pub fn snapshot_proven_google_gfe_v4(&self) -> Vec<Ipv4Addr> {
+        self.proven_google_gfe_v4.lock().clone()
     }
 
     pub fn mark_video_cdn_ip_ok(&self, ip: IpAddr, sni: Option<&str>) {
@@ -516,7 +775,7 @@ impl TunSharedContext {
             emit_log(
                 0,
                 &format!(
-                    "vela-tun: dead video CDN {ip} (sni={sni}) marked for 300s 0-ms RST fast-failover"
+                    "vela-tun: dead video CDN {ip} (sni={sni}) marked for {DEAD_VIDEO_CDN_TTL_SECS}s 0-ms RST fast-failover"
                 ),
             );
         }
@@ -536,7 +795,7 @@ impl TunSharedContext {
                         emit_log(
                             0,
                             &format!(
-                                "vela-tun: dead video CDN cluster {cluster} marked for 300s 0-ms RST fast-failover"
+                                "vela-tun: dead video CDN cluster {cluster} marked for {DEAD_VIDEO_CDN_TTL_SECS}s 0-ms RST fast-failover"
                             ),
                         );
                     }
@@ -587,7 +846,7 @@ impl TunSharedContext {
                             emit_log(
                                 0,
                                 &format!(
-                                    "vela-tun: dead video CDN cluster {cluster} marked for 300s 0-ms RST fast-failover (evicted proven after 2 dead IPs)"
+                                    "vela-tun: dead video CDN cluster {cluster} marked for {DEAD_VIDEO_CDN_TTL_SECS}s 0-ms RST fast-failover (evicted proven after 2 dead IPs)"
                                 ),
                             );
                         }
@@ -599,6 +858,20 @@ impl TunSharedContext {
     }
 
     pub fn reload(&self, mut next: TunRouterConfig) {
+        let (network_changed, policy_changed, mode_changed) = {
+            let prev = self.router_cfg.read();
+            (
+                prev.is_mobile != next.is_mobile,
+                prev.drop_quic_on_443 != next.drop_quic_on_443,
+                prev.dpi_only != next.dpi_only,
+            )
+        };
+        if network_changed || policy_changed || mode_changed {
+            self.tun_telemetry.direct_quic.reset();
+        }
+        if network_changed {
+            self.video_routes.reset(false);
+        }
         // Preserve active WARP split DNS flags, verified YouTube Smart-DNS proxy, and
         // Autopilot custom DPI cascade when `dpi_preset` & `is_mobile` did not change.
         let (
@@ -649,16 +922,28 @@ impl TunSharedContext {
             && next.dpi_preset == prev_preset
             && next.is_mobile == prev_mobile;
         if !keep_custom {
-            self.custom_cascade_active.store(false, Ordering::Release);
+            if self.custom_cascade_active.swap(false, Ordering::AcqRel) || next.dpi_preset != prev_preset {
+                self.tun_telemetry.direct_quic.reset();
+            }
             *self.dpi_cfg.write() = Arc::new(DpiRuntimeConfig::new(next.dpi_preset, next.is_mobile));
         }
         let dsl_drop_quic = self.dpi_cfg.read().effective_drop_quic();
         next.dns_config.drop_quic_https_svcb = next.drop_quic_on_443 || dsl_drop_quic;
         self.dns_resolver.update_config(next.dns_config.clone());
         self.dns_resolver.clear_dns_wire_cache();
-        *self.router_cfg.write() = next;
+        {
+            let mut cfg = self.router_cfg.write();
+            *cfg = next;
+            self.dpi_only.store(cfg.dpi_only, Ordering::Release);
+        }
+        if mode_changed {
+            self.warp_reload_notify.notify_one();
+        }
         *self.syn_tracker.lock() = SynDeadIpTracker::new();
         self.clear_dead_video_cdn_ips();
+        self.proven_google_gfe_v4.lock().clear();
+        self.telegram_socks5_fail_streak.store(0, Ordering::Release);
+        self.telegram_warp_failover.store(false, Ordering::Release);
         clear_host_strategy_cache();
     }
 
@@ -676,10 +961,12 @@ impl TunSharedContext {
             r_cfg.dns_config.custom_bypass_domains = normalized;
             r_cfg.dns_config.clone()
         };
+        self.tun_telemetry.direct_quic.reset();
+        self.video_routes.reset(false);
         self.dns_resolver.update_config(next_dns);
     }
 
-    /// Configures live Selective WARP Split or Full WARP (AWG) without tearing down `tun0`.
+    /// Configures live AWG routing without tearing down `tun0`.
     pub fn configure_warp(
         &self,
         mode: TunWarpMode,
@@ -687,21 +974,17 @@ impl TunSharedContext {
         custom_split_domains: Vec<String>,
     ) {
         let prev_mode = self.current_warp_mode();
-        let prev_cfg = self.warp_cfg.read().clone();
-        let can_reuse_live_awg = prev_mode != TunWarpMode::Disabled
-            && mode != TunWarpMode::Disabled
-            && self.warp_handle.lock().is_some()
-            && matches!(
-                (&prev_cfg, &awg_cfg),
-                (Some(prev), Some(next)) if prev.same_tunnel_params(next)
-            );
         self.warp_mode.store(mode as u8, Ordering::Release);
-        if mode == TunWarpMode::Disabled {
+        if mode.uses_direct_policy() {
             self.desired_hybrid_yt_failover.store(false, Ordering::Release);
         }
         if mode != TunWarpMode::SelectiveSplit {
             *self.yt_media_failover_latched_until.lock() = None;
             *self.yt_media_dpi_fail_state.lock() = (HashSet::new(), 0, Instant::now());
+        }
+        if prev_mode != mode {
+            self.telegram_socks5_fail_streak.store(0, Ordering::Release);
+            self.telegram_warp_failover.store(false, Ordering::Release);
         }
         {
             let mut r_cfg = self.router_cfg.write();
@@ -712,7 +995,11 @@ impl TunSharedContext {
             let keep_failover = split_on
                 && !udp_blocked
                 && (r_cfg.dns_config.hybrid_youtube_warp_failover || desired_failover);
-            if r_cfg.dns_config.warp_split_enabled != split_on
+            // FullTunnel and Disabled can both have empty split lists.
+            // Invalidate in-flight DPI DNS replies on either policy edge.
+            let dpi_edge = r_cfg.dpi_only && prev_mode.uses_direct_policy() != mode.uses_direct_policy();
+            if dpi_edge
+                || r_cfg.dns_config.warp_split_enabled != split_on
                 || r_cfg.dns_config.hybrid_youtube_warp_failover != keep_failover
                 || r_cfg.dns_config.custom_warp_split_domains != custom_split_domains
             {
@@ -722,30 +1009,48 @@ impl TunSharedContext {
                 self.dns_resolver.update_config(r_cfg.dns_config.clone());
             }
         }
-        if can_reuse_live_awg {
-            let (prev_net_key, prev_screen_on) = prev_cfg
-                .as_ref()
-                .map(|c| (c.network_key.as_str(), c.screen_on))
-                .unwrap_or(("", true));
-            let (next_net_key, next_screen_on) = awg_cfg
-                .as_ref()
-                .map(|c| (c.network_key.clone(), c.screen_on))
-                .unwrap_or_default();
-            let net_changed = prev_net_key != next_net_key;
-            let screen_changed = prev_screen_on != next_screen_on;
-            *self.warp_cfg.write() = awg_cfg;
-            if prev_mode != TunWarpMode::FullTunnel && mode == TunWarpMode::FullTunnel {
-                self.abort_smoltcp_flows.store(true, Ordering::Release);
+        // Serialize the snapshot and control events with AWG handle publication.
+        // Always acquire warp_cfg before warp_handle, never across an await.
+        let mut saved = self.warp_cfg.write();
+        let prev_cfg = std::mem::replace(&mut *saved, awg_cfg);
+        let reused = prev_cfg.as_ref().zip(saved.as_ref()).filter(|(prev, next)| {
+            prev_mode != TunWarpMode::Disabled
+                && mode != TunWarpMode::Disabled
+                && prev.same_tunnel_params(next)
+                && self.warp_handle.lock().is_some()
+        });
+        let handover = reused.is_some_and(|(prev, next)| prev.network_key != next.network_key);
+        if prev_mode != mode {
+            if let Some(handle) = self.warp_handle.lock().as_ref() {
+                handle.reset_relay_watch();
             }
-            if net_changed {
-                self.notify_warp_control(AwgControlEvent::Handover {
-                    network_key: next_net_key,
+            self.video_routes.reset(true);
+            // Finish both generation changes under warp_cfg before the router
+            // can publish a handle. Handover advances direct_udp_gen itself.
+            if !handover && !(prev_mode.uses_direct_policy() && mode.uses_direct_policy()) {
+                self.reset_direct_udp();
+            }
+        }
+        if prev_mode != TunWarpMode::FullTunnel && mode == TunWarpMode::FullTunnel {
+            self.abort_smoltcp_flows.store(true, Ordering::Release);
+        }
+        if let Some((prev, next)) = reused {
+            if handover {
+                self.dispatch_warp_control(AwgControlEvent::Handover {
+                    network_key: next.network_key.clone(),
                 });
-            } else if screen_changed {
-                self.notify_warp_control(AwgControlEvent::ScreenState {
-                    screen_on: next_screen_on,
+            } else if prev_mode != mode
+                && mode == TunWarpMode::FullTunnel
+                && let Some(handle) = self.warp_handle.lock().as_ref()
+            {
+                self.begin_mobile_dns_start(handle);
+            }
+            if prev.screen_on != next.screen_on {
+                self.dispatch_warp_control(AwgControlEvent::ScreenState {
+                    screen_on: next.screen_on,
                 });
             }
+            drop(saved);
             self.warp_reload_notify.notify_one();
             emit_log(
                 0,
@@ -756,13 +1061,10 @@ impl TunSharedContext {
                 ),
             );
         } else {
-            *self.warp_cfg.write() = awg_cfg;
             self.clear_dead_video_cdn_ips();
             self.warp_voip_udp_ips.lock().clear();
-            if prev_mode != TunWarpMode::FullTunnel && mode == TunWarpMode::FullTunnel {
-                self.abort_smoltcp_flows.store(true, Ordering::Release);
-            }
             self.warp_gen.fetch_add(1, Ordering::Release);
+            drop(saved);
             self.warp_reload_notify.notify_one();
         }
     }
@@ -781,6 +1083,9 @@ impl TunSharedContext {
 
     pub fn set_allow_youtube_warp_failover(&self, allow: bool) {
         self.allow_youtube_warp_failover.store(allow, Ordering::Release);
+        if !allow {
+            self.video_routes.reset(false);
+        }
         if !allow {
             self.desired_hybrid_yt_failover.store(false, Ordering::Release);
             *self.yt_media_failover_latched_until.lock() = None;
@@ -802,7 +1107,9 @@ impl TunSharedContext {
     }
 
     pub fn set_force_hybrid_youtube_warp(&self, force: bool) {
-        self.force_hybrid_youtube_warp.store(force, Ordering::Release);
+        if self.force_hybrid_youtube_warp.swap(force, Ordering::AcqRel) != force {
+            self.video_routes.reset(false);
+        }
         let split_on = self.current_warp_mode() == TunWarpMode::SelectiveSplit;
         let latched = self
             .yt_media_failover_latched_until
@@ -945,13 +1252,72 @@ impl TunSharedContext {
         changed
     }
 
+    pub fn is_telegram_warp_failover_active(&self) -> bool {
+        self.telegram_warp_failover.load(Ordering::Acquire)
+    }
+
+    pub fn record_telegram_socks5_ok(&self) {
+        self.telegram_socks5_fail_streak.store(0, Ordering::Release);
+        self.telegram_warp_failover.store(false, Ordering::Release);
+    }
+
+    pub fn record_telegram_socks5_failure(&self) -> bool {
+        let prev = self
+            .telegram_socks5_fail_streak
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_add(1))
+            })
+            .unwrap_or(0);
+        let next = prev.saturating_add(1);
+        if next >= 2
+            && self.current_warp_mode() == TunWarpMode::SelectiveSplit
+            && self.is_awg_connected()
+        {
+            return !self.telegram_warp_failover.swap(true, Ordering::AcqRel);
+        }
+        false
+    }
+
     pub fn notify_warp_control(&self, ev: AwgControlEvent) {
+        let mut saved = self.warp_cfg.write();
+        if let Some(cfg) = saved.as_mut() {
+            match &ev {
+                AwgControlEvent::Handover { network_key } => cfg.network_key.clone_from(network_key),
+                AwgControlEvent::ScreenState { screen_on } => cfg.screen_on = *screen_on,
+                AwgControlEvent::ClockChanged => {}
+            }
+        }
+        self.dispatch_warp_control(ev);
+    }
+
+    // Caller holds warp_cfg.write() and has already updated the saved state.
+    fn dispatch_warp_control(&self, ev: AwgControlEvent) {
         if matches!(ev, AwgControlEvent::Handover { .. }) {
+            self.reset_direct_udp();
             self.warp_voip_udp_ips.lock().clear();
+            self.telegram_socks5_fail_streak.store(0, Ordering::Release);
+            self.telegram_warp_failover.store(false, Ordering::Release);
         }
         if let Some(ref handle) = *self.warp_handle.lock() {
+            if matches!(ev, AwgControlEvent::Handover { .. })
+                && self.current_warp_mode() == TunWarpMode::FullTunnel
+            {
+                self.dns_window.begin(
+                    dns_window::Epoch::capture(self),
+                    Instant::now(),
+                    handle.telemetry.handshakes_ok.load(Ordering::Acquire),
+                );
+            }
             handle.notify_control(ev);
         }
+    }
+
+    pub fn reset_direct_udp(&self) {
+        // A live AWG handover keeps established streams, but never carries trial evidence.
+        self.video_routes.reset(false);
+        self.tun_telemetry.direct_quic.reset();
+        self.direct_udp_gen.fetch_add(1, Ordering::Release);
+        self.warp_reload_notify.notify_one();
     }
 
     pub fn apply_custom_dpi_cascade(
@@ -974,6 +1340,9 @@ impl TunSharedContext {
                     .all(|(a, b)| a.same_behavior(b))
         };
         *self.dpi_cfg.write() = next;
+        if !self.custom_cascade_active.load(Ordering::Acquire) || !unchanged {
+            self.tun_telemetry.direct_quic.reset();
+        }
         self.custom_cascade_active.store(true, Ordering::Release);
         self.router_cfg.write().dpi_preset = preset;
         if !unchanged {
@@ -987,6 +1356,7 @@ impl TunSharedContext {
     /// Re-applies `DpiRuntimeConfig` in-place using the current preset and `DpiUserOverrides`.
     pub fn reapply_dpi_config(&self) {
         self.custom_cascade_active.store(false, Ordering::Release);
+        self.tun_telemetry.direct_quic.reset();
         let (preset, is_mobile) = {
             let cur = self.router_cfg.read();
             (cur.dpi_preset, cur.is_mobile)
@@ -998,8 +1368,55 @@ impl TunSharedContext {
         self.sync_effective_drop_quic_dns();
     }
 
+    // Called under warp_cfg and warp_handle. The worker may complete its first
+    // handshake before publication, so never wait for a second one on startup.
+    fn begin_mobile_dns_start(&self, handle: &AwgTunnelHandle) -> bool {
+        if handle.telemetry.handshakes_ok.load(Ordering::Acquire) == 0
+            && handle
+                .telemetry
+                .sample_snapshot()
+                .network
+                .starts_with("cell_")
+        {
+            self.dns_window
+                .begin(dns_window::Epoch::capture(self), Instant::now(), 0);
+            return true;
+        }
+        false
+    }
+
+    fn start_configured_warp_tunnel(&self, inbound: mpsc::Sender<Vec<u8>>, wakeup: Arc<Notify>) {
+        // Until publication, handover either precedes this snapshot or reaches the new handle.
+        let saved = self.warp_cfg.read();
+        if self.current_warp_mode() != TunWarpMode::Disabled
+            && let Some(cfg) = saved.as_ref()
+        {
+            let handle = spawn_awg_tunnel_with_writes(
+                cfg.clone(),
+                Arc::clone(&self.warp_degrad_cache),
+                inbound,
+                wakeup,
+                Arc::clone(&self.warp_write_watch),
+            );
+            let mut active = self.warp_handle.lock();
+            let mobile_start = self.current_warp_mode() == TunWarpMode::FullTunnel
+                && self.begin_mobile_dns_start(&handle);
+            *active = Some(handle);
+            self.published_warp_gen.store(self.warp_gen.load(Ordering::Acquire), Ordering::Release);
+            drop(active);
+            drop(saved);
+            if mobile_start {
+                emit_log(0, "vela-tun: dns_window start=mobile");
+            }
+        }
+    }
+
     pub fn stop_warp_tunnel(&self) {
+        self.video_routes.reset(true);
         if let Some(prev) = self.warp_handle.lock().take() {
+            self.published_warp_gen.store(u64::MAX, Ordering::Release);
+            // Restarting the TUN can replace the handle without a config change.
+            self.dns_window.clear();
             prev.stop();
         }
     }
@@ -1054,43 +1471,35 @@ pub async fn run_tun_packet_router(
         .add_default_ipv6_route(Ipv6Address::new(0xfd00, 0x7665, 0x6c61, 0, 0, 0, 0, 2));
 
     let mut sockets = SocketSet::new(Vec::with_capacity(64));
-    let mut flows: HashMap<SocketHandle, ActiveFlowBridge> = HashMap::with_capacity(64);
-    let udp_nat: Arc<Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>> =
-        Arc::new(Mutex::new(HashMap::with_capacity(32)));
+    let mut flows = LocalTcpFlows::default();
+    let udp_nat = Arc::new(Mutex::new(HashMap::with_capacity(32)));
+    let mut udp_generation = ctx.direct_udp_gen.load(Ordering::Acquire);
     let dns_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
     let flow_wakeup = Arc::new(Notify::new());
     let (awg_in_tx, mut awg_in_rx) = mpsc::channel::<Vec<u8>>(2048);
-    let mut full_warp_dns_nat: HashMap<u16, (Ipv4Addr, Instant)> = HashMap::with_capacity(64);
+    let mut full_warp_dns_nat: HashMap<u16, FullWarpDnsNatEntry> = HashMap::with_capacity(64);
+    let mut pending_dns = dns_window::Pending::default();
     let mut observed_warp_gen = u64::MAX;
     let mut tun_client_v4 = Ipv4Addr::new(10, 10, 10, 1);
     let mut tun_client_v6 = Ipv6Addr::new(0xfd00, 0x7665, 0x6c61, 0, 0, 0, 0, 1);
 
     ctx.tun_telemetry.running.store(true, Ordering::Release);
 
-    loop {
+    'router: loop {
+        sync_udp_relays(&ctx, &udp_nat, &mut udp_generation).await;
         // 0. Sync live WARP/AWG tunnel session when `configure_warp()` bumps `warp_gen`
         let cur_warp_gen = ctx.warp_gen.load(Ordering::Acquire);
         if observed_warp_gen != cur_warp_gen {
             observed_warp_gen = cur_warp_gen;
             ctx.stop_warp_tunnel();
-            let mode = ctx.current_warp_mode();
-            let cfg_opt = ctx.warp_cfg.read().clone();
-            if mode != TunWarpMode::Disabled
-                && let Some(awg_cfg) = cfg_opt
-            {
-                let handle = spawn_awg_tunnel_on_current_runtime(
-                    awg_cfg,
-                    Arc::clone(&ctx.warp_degrad_cache),
-                    awg_in_tx.clone(),
-                    Arc::clone(&flow_wakeup),
-                );
-                *ctx.warp_handle.lock() = Some(handle);
-            }
+            ctx.start_configured_warp_tunnel(awg_in_tx.clone(), Arc::clone(&flow_wakeup));
         }
+        pending_dns.poll(&ctx, &mut full_warp_dns_nat, &tun_out_tx);
 
         if ctx.abort_smoltcp_flows.swap(false, Ordering::AcqRel) {
-            for (&handle, flow) in flows.iter_mut() {
+            for (&handle, flow) in flows.bridges.iter_mut() {
                 flow.up_tx = None;
+                flow.upstream_lifetime = None;
                 sockets.get_mut::<SmolTcpSocket>(handle).abort();
             }
         }
@@ -1100,7 +1509,7 @@ pub async fn run_tun_packet_router(
         let _ = iface.poll(now, &mut phy, &mut sockets);
 
         let aborted_handles =
-            service_active_tcp_flows(&mut sockets, &mut flows, &ctx, &flow_wakeup);
+            service_active_tcp_flows(&mut sockets, &mut flows, &ctx, &flow_wakeup, &dns_sem);
 
         // Poll again so bytes pushed into smoltcp send buffers AND aborted sockets'
         // `TCP RST` packets emit L3 TX packets immediately before removal.
@@ -1113,7 +1522,7 @@ pub async fn run_tun_packet_router(
                 s.state() == SmolTcpState::Closed && s.remote_endpoint().is_some()
             };
             if !still_pending_rst {
-                flows.remove(&h);
+                flows.remove(h);
                 sockets.remove(h);
             }
         }
@@ -1123,27 +1532,24 @@ pub async fn run_tun_packet_router(
             ctx.tun_telemetry
                 .tun_tx_packets
                 .fetch_add(1, Ordering::Relaxed);
-            if tun_out_tx.send(out_pkt).await.is_err() {
-                ctx.tun_telemetry.running.store(false, Ordering::Release);
-                return;
+            if !send_tun_packet_until_shutdown(&tun_out_tx, out_pkt, &mut shutdown_rx).await {
+                break 'router;
             }
         }
 
-        // 3. Compute smoltcp next timer deadline
-        let poll_delay = iface
-            .poll_delay(smol_now(), &sockets)
-            .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or_else(|| Duration::from_millis(25))
-            .min(Duration::from_millis(50));
+        // 3. Keep every live TCP and DNS deadline. Direct UDP relays own their
+        // own expiry timers and reset_direct_udp wakes this loop on handover.
+        let poll_delay = dpi_idle::router_delay(
+            &ctx,
+            iface.poll_delay(smol_now(), &sockets).map(|d| Duration::from_micros(d.total_micros())),
+            flows.bridges.is_empty() && phy.rx_queue.is_empty() && pending_dns.is_empty(),
+        );
 
         // 4. Await next inbound TUN packet, WARP L3 reply, upstream data wakeup, reload, smoltcp timer, or shutdown
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
+            () = wait_for_tun_shutdown(&mut shutdown_rx) => break,
+            () = tun_out_tx.closed() => break,
             () = ctx.warp_reload_notify.notified() => {}
             Some(mut warp_rx_pkt) = awg_in_rx.recv() => {
                 for batch_idx in 0..64 {
@@ -1153,6 +1559,12 @@ pub async fn run_tun_packet_router(
                         awg_in_rx.try_recv().ok()
                     };
                     let Some(mut cur_warp_pkt) = pkt_opt else { break; };
+                    if ctx.warp_dns_tcp.take_reply(&mut cur_warp_pkt, observed_warp_gen) {
+                        continue;
+                    }
+                    if ctx.hybrid_tcp.take_reply(&mut cur_warp_pkt, observed_warp_gen) {
+                        continue;
+                    }
                     if l3_nat::translate_inbound_from_warp(
                         &mut cur_warp_pkt,
                         tun_client_v4,
@@ -1161,20 +1573,37 @@ pub async fn run_tun_packet_router(
                     ) {
                         if let Some(udp) = parse_l3_udp(&cur_warp_pkt)
                             && udp.src_port == 53
-                            && udp.src_ip == IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))
-                            && let Some((orig_dst_v4, ts)) = full_warp_dns_nat.remove(&udp.dst_port)
-                            && ts.elapsed() < Duration::from_secs(15)
+                            && let Some(entry) = full_warp_dns_nat.get(&udp.dst_port)
+                            && udp.src_ip == IpAddr::V4(entry.target_dns_v4)
                         {
-                            ctx.dns_resolver.record_full_tunnel_reply(udp.payload);
-                            l3_nat::rewrite_ipv4_src(&mut cur_warp_pkt, orig_dst_v4);
+                            if !entry.epoch.current(&ctx)
+                                || entry.ts.elapsed() >= Duration::from_secs(15)
+                                || !entry.question.matches_reply(udp.payload)
+                            {
+                                continue;
+                            }
+                            let nat_port = udp.dst_port;
+                            if let Some(generation) = entry.cache_generation {
+                                ctx.dns_resolver.record_full_tunnel_reply(udp.payload, generation);
+                            }
+                            if let Some(rebuilt) = build_l3_udp_packet(
+                                entry.server_ip,
+                                53,
+                                entry.client_ip,
+                                entry.client_port,
+                                udp.payload,
+                            ) {
+                                cur_warp_pkt = rebuilt;
+                            } else if let IpAddr::V4(orig_dst_v4) = entry.server_ip {
+                                l3_nat::rewrite_ipv4_src(&mut cur_warp_pkt, orig_dst_v4);
+                            }
+                            full_warp_dns_nat.remove(&nat_port);
                         }
                         ctx.tun_telemetry
                             .tun_tx_packets
                             .fetch_add(1, Ordering::Relaxed);
-                        if tun_out_tx.send(cur_warp_pkt).await.is_err() {
-                            ctx.stop_warp_tunnel();
-                            ctx.tun_telemetry.running.store(false, Ordering::Release);
-                            return;
+                        if !send_tun_packet_until_shutdown(&tun_out_tx, cur_warp_pkt, &mut shutdown_rx).await {
+                            break 'router;
                         }
                     }
                 }
@@ -1190,6 +1619,7 @@ pub async fn run_tun_packet_router(
                         tun_in_rx.try_recv().ok()
                     };
                     let Some(cur_pkt) = next_pkt else { break; };
+                    sync_udp_relays(&ctx, &udp_nat, &mut udp_generation).await;
                     if cur_pkt.len() >= 20 && (cur_pkt[0] >> 4) == 4 {
                         let src_v4 =
                             Ipv4Addr::new(cur_pkt[12], cur_pkt[13], cur_pkt[14], cur_pkt[15]);
@@ -1221,6 +1651,7 @@ pub async fn run_tun_packet_router(
                         &mut flows,
                         &udp_nat,
                         &mut full_warp_dns_nat,
+                        &mut pending_dns,
                         &ctx,
                         &dns_sem,
                         &tun_out_tx,
@@ -1228,31 +1659,242 @@ pub async fn run_tun_packet_router(
                 }
             }
             () = flow_wakeup.notified() => {}
-            () = tokio::time::sleep(poll_delay) => {}
+            () = async {
+                if let Some(delay) = poll_delay {
+                    tokio::time::sleep(delay).await;
+                }
+            }, if poll_delay.is_some() => {}
         }
     }
 
+    drop(flows);
+    close_udp_relays(&udp_nat).await;
     ctx.stop_warp_tunnel();
     ctx.tun_telemetry.running.store(false, Ordering::Release);
+}
+
+async fn wait_for_tun_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|requested| *requested).await;
+}
+
+async fn send_tun_packet_until_shutdown(
+    output: &mpsc::Sender<Vec<u8>>,
+    packet: Vec<u8>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let packet = match output.try_send(packet) {
+        Ok(()) => return true,
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(packet)) => packet,
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_tun_shutdown(shutdown) => false,
+        result = output.send(packet) => result.is_ok(),
+    }
 }
 
 struct UdpNatEntry {
     tx: mpsc::Sender<Vec<u8>>,
     last_active: Instant,
     token: u64,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for UdpNatEntry {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+type UdpNatMap = Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>;
+
+async fn close_udp_relays(udp_nat: &UdpNatMap) -> usize {
+    let tasks: Vec<_> = udp_nat.lock().drain().filter_map(|(_, mut entry)| entry.task.take()).collect();
+    let count = tasks.len();
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    count
+}
+
+async fn sync_udp_relays(ctx: &TunSharedContext, udp_nat: &UdpNatMap, current: &mut u64) {
+    let next = ctx.direct_udp_gen.load(Ordering::Acquire);
+    if next != *current {
+        let closed = close_udp_relays(udp_nat).await;
+        *current = next;
+        emit_log(0, &format!("vela-tun: udp_relay_reset generation={next} closed={closed}"));
+    }
 }
 
 static UDP_NAT_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct UdpDecoyPolicy {
+    copies: u8,
+    randomize_cid: bool,
+    custom: bool,
+}
+
+impl UdpDecoyPolicy {
+    fn matches_initial(self, packet: &[u8]) -> bool {
+        if !vela_proto::is_quic_initial_packet(packet) {
+            return false;
+        }
+        if !self.custom {
+            return true;
+        }
+        let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+        let packet_type = packet[0] & 0x30;
+        let cid_len = usize::from(packet[5]);
+        (1..=20).contains(&cid_len)
+            && ((version == vela_proto::QUIC_V1_VERSION && packet_type == 0)
+                || (version == vela_proto::QUIC_V2_VERSION && packet_type == 0x10))
+    }
+}
+
+fn udp_decoy_policy(
+    groups: &[DpiStrategyGenome],
+    dst_port: u16,
+    is_telegram: bool,
+    drop_quic: bool,
+) -> Option<UdpDecoyPolicy> {
+    if drop_quic || dst_port != 443 || is_telegram {
+        return None;
+    }
+    if let Some(plan) = vela_dpi::strategy_dsl::select_udp_decoy_group(
+        groups.iter().filter_map(|group| group.custom_plan.as_deref()),
+    ) {
+        return Some(UdpDecoyPolicy {
+            copies: plan.udp_fake_count.clamp(1, 16),
+            randomize_cid: plan.quic_rand,
+            custom: true,
+        });
+    }
+    groups.first().filter(|group| group.quic_v2_upgrade).map(|_| UdpDecoyPolicy {
+        copies: 1,
+        randomize_cid: false,
+        custom: false,
+    })
+}
+
+async fn send_udp_decoys(
+    sock: &tokio::net::UdpSocket,
+    decoy: &mut [u8],
+    policy: UdpDecoyPolicy,
+) -> u8 {
+    if !policy.custom {
+        return u8::from(sock.send(decoy).await.is_ok());
+    }
+    if !matches!(
+        tokio::time::timeout(Duration::from_millis(5), sock.writable()).await,
+        Ok(Ok(()))
+    ) {
+        return 0;
+    }
+    let random = policy.randomize_cid.then(RandomState::new);
+    let cid_end = 6 + usize::from(decoy[5]).min(decoy.len() - 6);
+    let mut sent = 0;
+    for copy in 0..policy.copies {
+        if let Some(random) = &random {
+            for (index, block) in decoy[6..cid_end].chunks_mut(8).enumerate() {
+                let bytes = random.hash_one((copy, index)).to_ne_bytes();
+                block.copy_from_slice(&bytes[..block.len()]);
+            }
+        }
+        if sock.try_send(decoy).is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    sent
+}
+
+fn is_youtube_control_host(sni: &str) -> bool {
+    let lower = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "www.youtube.com"
+            | "m.youtube.com"
+            | "youtube.com"
+            | "music.youtube.com"
+            | "youtubei.googleapis.com"
+            | "youtu.be"
+    )
+}
+
+fn is_hybrid_auto_learn_excluded_host(sni: &str) -> bool {
+    let lower = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    vela_dns::is_russian_domestic_direct_domain(&lower)
+        || vela_dns::is_youtube_ecosystem_domain(&lower)
+        // AWG can become ready while a direct connection is in flight.
+        // Keep the Telegram web exception stream-only even in that case.
+        || lower == "telegram.org"
+        || lower == "pipe.aria.microsoft.com"
+        || lower == "events.data.microsoft.com"
+        || lower == "settings-win.data.microsoft.com"
+        || lower == "mi.com"
+        || lower.ends_with(".mi.com")
+        || lower == "xiaomi.com"
+        || lower.ends_with(".xiaomi.com")
+        || lower == "miui.com"
+        || lower.ends_with(".miui.com")
+}
 
 fn synthesize_servfail_wire(query: &[u8]) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
     }
-    let mut resp = query[..12].to_vec();
+    let parsed = vela_dns::parse_dns_query(query);
+    let mut resp = query[..parsed.as_ref().map_or(12, |q| q.question_end)].to_vec();
     resp[2] = (resp[2] & 0x01) | 0x80; // QR=1, preserve RD
     resp[3] = 0x82; // RA=1, RCODE=2 (SERVFAIL)
     resp[4..12].fill(0);
+    if parsed.is_some() {
+        resp[5] = 1;
+    }
     Some(resp)
+}
+
+struct FullWarpDnsNatEntry {
+    epoch: dns_window::Epoch,
+    client_ip: IpAddr,
+    client_port: u16,
+    server_ip: IpAddr,
+    target_dns_v4: Ipv4Addr,
+    question: vela_dns::ParsedDnsQuery,
+    cache_generation: Option<u64>,
+    ts: Instant,
+}
+
+fn allocate_full_warp_dns_nat_port(
+    full_warp_dns_nat: &HashMap<u16, FullWarpDnsNatEntry>,
+    preferred: u16,
+) -> u16 {
+    let now = Instant::now();
+    if preferred != 0
+        && full_warp_dns_nat
+            .get(&preferred)
+            .is_none_or(|e| now.duration_since(e.ts) >= Duration::from_secs(15))
+    {
+        return preferred;
+    }
+    let start = 40_000u16.wrapping_add(preferred % 20_000);
+    for offset in 0..20_000u16 {
+        let cand = 40_000 + ((start.wrapping_sub(40_000).wrapping_add(offset)) % 20_000);
+        if full_warp_dns_nat
+            .get(&cand)
+            .is_none_or(|e| now.duration_since(e.ts) >= Duration::from_secs(15))
+        {
+            return cand;
+        }
+    }
+    preferred.max(1024)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1262,9 +1904,10 @@ fn handle_inbound_l3_packet(
     iface: &mut Interface,
     smol_now: &dyn Fn() -> SmolInstant,
     sockets: &mut SocketSet<'static>,
-    flows: &mut HashMap<SocketHandle, ActiveFlowBridge>,
-    udp_nat: &Arc<Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>>,
-    full_warp_dns_nat: &mut HashMap<u16, (Ipv4Addr, Instant)>,
+    flows: &mut LocalTcpFlows,
+    udp_nat: &Arc<UdpNatMap>,
+    full_warp_dns_nat: &mut HashMap<u16, FullWarpDnsNatEntry>,
+    pending_dns: &mut dns_window::Pending,
     ctx: &Arc<TunSharedContext>,
     dns_sem: &Arc<Semaphore>,
     tun_out_tx: &mpsc::Sender<Vec<u8>>,
@@ -1275,13 +1918,14 @@ fn handle_inbound_l3_packet(
     }
 
     // A. Fast-path L3 UDP :53 Smart-DNS interception.
-    // In Full WARP AWG mode (once connected), standard DNS exits inside WARP -> 1.1.1.1:53
+    // In Full WARP AWG mode standard DNS waits through a live handover and exits inside WARP
     // with reverse NAT back to 192.0.2.3:53 so DNS Checker sees zero ISP resolver leakage.
     if let Some((client_ip, client_port, server_ip, query_bytes)) = parse_l3_udp(&pkt)
         .filter(|u| u.dst_port == 53)
         .map(|u| (u.src_ip, u.src_port, u.dst_ip, u.payload.to_vec()))
     {
-        if warp_mode == TunWarpMode::FullTunnel && ctx.is_awg_connected() {
+        if warp_mode == TunWarpMode::FullTunnel {
+            let epoch = dns_window::Epoch::capture(ctx);
             match ctx.dns_resolver.classify_full_tunnel_dns(&query_bytes) {
                 vela_dns::FullTunnelDnsDecision::Synthesize(resp_wire) => {
                     if let Some(l3_reply) = build_l3_udp_packet(
@@ -1296,56 +1940,14 @@ fn handle_inbound_l3_packet(
                     }
                     return;
                 }
-                vela_dns::FullTunnelDnsDecision::ForwardViaWarp => {
-                    let warp_addrs = ctx
-                        .warp_cfg
-                        .read()
-                        .as_ref()
-                        .map(|c| (c.address_v4, c.address_v6));
-                    if let (Some((w4, w6)), IpAddr::V4(_), IpAddr::V4(orig_dst_v4)) =
-                        (warp_addrs, client_ip, server_ip)
-                        && l3_nat::rewrite_ipv4_dst(&mut pkt, Ipv4Addr::new(1, 1, 1, 1))
-                        && l3_nat::translate_outbound_for_warp(
-                            &mut pkt,
-                            w4,
-                            w6,
-                            &ctx.tun_telemetry.warp_mss_clamped,
-                        )
-                        && let Some(ref handle) = *ctx.warp_handle.lock()
-                        && handle.try_send_outbound(pkt)
-                    {
-                        if full_warp_dns_nat.len() >= 128 {
-                            let now = Instant::now();
-                            full_warp_dns_nat
-                                .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(15));
-                            if full_warp_dns_nat.len() >= 128
-                                && let Some(&oldest_port) = full_warp_dns_nat
-                                    .iter()
-                                    .min_by_key(|(_, (_, ts))| *ts)
-                                    .map(|(k, _)| k)
-                            {
-                                full_warp_dns_nat.remove(&oldest_port);
-                            }
-                        }
-                        full_warp_dns_nat.insert(client_port, (orig_dst_v4, Instant::now()));
-                        ctx.tun_telemetry
-                            .warp_routed_packets
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    // Never fall through to physical ISP/DoH resolver in FullTunnel mode.
-                    if let Some(servfail) = synthesize_servfail_wire(&query_bytes)
-                        && let Some(l3_reply) = build_l3_udp_packet(
-                            server_ip,
-                            53,
-                            client_ip,
-                            client_port,
-                            &servfail,
-                        )
-                        && tun_out_tx.try_send(l3_reply).is_ok()
-                    {
-                        ctx.tun_telemetry.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
-                    }
+                vela_dns::FullTunnelDnsDecision::ForwardViaWarp { question, cache_generation } => {
+                    pending_dns.submit(
+                        dns_window::Request {
+                            epoch, client_ip, client_port, server_ip, query_bytes,
+                            question, cache_generation,
+                        },
+                        ctx, full_warp_dns_nat, tun_out_tx,
+                    );
                     return;
                 }
                 vela_dns::FullTunnelDnsDecision::ResolveLocally => {}
@@ -1357,7 +1959,7 @@ fn handle_inbound_l3_packet(
             tokio::spawn(async move {
                 let _permit = permit;
                 if let Some(resp_wire) =
-                    ctx_clone.dns_resolver.resolve_wire_query(&query_bytes).await
+                    ctx_clone.resolve_local_dns(&query_bytes, false).await
                     && let Some(l3_reply) = build_l3_udp_packet(
                         server_ip,
                         53,
@@ -1387,7 +1989,7 @@ fn handle_inbound_l3_packet(
         None
     };
     let is_ipv6_pkt = pkt.first().is_some_and(|b| (b >> 4) == 6);
-    if warp_mode != TunWarpMode::Disabled
+    if !warp_mode.uses_direct_policy()
         && !ctx.is_warp_udp_blocked()
         && let Some(udp) = parse_l3_udp(&pkt)
         && !l3_nat::is_disallowed_warp_dst(&pkt)
@@ -1403,27 +2005,68 @@ fn handle_inbound_l3_packet(
             ctx.record_warp_voip_udp_ip(udp.dst_ip);
         }
     }
+    let suppress_v6 = ctx.router_cfg.read().dns_config.suppress_aaaa_and_https_svcb;
+    let full_tunnel_ipv6_unsupported = warp_mode == TunWarpMode::FullTunnel
+        && is_ipv6_pkt
+        && (warp_addrs.is_none_or(|(_, w6)| w6.is_none()) || suppress_v6);
     let selective_ipv6_unsupported = warp_mode == TunWarpMode::SelectiveSplit
         && is_ipv6_pkt
         && warp_addrs.is_none_or(|(_, w6)| w6.is_none());
     let is_bypass_ip = l3_nat::extract_dst_ipv4(&pkt)
         .is_some_and(|d4| ctx.dns_resolver.bypass_domain_ips.contains(d4));
-    let route_via_warp = match warp_mode {
-        TunWarpMode::FullTunnel => !is_bypass_ip && !l3_nat::is_disallowed_warp_dst(&pkt),
-        TunWarpMode::SelectiveSplit => {
-            !is_bypass_ip
+    let warp_route_reason = match warp_mode {
+        TunWarpMode::TelegramWeb if warp_addrs.is_some() && flows.telegram_web_target(&pkt, ctx) => {
+            Some("telegram_web_https")
+        }
+        TunWarpMode::FullTunnel => (!is_bypass_ip
+            && !full_tunnel_ipv6_unsupported
+            && !l3_nat::is_disallowed_warp_dst(&pkt))
+        .then_some("full_awg_mode"),
+        TunWarpMode::SelectiveSplit
+            if !is_bypass_ip
                 && !selective_ipv6_unsupported
                 && !ctx.is_warp_udp_blocked()
-                && !l3_nat::is_disallowed_warp_dst(&pkt)
-                && (l3_nat::extract_dst_ipv4(&pkt)
-                    .is_some_and(|d4| !is_telegram_dc_ip(IpAddr::V4(d4)) && ctx.dns_resolver.warp_split_ips.contains(d4))
-                    || (ctx.is_awg_connected()
-                        && crate::l3_udp::extract_l3_tcp_dst_port(&pkt) == Some(853))
-                    || l3_nat::is_static_warp_split_l3_packet(&pkt)
-                    || parse_l3_udp(&pkt)
-                        .is_some_and(|udp| udp.dst_port != 53 && ctx.is_warp_voip_udp_ip(udp.dst_ip)))
+                && !l3_nat::is_disallowed_warp_dst(&pkt) =>
+        {
+            let ipv4_reason = l3_nat::extract_dst_ipv4(&pkt).and_then(|d4| {
+                if !is_telegram_dc_ip(IpAddr::V4(d4))
+                    && ctx.dns_resolver.warp_split_ips.contains_for_flow(
+                        d4, parse_l3_tcp_initial_syn(&pkt).is_some_and(|syn| syn.dst_port == 443),
+                    )
+                {
+                    Some("split_domain_ip")
+                } else if ctx.is_awg_connected()
+                    && ctx.is_telegram_warp_failover_active()
+                    && is_telegram_dc_ip(IpAddr::V4(d4))
+                {
+                    Some("telegram_socks5_failover")
+                } else {
+                    None
+                }
+            });
+            if ipv4_reason == Some("split_domain_ip") && flows.owns(&pkt) {
+                None
+            } else if ipv4_reason.is_some() {
+                ipv4_reason
+            } else if (!suppress_v6 || !is_ipv6_pkt)
+                && ctx.video_trial_packet(&pkt, |key| flows.tuples.contains(&key))
+            {
+                Some("video_eof_trial")
+            } else if ctx.is_awg_connected()
+                && crate::l3_udp::extract_l3_tcp_dst_port(&pkt) == Some(853)
+            {
+                Some("dns_over_tls")
+            } else if l3_nat::is_static_warp_split_l3_packet(&pkt) {
+                Some("static_realtime_udp")
+            } else if parse_l3_udp(&pkt)
+                .is_some_and(|udp| udp.dst_port != 53 && ctx.is_warp_voip_udp_ip(udp.dst_ip))
+            {
+                Some("learned_voip_peer")
+            } else {
+                None
+            }
         }
-        TunWarpMode::Disabled => false,
+        _ => None,
     };
 
     let drop_quic =
@@ -1447,46 +2090,75 @@ fn handle_inbound_l3_packet(
         return;
     }
 
-    if route_via_warp {
-        if let Some((w4, w6)) = warp_addrs
-            && l3_nat::translate_outbound_for_warp(
-                &mut pkt,
-                w4,
-                w6,
-                &ctx.tun_telemetry.warp_mss_clamped,
-            )
-            && let Some(ref handle) = *ctx.warp_handle.lock()
-            && handle.try_send_outbound(pkt)
-        {
+    if let Some(reason) = warp_route_reason {
+        let flow = route_log::WarpFlow::from_packet(&pkt);
+        let trial_syn = (reason == "video_eof_trial").then(|| parse_l3_tcp_initial_syn(&pkt)).flatten();
+        let queued = warp_addrs.is_some_and(|(w4, w6)| {
+            if !l3_nat::translate_outbound_for_warp(
+                &mut pkt, w4, w6, &ctx.tun_telemetry.warp_mss_clamped,
+            ) {
+                return false;
+            }
+            ctx.hybrid_tcp.on_native_syn(&pkt);
+            let relay = flow.and_then(|f| f.selective_relay(reason));
+            ctx.warp_handle.lock().as_ref().is_some_and(|handle| {
+                let live_mode = ctx.current_warp_mode();
+                if (live_mode == TunWarpMode::TelegramWeb) != (warp_mode == TunWarpMode::TelegramWeb) {
+                    return false;
+                }
+                let current = relay.filter(|_| live_mode == TunWarpMode::SelectiveSplit);
+                handle.try_send_routed(pkt, current)
+            })
+        });
+        if queued {
             ctx.tun_telemetry
                 .warp_routed_packets
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(flow) = flow {
+            if flow.queued_telegram_udp(queued) {
+                ctx.tun_telemetry.telegram_warp_udp.fetch_add(1, Ordering::Relaxed);
+            }
+            ctx.warp_route_log.record(flow, reason, queued);
+        }
+        if let Some(key) = trial_syn {
+            ctx.video_routes.syn_result(key, queued);
         }
         return;
     }
 
     // C. Non-WARP UDP (QUIC v2 decoy or relay other external UDP cleanly)
     if let Some(udp) = parse_l3_udp(&pkt) {
-        let quic_v2_decoy = !drop_quic
-            && udp.dst_port == 443
-            && !is_telegram_dc_ip(udp.dst_ip)
-            && ctx
-                .dpi_cfg
-                .read()
-                .groups
-                .first()
-                .is_some_and(|g| g.quic_v2_upgrade);
+        if full_tunnel_ipv6_unsupported {
+            if let Some(icmp) = crate::l3_udp::build_l3_icmp_port_unreachable(&pkt)
+                && tun_out_tx.try_send(icmp).is_ok()
+            {
+                ctx.tun_telemetry
+                    .tun_tx_packets
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let decoy_policy = if udp.dst_port == 443 && !drop_quic {
+            udp_decoy_policy(&ctx.dpi_cfg.read().groups, udp.dst_port, is_telegram_dc_ip(udp.dst_ip), false)
+        } else {
+            None
+        };
         if !l3_nat::is_disallowed_warp_dst(&pkt)
-            && !udp.payload.is_empty()
             && !(udp.dst_ip.is_ipv6() && ctx.router_cfg.read().dns_config.suppress_aaaa_and_https_svcb)
         {
+            if !is_bypass_ip && !drop_quic
+                && direct_quic::try_tcp_hint(ctx, &udp, &pkt, udp_nat, tun_out_tx)
+            {
+                return;
+            }
             relay_non_warp_udp(
                 udp.src_ip,
                 udp.src_port,
                 udp.dst_ip,
                 udp.dst_port,
                 udp.payload.to_vec(),
-                quic_v2_decoy,
+                decoy_policy,
                 udp_nat,
                 ctx,
                 tun_out_tx,
@@ -1498,7 +2170,7 @@ fn handle_inbound_l3_packet(
     // D. Dynamic per-4tuple TCP listener allocation on inbound SYN (`SYN=1, ACK=0`).
     // Immediately poll `iface` after queuing so parallel SYNs in one burst all enter SynReceived cleanly.
     if let Some(syn) = parse_l3_tcp_initial_syn(&pkt)
-        && flows.len() < MAX_ACTIVE_TUN_TCP_SOCKETS
+        && flows.bridges.len() < MAX_ACTIVE_TUN_TCP_SOCKETS
     {
         // Drop Android Private DNS DoT :853 probes ONLY to virtual TUN DNS (`mirrly-warp` §5.1);
         // external :853 DoT providers (e.g. Strict Private DNS) flow normally so internet never drops.
@@ -1508,8 +2180,12 @@ fn handle_inbound_l3_packet(
         {
             return;
         }
-        // Reject external IPv6 TCP SYN immediately when IPv6 is disabled so apps fall back to IPv4 in 0 ms
-        if syn.dst_ip.is_ipv6() && ctx.router_cfg.read().dns_config.suppress_aaaa_and_https_svcb {
+        // Reject external IPv6 TCP SYN immediately when IPv6 is disabled or FullTunnel has no IPv6
+        // so apps fall back to IPv4 in 0 ms instead of blackholing.
+        if syn.dst_ip.is_ipv6()
+            && (suppress_v6 || full_tunnel_ipv6_unsupported)
+            && !is_virtual_tcp_dns(SocketAddr::new(syn.dst_ip, syn.dst_port))
+        {
             phy.rx_queue.push_back(pkt);
             let _ = iface.poll(smol_now(), phy, sockets);
             return;
@@ -1526,7 +2202,7 @@ fn handle_inbound_l3_packet(
         }
         let smol_dst = to_smol_ip(syn.dst_ip);
         let smol_src = to_smol_ip(syn.src_ip);
-        let matches_existing = flows.keys().any(|&h| {
+        let matches_existing = flows.bridges.keys().any(|&h| {
             let sock = sockets.get::<SmolTcpSocket>(h);
             if sock.state() == SmolTcpState::Listen {
                 sock.listen_endpoint().addr == Some(smol_dst)
@@ -1547,22 +2223,7 @@ fn handle_inbound_l3_packet(
             tcp_sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
             if tcp_sock.listen((smol_dst, syn.dst_port)).is_ok() {
                 let handle = sockets.add(tcp_sock);
-                let (_dummy_tx, dummy_rx) = mpsc::channel(1);
-                let now_flow = Instant::now();
-                flows.insert(
-                    handle,
-                    ActiveFlowBridge {
-                        dst_addr: SocketAddr::new(syn.dst_ip, syn.dst_port),
-                        upstream_spawned: false,
-                        up_tx: None,
-                        down_rx: dummy_rx,
-                        pending_down_chunk: None,
-                        upstream_eof: false,
-                        abort_on_eof: Arc::new(AtomicBool::new(false)),
-                        created_at: now_flow,
-                        last_activity: now_flow,
-                    },
-                );
+                flows.insert(handle, ActiveFlowBridge::new(syn));
                 phy.rx_queue.push_back(pkt);
                 let _ = iface.poll(smol_now(), phy, sockets);
                 return;
@@ -1580,8 +2241,8 @@ fn relay_non_warp_udp(
     dst_ip: IpAddr,
     dst_port: u16,
     payload: Vec<u8>,
-    quic_v2_decoy: bool,
-    udp_nat: &Arc<Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>>,
+    decoy_policy: Option<UdpDecoyPolicy>,
+    udp_nat: &Arc<UdpNatMap>,
     ctx: &Arc<TunSharedContext>,
     tun_out_tx: &mpsc::Sender<Vec<u8>>,
 ) {
@@ -1601,25 +2262,24 @@ fn relay_non_warp_udp(
             }
         }
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-        let _ = tx.try_send(payload);
         let my_token = UDP_NAT_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        map.insert(
-            key,
-            UdpNatEntry {
-                tx,
-                last_active: now,
-                token: my_token,
-            },
+        let mut watch = direct_quic::Watch::new(
+            &ctx.tun_telemetry.direct_quic, dst_ip, dst_port, my_token, &payload,
         );
-
-        let nat_ref = Arc::clone(udp_nat);
+        let _ = tx.try_send(payload);
+        let nat_ref = Arc::downgrade(udp_nat);
         let out_tx = tun_out_tx.clone();
         let tun_telem = Arc::clone(&ctx.tun_telemetry);
-        tokio::spawn(async move {
-            let remove_if_current = |map_arc: &Arc<Mutex<HashMap<(IpAddr, u16, IpAddr, u16), UdpNatEntry>>>| {
-                let mut g = map_arc.lock();
-                if g.get(&key).is_some_and(|e| e.token == my_token) {
-                    g.remove(&key);
+        let task = tokio::spawn(async move {
+            let remove_if_current = || {
+                if let Some(map) = nat_ref.upgrade() {
+                    let mut g = map.lock();
+                    if g.get(&key).is_some_and(|e| e.token == my_token)
+                        && let Some(mut entry) = g.remove(&key)
+                    {
+                        // The worker is already exiting. Drop its handle without cancelling itself.
+                        drop(entry.task.take());
+                    }
                 }
             };
             let bind_ip = match dst_ip {
@@ -1627,44 +2287,55 @@ fn relay_non_warp_udp(
                 IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             };
             let Ok(std_sock) = std::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)) else {
-                remove_if_current(&nat_ref);
+                remove_if_current();
                 return;
             };
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd;
                 if !vela_dpi::protect_fd_if_needed(std_sock.as_raw_fd()) {
-                    remove_if_current(&nat_ref);
+                    remove_if_current();
                     return;
                 }
             }
             if std_sock.connect(SocketAddr::new(dst_ip, dst_port)).is_err()
                 || std_sock.set_nonblocking(true).is_err()
             {
-                remove_if_current(&nat_ref);
+                remove_if_current();
                 return;
             }
             let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) else {
-                remove_if_current(&nat_ref);
+                remove_if_current();
                 return;
             };
             let mut rbuf = [0u8; 2048];
             let idle = Duration::from_secs(UDP_NAT_IDLE_SECS);
-            let mut decoy_pending = quic_v2_decoy;
+            let mut decoy_pending = decoy_policy;
+            let mut first_send = true;
             loop {
+                let deadline = watch.as_ref().and_then(|w| w.deadline);
                 tokio::select! {
                     biased;
+                    () = async {
+                        if let Some(at) = deadline {
+                            tokio::time::sleep_until(at).await;
+                        }
+                    }, if deadline.is_some() => {
+                        if let Some(w) = watch.as_mut() {
+                            w.timeout(&tun_telem.direct_quic);
+                        }
+                    }
                     out_opt = rx.recv() => {
                         let Some(data) = out_opt else { break; };
-                        if decoy_pending && vela_proto::is_quic_initial_packet(&data) {
-                            decoy_pending = false;
+                        if let Some(policy) = decoy_pending && policy.matches_initial(&data) {
+                            decoy_pending = None;
                             let seed = (src_port as u64)
                                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                                 ^ (dst_port as u64)
                                 ^ tun_now_ms();
-                            if let Some(decoy) = vela_proto::build_quic_v2_decoy(&data, seed) {
+                            if let Some(mut decoy) = vela_proto::build_quic_v2_decoy(&data, seed) {
                                 #[cfg(unix)]
-                                unsafe {
+                                let sent = unsafe {
                                     use std::os::fd::AsRawFd;
                                     let fd = sock.as_raw_fd();
                                     let low_ttl: libc::c_int = 2;
@@ -1686,7 +2357,7 @@ fn relay_non_warp_udp(
                                             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                                         );
                                     }
-                                    let _ = sock.send(&decoy).await;
+                                    let sent = send_udp_decoys(&sock, &mut decoy, policy).await;
                                     if dst_ip.is_ipv6() {
                                         let _ = libc::setsockopt(
                                             fd,
@@ -1704,21 +2375,36 @@ fn relay_non_warp_udp(
                                             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                                         );
                                     }
-                                }
+                                    sent
+                                };
                                 #[cfg(not(unix))]
-                                let _ = sock.send(&decoy).await;
+                                let sent = send_udp_decoys(&sock, &mut decoy, policy).await;
+                                if policy.custom {
+                                    emit_log(0, &format!(
+                                        "vela-tun: udp_decoy sent={sent}/{} random_cid={}",
+                                        policy.copies, policy.randomize_cid
+                                    ));
+                                }
                                 tokio::time::sleep(Duration::from_millis(2)).await;
                             }
                         }
                         if sock.send(&data).await.is_err() {
                             break;
                         }
+                        if first_send {
+                            first_send = false;
+                            if let Some(w) = watch.as_mut() {
+                                w.sent(&tun_telem.direct_quic);
+                            }
+                        } else if let Some(w) = watch.as_mut() {
+                            w.after_negotiation(&data);
+                        }
                     }
                     recv_res = tokio::time::timeout(idle, sock.recv(&mut rbuf)) => {
                         match recv_res {
-                            Ok(Ok(n)) if n > 0 => {
-                                {
-                                    let mut g = nat_ref.lock();
+                            Ok(Ok(n)) => {
+                                if let Some(map) = nat_ref.upgrade() {
+                                    let mut g = map.lock();
                                     if let Some(entry) = g.get_mut(&key)
                                         && entry.token == my_token
                                     {
@@ -1730,6 +2416,11 @@ fn relay_non_warp_udp(
                                     if out_tx.send(l3_reply).await.is_err() {
                                         break;
                                     }
+                                    if watch.as_mut().is_some_and(|w| {
+                                        w.received(&tun_telem.direct_quic, &rbuf[..n])
+                                    }) {
+                                        watch = None;
+                                    }
                                 }
                             }
                             _ => break,
@@ -1737,67 +2428,41 @@ fn relay_non_warp_udp(
                     }
                 }
             }
-            remove_if_current(&nat_ref);
+            remove_if_current();
         });
+        map.insert(key, UdpNatEntry { tx, last_active: now, token: my_token, task: Some(task) });
     }
 }
 
 fn service_active_tcp_flows(
     sockets: &mut SocketSet<'static>,
-    flows: &mut HashMap<SocketHandle, ActiveFlowBridge>,
+    flows: &mut LocalTcpFlows,
     ctx: &Arc<TunSharedContext>,
     flow_wakeup: &Arc<Notify>,
+    dns_sem: &Arc<Semaphore>,
 ) -> Vec<SocketHandle> {
     let mut finished_handles = Vec::new();
     let mut aborted_handles = Vec::new();
     let now_tick = Instant::now();
 
-    for (&handle, flow) in flows.iter_mut() {
+    for (&handle, flow) in flows.bridges.iter_mut() {
         let sock = sockets.get_mut::<SmolTcpSocket>(handle);
         if sock.state() == SmolTcpState::Closed {
             if sock.remote_endpoint().is_some() {
                 aborted_handles.push(handle);
             } else {
+                flow.finish_upstream();
                 finished_handles.push(handle);
             }
             continue;
         }
 
         // Spawn upstream task as soon as client handshake enters Established / SynReceived-with-data
-        if !flow.upstream_spawned
+        if flow.upstream_lifetime.is_none()
             && !matches!(sock.state(), SmolTcpState::Listen | SmolTcpState::SynReceived | SmolTcpState::Closed)
         {
-            flow.upstream_spawned = true;
             flow.last_activity = now_tick;
-            let (up_tx, up_rx) = mpsc::channel::<Vec<u8>>(FLOW_CHANNEL_DEPTH);
-            let (down_tx, down_rx) = mpsc::channel::<Vec<u8>>(FLOW_CHANNEL_DEPTH);
-            flow.up_tx = Some(up_tx);
-            flow.down_rx = down_rx;
-
-            let dst_addr = flow.dst_addr;
-            let ctx_clone = Arc::clone(ctx);
-            let wakeup = Arc::clone(flow_wakeup);
-            let abort_on_eof = Arc::clone(&flow.abort_on_eof);
-            ctx.tun_telemetry
-                .active_tcp_flows
-                .fetch_add(1, Ordering::Relaxed);
-
-            tokio::spawn(async move {
-                let _ = run_upstream_flow_task(
-                    dst_addr,
-                    up_rx,
-                    down_tx,
-                    &ctx_clone,
-                    &wakeup,
-                    &abort_on_eof,
-                )
-                .await;
-                ctx_clone
-                    .tun_telemetry
-                    .active_tcp_flows
-                    .fetch_sub(1, Ordering::Relaxed);
-                wakeup.notify_one();
-            });
+            flow.spawn_upstream(ctx, flow_wakeup, dns_sem);
         }
 
         // 1. Drain client -> upstream bytes from smoltcp receive buffer with backpressure
@@ -1824,22 +2489,24 @@ fn service_active_tcp_flows(
         }
 
         // If client half-closed its write side, drop up_tx to signal EOF to upstream
-        if !sock.may_recv() && flow.upstream_spawned && !sock.can_recv() {
+        if !sock.may_recv() && flow.upstream_lifetime.is_some() && !sock.can_recv() {
             flow.up_tx = None;
         }
 
         // Always notice upstream closure even when smoltcp send buffer is full.
-        if flow.upstream_spawned && flow.down_rx.is_closed() && flow.down_rx.is_empty() {
+        if flow.upstream_lifetime.is_some() && flow.down_rx.is_closed() && flow.down_rx.is_empty() {
             flow.upstream_eof = true;
         }
 
         // 2. Push upstream -> client bytes into smoltcp send buffer
+        let mut accepted = 0;
         if sock.can_send() {
             loop {
                 if let Some((ref chunk, ref mut offset)) = flow.pending_down_chunk {
                     if *offset < chunk.len() {
                         match sock.send_slice(&chunk[*offset..]) {
                             Ok(written) if written > 0 => {
+                                accepted += written;
                                 *offset += written;
                                 flow.last_activity = now_tick;
                             }
@@ -1869,9 +2536,35 @@ fn service_active_tcp_flows(
             }
         }
 
+        // Sample only live sockets, before any abort can discard unacknowledged bytes.
+        if let Some(delivery) = &flow.delivery {
+            if matches!(sock.state(), SmolTcpState::CloseWait | SmolTcpState::LastAck
+                | SmolTcpState::Closing | SmolTcpState::TimeWait)
+            {
+                delivery.note_fin(now_tick);
+            }
+            if delivery.observe(accepted, sock.send_queue(), now_tick)
+                && flow.upstream_eof && ctx.is_dpi_only()
+            {
+                // The video source may close before Android drains the last
+                // payload. Only new ACK progress refreshes the idle deadline.
+                flow.last_activity = now_tick;
+            }
+        }
+
+        // A terminal reset must reach the client even if it stopped reading during a seek.
+        // Only orderly EOF requires the pending chunk and the channel to drain first.
+        let reset = flow.down_rx.is_closed() && flow.abort_on_eof.load(Ordering::Acquire);
+        let drained = flow.upstream_eof && flow.pending_down_chunk.is_none();
         let mut aborted_dead_flow = false;
-        if flow.upstream_eof && flow.pending_down_chunk.is_none() {
-            if flow.abort_on_eof.load(Ordering::Acquire) {
+        if reset || drained {
+            if reset {
+                if flow.pending_down_chunk.is_some() || !flow.down_rx.is_empty() || sock.send_queue() > 0 {
+                    emit_log(0, &format!(
+                        "vela-tun: tcp_reset_backpressure queued={} partial={} send_queue_bytes={}",
+                        flow.down_rx.len(), flow.pending_down_chunk.is_some(), sock.send_queue(),
+                    ));
+                }
                 sock.abort();
                 if sock.remote_endpoint().is_some() {
                     aborted_handles.push(handle);
@@ -1908,6 +2601,7 @@ fn service_active_tcp_flows(
             } else if st == SmolTcpState::TimeWait
                 || (st == SmolTcpState::Closed && sock.remote_endpoint().is_none())
             {
+                flow.finish_upstream();
                 finished_handles.push(handle);
             } else if st == SmolTcpState::Closed {
                 aborted_handles.push(handle);
@@ -1916,38 +2610,141 @@ fn service_active_tcp_flows(
     }
 
     for h in finished_handles {
-        flows.remove(&h);
+        flows.remove(h);
         sockets.remove(h);
     }
     aborted_handles
 }
 
-fn tls_expected_record_len(buf: &[u8]) -> Option<usize> {
-    if buf.len() >= 5 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04 {
-        let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-        Some((5 + rec_len).min(16_384))
-    } else {
-        None
+fn is_virtual_tcp_dns(dst: SocketAddr) -> bool {
+    dst.port() == 53
+        && (dst.ip() == IpAddr::V4(vela_dns::VIRTUAL_TUN_DNS_V4)
+            || dst.ip() == IpAddr::V6(vela_dns::VIRTUAL_TUN_DNS_V6))
+}
+
+async fn resolve_virtual_tcp_dns(
+    ctx: &TunSharedContext,
+    query: &[u8],
+    dns_limit: &Semaphore,
+) -> Option<Vec<u8>> {
+    if ctx.current_warp_mode() == TunWarpMode::FullTunnel {
+        match ctx.dns_resolver.classify_full_tunnel_dns(query) {
+            vela_dns::FullTunnelDnsDecision::Synthesize(answer) => return Some(answer),
+            vela_dns::FullTunnelDnsDecision::ForwardViaWarp { .. } => {
+                // Do not store TCP answers in the UDP cache: they can exceed its datagram limit.
+                return ctx.warp_dns_tcp.query(ctx, query).await.or_else(|| synthesize_servfail_wire(query));
+            }
+            vela_dns::FullTunnelDnsDecision::ResolveLocally => {}
+        }
+    }
+    let Ok(_permit) = dns_limit.try_acquire() else { return synthesize_servfail_wire(query) };
+    ctx.resolve_local_dns(query, true).await
+}
+
+async fn serve_virtual_tcp_dns(
+    mut requests: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<Vec<u8>>,
+    ctx: &TunSharedContext,
+    wakeup: &Notify,
+    dns_limit: &Semaphore,
+) {
+    let mut pending = Vec::new();
+    loop {
+        while pending.len() >= 2 {
+            let len = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+            if !(12..=4096).contains(&len) {
+                return;
+            }
+            if pending.len() < len + 2 {
+                break;
+            }
+            let query = &pending[2..len + 2];
+            let answer = tokio::select! {
+                () = replies.closed() => return,
+                result = tokio::time::timeout(Duration::from_secs(8), resolve_virtual_tcp_dns(ctx, query, dns_limit)) =>
+                    result.ok().flatten().or_else(|| synthesize_servfail_wire(query)),
+            };
+            if let Some(answer) = answer
+                && let Ok(answer_len) = u16::try_from(answer.len())
+            {
+                let mut frame = Vec::with_capacity(answer.len() + 2);
+                frame.extend_from_slice(&answer_len.to_be_bytes());
+                frame.extend_from_slice(&answer);
+                if replies.send(frame).await.is_err() {
+                    return;
+                }
+                wakeup.notify_one();
+            }
+            pending.drain(..len + 2);
+        }
+        let next = tokio::select! {
+            () = replies.closed() => return,
+            result = tokio::time::timeout(Duration::from_secs(12), requests.recv()) => result.ok().flatten(),
+        };
+        let Some(next) = next else { return };
+        pending.extend_from_slice(&next);
     }
 }
 
+async fn read_initial_burst(
+    up_rx: &mut mpsc::Receiver<Vec<u8>>,
+    peek: Duration,
+) -> Option<Vec<u8>> {
+    let mut burst = match tokio::time::timeout(peek, up_rx.recv()).await {
+        Ok(first) => first?,
+        Err(_) => return Some(Vec::new()), // server speaks first
+    };
+    let deadline = tokio::time::Instant::now() + vela_dpi::INITIAL_TLS_READ_BUDGET;
+    while let Some(end) = vela_dpi::initial_tls_read_target(&burst) {
+        if burst.len() >= end || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, up_rx.recv()).await {
+            // Keep the entire channel item, including bytes after the record.
+            Ok(Some(more)) if !more.is_empty() => burst.extend_from_slice(&more),
+            _ => break,
+        }
+    }
+    Some(burst)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_upstream_flow_task(
     dst_addr: SocketAddr,
+    client_port: u16,
     mut up_rx: mpsc::Receiver<Vec<u8>>,
     down_tx: mpsc::Sender<Vec<u8>>,
     ctx: &Arc<TunSharedContext>,
     wakeup: &Arc<Notify>,
     abort_on_eof: &Arc<AtomicBool>,
+    delivery: Option<client_delivery::Handle>,
 ) -> io::Result<()> {
     let mirrly_port = ctx.router_cfg.read().mirrly_socks5_port;
+    let direct_epoch = ctx.tun_telemetry.direct_quic.epoch();
+    let network_generation = ctx.direct_udp_gen.load(Ordering::Acquire);
 
     // Route A: Telegram DC IPs -> libmirrlyengine.so in-process SOCKS5 uplink (HTTP:80 / TLS Multi-Split)
     if mirrly_port > 0 && is_telegram_dc_ip(dst_addr.ip()) {
         ctx.tun_telemetry
             .telegram_routed_flows
             .fetch_add(1, Ordering::Relaxed);
-        let mut s5 = connect_local_socks5_uplink(mirrly_port, dst_addr).await?;
-        return bridge_channels_and_tcp(
+        let rx_before = ctx.dpi_telemetry.rx_bytes.load(Ordering::Relaxed);
+        let mut s5 = match connect_local_socks5_uplink(mirrly_port, dst_addr).await {
+            Ok(s) => s,
+            Err(err) => {
+                route_log::tcp(dst_addr, "telegram_proxy", "telegram_dc_socks5", None, "failed");
+                if ctx.record_telegram_socks5_failure() {
+                    abort_on_eof.store(true, Ordering::Release);
+                    emit_log(
+                        0,
+                        "vela-tun: Telegram Mirrly SOCKS5 failed -> routing Telegram DCs via connected AWG",
+                    );
+                }
+                return Err(err);
+            }
+        };
+        route_log::tcp(dst_addr, "telegram_proxy", "telegram_dc_socks5", None, "connected");
+        let res = bridge_channels_and_tcp(
             &mut up_rx,
             down_tx,
             &mut s5,
@@ -1957,9 +2754,24 @@ async fn run_upstream_flow_task(
             TlsRecordFraming::new(),
             None,
             false,
+            None,
             abort_on_eof,
+            None,
         )
         .await;
+        let rx_after = ctx.dpi_telemetry.rx_bytes.load(Ordering::Relaxed);
+        if res.is_err() || rx_after <= rx_before {
+            if ctx.record_telegram_socks5_failure() {
+                abort_on_eof.store(true, Ordering::Release);
+                emit_log(
+                    0,
+                    "vela-tun: Telegram Mirrly SOCKS5 failed -> routing Telegram DCs via connected AWG",
+                );
+            }
+        } else {
+            ctx.record_telegram_socks5_ok();
+        }
+        return res;
     }
 
     // Route B: AI SNI-proxy IPs bypass DPI desync (verbatim TLS ClientHello);
@@ -1969,32 +2781,10 @@ async fn run_upstream_flow_task(
     } else {
         60
     };
-    let mut initial_burst = match tokio::time::timeout(Duration::from_millis(peek_ms), up_rx.recv()).await
-    {
-        Ok(Some(first)) => first,
-        Ok(None) => return Ok(()),
-        Err(_) => Vec::new(),
+    let flow_started = Instant::now();
+    let Some(initial_burst) = read_initial_burst(&mut up_rx, Duration::from_millis(peek_ms)).await else {
+        return Ok(());
     };
-
-    // Reassemble multi-segment PQ-TLS ClientHellos (1,650-1,950 B) across 1280-MTU TCP segments
-    // BEFORE running TLS ClientHello SNI detection & desync.
-    if let Some(expected_len) = tls_expected_record_len(&initial_burst)
-        && initial_burst.len() < expected_len
-    {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while initial_burst.len() < expected_len {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(rem, up_rx.recv()).await {
-                Ok(Some(more)) if !more.is_empty() => initial_burst.extend_from_slice(&more),
-                _ => break,
-            }
-        }
-    }
 
     let is_ai_sni_proxy =
         matches!(dst_addr.ip(), IpAddr::V4(v4) if ctx.dns_resolver.ai_proxy_ips.contains(v4));
@@ -2033,6 +2823,7 @@ async fn run_upstream_flow_task(
             upstream.write_all(&initial_burst).await?;
             upstream.flush().await?;
         }
+        route_log::tcp(dst_addr, "direct", "ai_sni_proxy", None, "connected");
         return bridge_channels_and_tcp(
             &mut up_rx,
             down_tx,
@@ -2043,7 +2834,9 @@ async fn run_upstream_flow_task(
             TlsRecordFraming::new(),
             None,
             false,
+            None,
             abort_on_eof,
+            None,
         )
         .await;
     }
@@ -2069,6 +2862,7 @@ async fn run_upstream_flow_task(
             upstream.write_all(&initial_burst).await?;
             upstream.flush().await?;
         }
+        route_log::tcp(dst_addr, "direct", "bypass_domain", initial_sni_peek, "connected");
         return bridge_channels_and_tcp(
             &mut up_rx,
             down_tx,
@@ -2079,25 +2873,28 @@ async fn run_upstream_flow_task(
             TlsRecordFraming::new(),
             None,
             false,
+            None,
             abort_on_eof,
+            None,
         )
         .await;
     }
 
-    // SNI-assisted instant learning for user-configured "via WARP" domains whose IP was cached before adding.
+    // Android may reuse DNS from before the mode change. The app already
+    // completed a local handshake, even if a parallel lookup just taught us
+    // the IP. Only future SYNs can use the L3 fast path.
     if ctx.current_warp_mode() == TunWarpMode::SelectiveSplit
         && ctx.is_awg_connected()
         && !ctx.is_warp_udp_blocked()
+        && !is_telegram_dc_ip(dst_addr.ip())
         && let IpAddr::V4(v4) = dst_addr.ip()
-        && initial_sni_peek.is_some_and(|sni| ctx.dns_resolver.is_custom_warp_split_domain(sni))
-        && !ctx.dns_resolver.warp_split_ips.contains(v4)
+        && let Some(sni) = initial_sni_peek
+        && let Some(dns_generation) = ctx.dns_resolver.tcp_split_generation(sni, v4, dst_addr.port())
     {
-        ctx.dns_resolver.warp_split_ips.insert_batch(&[v4]);
-        abort_on_eof.store(true, Ordering::Release);
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "learned custom WARP split domain from SNI; retrying over WARP",
-        ));
+        let target = hybrid_tcp::Target {
+            remote: (v4, dst_addr.port()), client_port, sni, dns_generation,
+        };
+        return hybrid_tcp::relay(ctx, target, &initial_burst, up_rx, down_tx, wakeup, abort_on_eof).await;
     }
 
     ctx.tun_telemetry
@@ -2121,36 +2918,284 @@ async fn run_upstream_flow_task(
         ));
     }
 
+    let verified_yt_proxy = ctx.router_cfg.read().dns_config.verified_youtube_proxy_v4;
+    if let Some(proxy_dst) =
+        resolve_youtube_proxy_redirect(dst_addr, initial_sni, verified_yt_proxy)
+    {
+        let is_mobile = ctx.router_cfg.read().is_mobile;
+        match connect_protected_tcp(
+            proxy_dst,
+            Duration::from_secs(4),
+            ConnectedSocketOptions {
+                is_mobile,
+                apply_window_clamp_443: false,
+                apply_drop_sack_cbpf: false,
+                tiny_mss_443: false,
+                ..ConnectedSocketOptions::default()
+            },
+        )
+        .await
+        {
+            Ok(mut upstream) => {
+                let send_res: io::Result<()> = if !initial_burst.is_empty() {
+                    match upstream.write_all(&initial_burst).await {
+                        Ok(()) => upstream.flush().await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                };
+                match send_res {
+                    Ok(()) => {
+                        route_log::tcp(dst_addr, "smart_dns_proxy", "youtube_proxy_configured", initial_sni, "connected");
+                        return bridge_channels_and_tcp(
+                            &mut up_rx,
+                            down_tx,
+                            &mut upstream,
+                            &ctx.dpi_telemetry,
+                            wakeup,
+                            0,
+                            TlsRecordFraming::new(),
+                            None,
+                            false,
+                            None,
+                            abort_on_eof,
+                            None,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        if tun_should_log(&LAST_TUN_FLOW_ERR_MS, 5_000) {
+                            emit_log(
+                                2,
+                                &format!(
+                                    "vela-tun: YT Smart-DNS proxy redirect write failed {dst_addr} -> {proxy_dst} ({err}); falling back to DPI"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if tun_should_log(&LAST_TUN_FLOW_ERR_MS, 5_000) {
+                    emit_log(
+                        2,
+                        &format!(
+                            "vela-tun: YT Smart-DNS proxy redirect {dst_addr} -> {proxy_dst} failed ({err}); falling back to DPI"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     let was_proven_ok = ctx
         .syn_tracker
         .lock()
         .was_recently_proven_ok(dst_addr.ip(), tun_now_ms());
     let dpi_cfg = Arc::clone(&ctx.dpi_cfg.read());
-    let established = match establish_desynced_upstream(
-        &[dst_addr],
+    let gfe_failover_sni = if dst_addr.port() == 443
+        && matches!(dst_addr.ip(), IpAddr::V4(v4) if vela_dns::is_google_owned_ipv4(v4))
+    {
+        initial_sni.filter(|s| is_google_gfe_failover_host(s))
+    } else {
+        None
+    };
+    let mut media_timing = route_log::MediaFlowTiming::for_youtube(initial_sni, flow_started);
+    let dpi_started = Instant::now();
+    let mut diverse_queried = false;
+    let candidates: Vec<SocketAddr> = if let (Some(sni), IpAddr::V4(dst_v4)) =
+        (gfe_failover_sni, dst_addr.ip())
+    {
+        let now_ms = tun_now_ms();
+        let dst_degraded = ctx.dns_resolver.is_google_gfe_ip_effectively_degraded(dst_v4)
+            || ctx.syn_tracker.lock().is_quarantined(dst_addr.ip(), now_ms);
+        let proven: Vec<Ipv4Addr> = ctx
+            .snapshot_proven_google_gfe_v4()
+            .into_iter()
+            .filter(|&ip| {
+                !ctx.dns_resolver.is_google_gfe_ip_effectively_degraded(ip)
+                    && !ctx.syn_tracker.lock().is_quarantined(IpAddr::V4(ip), now_ms)
+            })
+            .collect();
+        let mut diverse_ips: Vec<Ipv4Addr> = Vec::new();
+        if dst_degraded && proven.is_empty() {
+            diverse_queried = true;
+            diverse_ips = gfe_lookup::discover(ctx, network_generation, sni, dst_v4).await?;
+            if !diverse_ips
+                .iter()
+                .any(|&ip| !vela_dns::is_ru_throttled_google_gfe_ipv4(ip))
+            {
+                for &fb in vela_dns::CLEAN_EU_GOOGLE_GFE_FALLBACK_V4 {
+                    if fb != dst_v4
+                        && !diverse_ips.contains(&fb)
+                        && !ctx.dns_resolver.is_google_gfe_ip_effectively_degraded(fb)
+                        && !ctx.syn_tracker.lock().is_quarantined(IpAddr::V4(fb), now_ms)
+                    {
+                        diverse_ips.push(fb);
+                    }
+                }
+            }
+        }
+        build_google_gfe_candidates(dst_addr, dst_degraded, &proven, &diverse_ips)
+    } else {
+        vec![dst_addr]
+    };
+
+    let mut gfe_multi_ip_exhausted = false;
+    let primary_started = Instant::now();
+    let mut lookup_time = primary_started.duration_since(dpi_started);
+    let first_attempt = establish_desynced_upstream(
+        &candidates,
         &initial_burst,
         &dpi_cfg,
         &ctx.dpi_telemetry,
         &ctx.syn_tracker,
     )
-    .await
-    {
+    .await;
+    let primary_ms = primary_started.elapsed().as_millis();
+    let primary_ok = first_attempt.is_ok();
+    let final_attempt = match first_attempt {
+        Ok(est) => Ok(est),
+        Err(first_err)
+            if first_err.kind() == io::ErrorKind::TimedOut
+                && !diverse_queried
+                && gfe_failover_sni.is_some() =>
+        {
+            if let (Some(sni), IpAddr::V4(dst_v4)) = (gfe_failover_sni, dst_addr.ip()) {
+                gfe_lookup::ensure_current(ctx, network_generation)?;
+                let retry_lookup_started = Instant::now();
+                ctx.dns_resolver.mark_media_ip_degraded(dst_v4);
+                if vela_dns::is_ru_throttled_google_gfe_ipv4(dst_v4) {
+                    ctx.dns_resolver.mark_ru_gfe_range_degraded();
+                }
+                ctx.evict_proven_google_gfe_v4(dst_v4);
+                let now_ms = tun_now_ms();
+                let mut fresh = gfe_lookup::discover(ctx, network_generation, sni, dst_v4).await?;
+                if !fresh
+                    .iter()
+                    .any(|&ip| !vela_dns::is_ru_throttled_google_gfe_ipv4(ip))
+                {
+                    let mut clean_fb: Vec<Ipv4Addr> = vela_dns::CLEAN_EU_GOOGLE_GFE_FALLBACK_V4
+                        .iter()
+                        .copied()
+                        .filter(|&fb| {
+                            fb != dst_v4
+                                && !fresh.contains(&fb)
+                                && !ctx.dns_resolver.is_google_gfe_ip_effectively_degraded(fb)
+                                && !ctx.syn_tracker.lock().is_quarantined(IpAddr::V4(fb), now_ms)
+                        })
+                        .collect();
+                    clean_fb.extend(fresh);
+                    fresh = clean_fb;
+                }
+                let retry_candidates: Vec<SocketAddr> = fresh
+                    .into_iter()
+                    .take(3)
+                    .map(|ip| SocketAddr::new(IpAddr::V4(ip), 443))
+                    .collect();
+                lookup_time += retry_lookup_started.elapsed();
+                if !retry_candidates.is_empty() {
+                    match establish_desynced_upstream(
+                        &retry_candidates,
+                        &initial_burst,
+                        &dpi_cfg,
+                        &ctx.dpi_telemetry,
+                        &ctx.syn_tracker,
+                    )
+                    .await
+                    {
+                        Ok(est) => {
+                            let peer = est
+                                .stream
+                                .peer_addr()
+                                .unwrap_or(retry_candidates[0]);
+                            emit_log(
+                                0,
+                                &format!("vela-tun: GFE SYN failover {sni} {dst_addr} -> {peer}"),
+                            );
+                            Ok(est)
+                        }
+                        Err(err2) => {
+                            gfe_multi_ip_exhausted = true;
+                            Err(err2)
+                        }
+                    }
+                } else {
+                    Err(first_err)
+                }
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(err) => {
+            if gfe_failover_sni.is_some() && candidates.len() >= 2 {
+                gfe_multi_ip_exhausted = true;
+            }
+            Err(err)
+        }
+    };
+
+    if let Some(timing) = &media_timing {
+        let total_ms = timing.started.elapsed().as_millis();
+        let prepare_ms = dpi_started.duration_since(timing.started).as_millis();
+        let lookup_ms = lookup_time.as_millis();
+        match &final_attempt {
+            Ok(established) => {
+                let winner = &established.timings;
+                let reply_ms = winner.first_reply_ms.map_or(-1, |ms| ms as i64);
+                emit_log(0, &format!(
+                    "media_timing id={} stage=tcp service={} status=ready elapsed_ms={total_ms} peek_route_ms={prepare_ms} candidate_ms={lookup_ms} primary_ms={primary_ms} primary_ok={primary_ok} connect_ms={} initial_write_ms={} first_reply_ms={reply_ms} initial_rx_bytes={} group={}",
+                    timing.id, timing.service, winner.connect_ms, winner.initial_write_ms,
+                    established.initial_server_bytes.len(), established.winning_group_idx,
+                ));
+            }
+            Err(error) => emit_log(0, &format!(
+                "media_timing id={} stage=tcp service={} status=failed elapsed_ms={total_ms} peek_route_ms={prepare_ms} candidate_ms={lookup_ms} primary_ms={primary_ms} error={:?}",
+                timing.id, timing.service, error.kind(),
+            )),
+        }
+    }
+    let established = match final_attempt {
+        // A connected socket is not proof of a working CDN. Passthrough
+        // returns before the reply, notably on a fragmented ClientHello.
+        Ok(est) if est.initial_server_bytes.is_empty() => est,
         Ok(est) => {
-            ctx.mark_video_cdn_ip_ok(dst_addr.ip(), initial_sni);
-            if initial_sni.is_some_and(vela_dns::is_youtube_ecosystem_domain) {
+            let peer_ip = est.stream.peer_addr().map(|a| a.ip()).unwrap_or(dst_addr.ip());
+            if gfe_failover_sni.is_some()
+                && let IpAddr::V4(pv4) = peer_ip
+                && vela_dns::is_google_owned_ipv4(pv4)
+            {
+                ctx.record_proven_google_gfe_v4(pv4);
+            }
+            ctx.mark_video_cdn_ip_ok(peer_ip, initial_sni);
+            // Reset only control-host failure strikes on a real YouTube control-host success;
+            // never wipe dead GGC cluster history on a thumbnail (`i.ytimg.com`) or bare `ServerHello`.
+            if initial_sni.is_some_and(is_youtube_control_host) {
                 let mut st = ctx.yt_media_dpi_fail_state.lock();
-                st.0.clear();
                 st.1 = 0;
             }
             est
         }
         Err(err) => {
-            if err.kind() == io::ErrorKind::TimedOut
-                && let IpAddr::V4(v4) = dst_addr.ip()
-            {
-                ctx.dns_resolver.mark_media_ip_degraded(v4);
+            if let IpAddr::V4(v4) = dst_addr.ip() {
+                let is_ru_gfe_yt_fail = dst_addr.port() == 443
+                    && initial_sni.is_some_and(vela_dns::is_youtube_ecosystem_domain)
+                    && vela_dns::is_ru_throttled_google_gfe_ipv4(v4);
+                if err.kind() == io::ErrorKind::TimedOut || is_ru_gfe_yt_fail {
+                    ctx.dns_resolver.mark_media_ip_degraded(v4);
+                    if is_ru_gfe_yt_fail {
+                        if err.kind() == io::ErrorKind::TimedOut {
+                            ctx.dns_resolver.mark_ru_gfe_range_degraded();
+                        }
+                        abort_on_eof.store(true, Ordering::Release);
+                    }
+                }
             }
             let failed_sni = vela_proto::extract_sni_hostname(&initial_burst);
+            route_log::tcp(
+                dst_addr, "dpi", vela_dpi::engine::upstream_failure_reason(&err), failed_sni, "failed",
+            );
             let is_video_cdn = failed_sni.is_some_and(|s| {
                 s.eq_ignore_ascii_case("googlevideo.com")
                     || s.to_ascii_lowercase().ends_with(".googlevideo.com")
@@ -2195,7 +3240,8 @@ async fn run_upstream_flow_task(
                     }
                     st.0.insert(fail_key);
                     if !is_video_cdn {
-                        st.1 = st.1.saturating_add(1);
+                        let weight = if gfe_multi_ip_exhausted { 2 } else { 1 };
+                        st.1 = st.1.saturating_add(weight);
                     }
                     st.2 = now;
                     st.0.len() >= 3 || (!is_video_cdn && st.1 >= 2)
@@ -2210,6 +3256,7 @@ async fn run_upstream_flow_task(
                     *ctx.yt_media_failover_latched_until.lock() =
                         Some(Instant::now() + Duration::from_secs(600));
                     if ctx.set_hybrid_youtube_warp_failover(true) {
+                        route_log::tcp(dst_addr, "warp", "youtube_dpi_failed", Some(sni), "retry_required");
                         emit_log(
                             0,
                             &format!(
@@ -2218,6 +3265,24 @@ async fn run_upstream_flow_task(
                         );
                     }
                 }
+            } else if ctx.current_warp_mode() == TunWarpMode::SelectiveSplit
+                && ctx.is_awg_connected()
+                && !ctx.is_warp_udp_blocked()
+                && dst_addr.port() == 443
+                && !is_telegram_dc_ip(dst_addr.ip())
+                && let (Some(sni), IpAddr::V4(v4)) = (failed_sni, dst_addr.ip())
+                && !is_hybrid_auto_learn_excluded_host(sni)
+                && !ctx.dns_resolver.warp_split_ips.contains(v4)
+            {
+                ctx.dns_resolver.warp_split_ips.insert_batch(&[v4]);
+                abort_on_eof.store(true, Ordering::Release);
+                route_log::tcp(dst_addr, "warp", "hybrid_dpi_failed", Some(sni), "retry_required");
+                emit_log(
+                    0,
+                    &format!(
+                        "vela-tun: Hybrid DPI exhausted ({sni} -> {v4}); learned into WARP split for retry"
+                    ),
+                );
             }
             if tun_should_log(&LAST_TUN_FLOW_ERR_MS, 5_000) {
                 emit_log(
@@ -2233,8 +3298,39 @@ async fn run_upstream_flow_task(
         }
     };
 
+    let reason = if ctx.current_warp_mode() == TunWarpMode::SelectiveSplit {
+        "hybrid_default"
+    } else {
+        "dpi_cascade"
+    };
+    route_log::tcp(dst_addr, "dpi", reason, initial_sni, "connected");
     let mut upstream = established.stream;
+    // getpeername may return ENOTCONN after a reset. Only trust the peer
+    // observed while this video socket was still connected.
+    let direct_video = dst_addr.port() == 443
+        && media_timing.as_ref().is_some_and(|t| t.service == "youtube_video")
+        && upstream.peer_addr().ok() == Some(dst_addr);
+    if let Some(timing) = &mut media_timing
+        && direct_video
+        && ctx.custom_cascade_active.load(Ordering::Acquire)
+        && vela_dpi::host_strategy_cache_enabled()
+    {
+        timing.video_peer = Some(direct_quic::VideoPeer {
+            health: Arc::clone(&ctx.tun_telemetry.direct_quic),
+            epoch: direct_epoch,
+            ip: dst_addr.ip(),
+        });
+    }
     let initial_rx_len = established.initial_server_bytes.len();
+    if let (Some(timing), Some(delivery)) = (&mut media_timing, delivery)
+        && timing.service == "youtube_video"
+    {
+        timing.relay = Some(relay_timing::RelayTiming::new(
+            delivery,
+            timing.started,
+            (initial_rx_len > 0).then(Instant::now),
+        ));
+    }
     let initial_tls = TlsRecordFraming::from_initial_bytes(&established.initial_server_bytes);
     if !established.initial_server_bytes.is_empty() {
         let _ = down_tx.send(established.initial_server_bytes).await;
@@ -2251,9 +3347,29 @@ async fn run_upstream_flow_task(
         initial_tls,
         established.pending_window_release,
         true,
+        ctx.is_dpi_only().then_some(FlowProof {
+            ctx,
+            epoch: direct_epoch,
+            config: &dpi_cfg,
+        }),
         abort_on_eof,
+        media_timing.as_ref(),
     )
     .await;
+    if let Some(timing) = &media_timing {
+        ctx.observe_video_eof(dst_addr, timing);
+        if timing.observation.short_reset.get().is_some()
+            && let (Some(host), IpAddr::V4(ip)) = (initial_sni, dst_addr.ip())
+            && direct_video
+            && ctx.direct_udp_gen.load(Ordering::Acquire) == network_generation
+        {
+            let rotated = ctx.dns_resolver.rotate_video_pin_after_reset(host, ip, timing.started, |other| {
+                let addr = IpAddr::V4(other);
+                !ctx.is_dead_video_cdn_ip(addr) && !ctx.syn_tracker.lock().is_quarantined(addr, tun_now_ms())
+            });
+            emit_log(0, &format!("video_dns id={} event=short_reset rotated={rotated}", timing.id));
+        }
+    }
     if let Err(ref err) = res
         && err.kind() == io::ErrorKind::TimedOut
         && let IpAddr::V4(v4) = dst_addr.ip()
@@ -2261,6 +3377,85 @@ async fn run_upstream_flow_task(
         ctx.dns_resolver.mark_media_ip_degraded(v4);
     }
     res
+}
+
+fn resolve_youtube_proxy_redirect(
+    dst_addr: SocketAddr,
+    initial_sni: Option<&str>,
+    verified_proxy_v4: Option<Ipv4Addr>,
+) -> Option<SocketAddr> {
+    if dst_addr.port() != 443 {
+        return None;
+    }
+    let proxy_v4 = verified_proxy_v4?;
+    let IpAddr::V4(v4) = dst_addr.ip() else {
+        return None;
+    };
+    if v4 == proxy_v4 || !vela_dns::is_google_owned_ipv4(v4) {
+        return None;
+    }
+    if !initial_sni.is_some_and(vela_dns::is_youtube_ecosystem_domain) {
+        return None;
+    }
+    Some(SocketAddr::new(IpAddr::V4(proxy_v4), 443))
+}
+
+pub(crate) fn is_google_gfe_failover_host(sni: &str) -> bool {
+    let h = sni.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "googlevideo.com" || h.ends_with(".googlevideo.com") {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "ytimg.com",
+        "ggpht.com",
+        "googleapis.com",
+    ];
+    if h == "google.com" || h == "www.google.com" {
+        return true;
+    }
+    SUFFIXES
+        .iter()
+        .any(|&sfx| h == sfx || h.ends_with(&format!(".{sfx}")))
+}
+
+pub(crate) fn build_google_gfe_candidates(
+    dst_addr: SocketAddr,
+    dst_degraded: bool,
+    proven_gfe: &[Ipv4Addr],
+    diverse_v4: &[Ipv4Addr],
+) -> Vec<SocketAddr> {
+    let port = dst_addr.port();
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(4);
+    let mut push_unique = |addr: SocketAddr| {
+        if out.len() < 4 && !out.contains(&addr) {
+            out.push(addr);
+        }
+    };
+    if !dst_degraded {
+        push_unique(dst_addr);
+    }
+    for &ip in proven_gfe {
+        push_unique(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    for &ip in diverse_v4 {
+        if !vela_dns::is_ru_throttled_google_gfe_ipv4(ip) {
+            push_unique(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    for &ip in diverse_v4 {
+        if vela_dns::is_ru_throttled_google_gfe_ipv4(ip) {
+            push_unique(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    }
+    if dst_degraded {
+        push_unique(dst_addr);
+    }
+    if out.is_empty() {
+        out.push(dst_addr);
+    }
+    out
 }
 
 async fn connect_local_socks5_uplink(socks_port: u16, dst: SocketAddr) -> io::Result<TcpStream> {
@@ -2320,6 +3515,46 @@ async fn connect_local_socks5_uplink(socks_port: u16, dst: SocketAddr) -> io::Re
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mirrly SOCKS5 handshake timeout"))?
 }
 
+// The direct epoch already changes on handover, stop and routing changes.
+// Retain the exact config used to start the connection as a second guard.
+struct FlowProof<'a> {
+    ctx: &'a TunSharedContext,
+    epoch: u64,
+    config: &'a Arc<DpiRuntimeConfig>,
+}
+
+impl FlowProof<'_> {
+    fn confirm(self) {
+        if !self.ctx.is_dpi_only() {
+            return;
+        }
+        let mut tally = self.ctx.verified_flows.lock();
+        if self.ctx.tun_telemetry.direct_quic.epoch() != self.epoch
+            || !Arc::ptr_eq(&self.ctx.dpi_cfg.read(), self.config)
+        {
+            return;
+        }
+        if tally.0 != self.epoch {
+            *tally = (self.epoch, 0);
+        }
+        tally.1 = tally.1.saturating_add(1);
+    }
+}
+
+impl TunSharedContext {
+    fn sample_dpi_counters(&self) -> DpiCounterSample {
+        let link = self.direct_udp_gen.load(Ordering::Acquire);
+        let mut sample = self.dpi_telemetry.sample_counters();
+        if self.is_dpi_only() {
+            sample.dpi_link_generation = Some(link);
+            let tally = self.verified_flows.lock();
+            let epoch = self.tun_telemetry.direct_quic.epoch();
+            sample.verified_flows = Some((epoch, if tally.0 == epoch { tally.1 } else { 0 }));
+        }
+        sample
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bridge_channels_and_tcp(
     up_rx: &mut mpsc::Receiver<Vec<u8>>,
@@ -2331,9 +3566,13 @@ async fn bridge_channels_and_tcp(
     mut tls_framing: TlsRecordFraming,
     mut pending_clamp: Option<ConnectedSocketOptions>,
     is_dpi_flow: bool,
+    mut proof: Option<FlowProof<'_>>,
     abort_on_eof: &Arc<AtomicBool>,
+    media_timing: Option<&route_log::MediaFlowTiming>,
 ) -> io::Result<()> {
     let clamp_armed_at = Instant::now();
+    let clamp_deadline = tokio::time::Instant::from_std(clamp_armed_at)
+        + Duration::from_millis(ANTI_16KB_RELEASE_TIMEOUT_MS);
     let last_tx_ms = AtomicU64::new(tun_now_ms());
     let entered_16kb_window = AtomicBool::new((15_000..=17_600).contains(&initial_rx_bytes));
     let tx_after_16kb_entry = AtomicBool::new(false);
@@ -2342,6 +3581,14 @@ async fn bridge_channels_and_tcp(
     let client_eof_notify = Notify::new();
     let upstream_eof_notify = Notify::new();
     let mut down_tx_slot = Some(down_tx);
+    let relay = media_timing.and_then(|timing| timing.relay.as_ref());
+    // Plain passthrough can also enter this bridge, but never supplies a
+    // validated first response. Its bytes still belong in the UI totals.
+    let dpi_response = is_dpi_flow && initial_rx_bytes != 0;
+    let client_finished = || {
+        client_eof_flag.load(Ordering::Acquire)
+            || relay.is_some_and(relay_timing::RelayTiming::client_fin_seen)
+    };
     let mut rx_total = initial_rx_bytes;
     if rx_total >= ANTI_16KB_RELEASE_BYTES
         && let Some(opts) = pending_clamp.take()
@@ -2371,6 +3618,9 @@ async fn bridge_channels_and_tcp(
                 }
             };
             let Some(chunk) = chunk_opt else {
+                if let Some(trace) = relay {
+                    trace.tx_drained(trace.ms());
+                }
                 client_eof_flag.store(true, Ordering::Release);
                 client_eof_notify.notify_waiters();
                 let _ = u_write.shutdown().await;
@@ -2384,6 +3634,7 @@ async fn bridge_channels_and_tcp(
                 telemetry
                     .tx_bytes
                     .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                let before_write = relay.map_or(0, relay_timing::RelayTiming::ms);
                 let write_res = if is_dpi_flow && hrr_tx_seen < 4096 {
                     write_with_hrr_client_hello_desync(&mut u_write, &chunk)
                         .await
@@ -2410,7 +3661,16 @@ async fn bridge_channels_and_tcp(
                     ) {
                         abort_on_eof.store(true, Ordering::Release);
                     }
+                    if let Some(timing) = media_timing {
+                        emit_log(0, &format!(
+                            "media_timing id={} stage=relay_end service={} reason=upstream_write_error elapsed_ms={} error={:?}",
+                            timing.id, timing.service, timing.started.elapsed().as_millis(), e.kind(),
+                        ));
+                    }
                     return Err(e);
+                }
+                if let Some(trace) = relay {
+                    trace.written(before_write, trace.ms(), chunk.len());
                 }
             }
         }
@@ -2420,6 +3680,8 @@ async fn bridge_channels_and_tcp(
         let down_tx = down_tx_slot.take().expect("down_tx");
         let mut buf = vec![0u8; 64 * 1024];
         let mut stall_probed = false;
+        let mut first_bridge_read = true;
+        let mut reached_16k = initial_rx_bytes >= 16 * 1024;
         loop {
             // Only observe active mid-stream TSPU 16 KiB stalls without terminating healthy keep-alive sockets.
             // Completed TLS responses sitting idle at a record boundary (`!has_incomplete_record()`) with no
@@ -2428,20 +3690,29 @@ async fn bridge_channels_and_tcp(
                 && !stall_probed
                 && (15_000..=17_600).contains(&rx_total)
                 && clamp_armed_at.elapsed() < Duration::from_secs(12);
+            let read = vela_dpi::read_with_clamp_deadline(
+                &mut u_read, &mut buf, &mut pending_clamp, clamp_deadline,
+            );
             let read_res = if client_eof_flag.load(Ordering::Acquire) {
                 tokio::select! {
                     biased;
                     _ = down_tx.closed() => {
+                        if let Some(timing) = media_timing {
+                            timing.end("client_closed", rx_total, None);
+                        }
                         upstream_eof_flag.store(true, Ordering::Release);
                         upstream_eof_notify.notify_waiters();
                         drop(down_tx);
                         wakeup.notify_one();
                         return Ok::<(), io::Error>(());
                     }
-                    r = tokio::time::timeout(Duration::from_secs(15), u_read.read(&mut buf)) => {
+                    r = tokio::time::timeout(Duration::from_secs(15), read) => {
                         match r {
                             Ok(inner) => inner,
                             Err(_) => {
+                                if let Some(timing) = media_timing {
+                                    timing.end("upstream_wait_after_client_fin", rx_total, Some(io::ErrorKind::TimedOut));
+                                }
                                 upstream_eof_flag.store(true, Ordering::Release);
                                 upstream_eof_notify.notify_waiters();
                                 drop(down_tx);
@@ -2458,13 +3729,16 @@ async fn bridge_channels_and_tcp(
                         continue;
                     }
                     _ = down_tx.closed() => {
+                        if let Some(timing) = media_timing {
+                            timing.end("client_closed", rx_total, None);
+                        }
                         upstream_eof_flag.store(true, Ordering::Release);
                         upstream_eof_notify.notify_waiters();
                         drop(down_tx);
                         wakeup.notify_one();
                         return Ok::<(), io::Error>(());
                     }
-                    r = tokio::time::timeout(Duration::from_secs(7), u_read.read(&mut buf)) => match r {
+                    r = tokio::time::timeout(Duration::from_secs(7), read) => match r {
                         Ok(inner) => inner,
                         Err(_) => {
                             stall_probed = true;
@@ -2473,7 +3747,7 @@ async fn bridge_channels_and_tcp(
                                 || tx_after_16kb_entry.load(Ordering::Acquire)
                                 || (!tls_framing.is_valid_tls() && since_tx <= 3_500);
                             if genuine_stall {
-                                telemetry.throttled_16kb_flows.fetch_add(1, Ordering::Relaxed);
+                                telemetry.record_16kb_stall(dpi_response, client_finished() || down_tx.is_closed());
                             }
                             if let Some(opts) = pending_clamp.take() {
                                 release_post_handshake_clamps(u_read.as_ref(), opts);
@@ -2489,17 +3763,26 @@ async fn bridge_channels_and_tcp(
                         continue;
                     }
                     _ = down_tx.closed() => {
+                        if let Some(timing) = media_timing {
+                            timing.end("client_closed", rx_total, None);
+                        }
                         upstream_eof_flag.store(true, Ordering::Release);
                         upstream_eof_notify.notify_waiters();
                         drop(down_tx);
                         wakeup.notify_one();
                         return Ok::<(), io::Error>(());
                     }
-                    r = u_read.read(&mut buf) => r,
+                    r = read => r,
                 }
             };
             let n = match read_res {
                 Ok(0) => {
+                    if let Some(timing) = media_timing {
+                        if !client_eof_flag.load(Ordering::Acquire) {
+                            let _ = timing.observation.peer_eof.set((Instant::now(), rx_total));
+                        }
+                        timing.end("upstream_eof", rx_total, None);
+                    }
                     upstream_eof_flag.store(true, Ordering::Release);
                     upstream_eof_notify.notify_waiters();
                     drop(down_tx);
@@ -2508,8 +3791,16 @@ async fn bridge_channels_and_tcp(
                 }
                 Ok(bytes) => bytes,
                 Err(e) => {
+                    if let Some(timing) = media_timing {
+                        if timing.service == "youtube_video" && e.kind() == io::ErrorKind::ConnectionReset
+                            && !client_eof_flag.load(Ordering::Acquire)
+                        {
+                            timing.observation.note_reset(timing.started, Instant::now(), rx_total);
+                        }
+                        timing.end("upstream_read_error", rx_total, Some(e.kind()));
+                    }
                     if in_16kb_probe_window && !stall_probed {
-                        telemetry.throttled_16kb_flows.fetch_add(1, Ordering::Relaxed);
+                        telemetry.record_16kb_stall(dpi_response, client_finished() || down_tx.is_closed());
                     }
                     if matches!(
                         e.kind(),
@@ -2525,6 +3816,8 @@ async fn bridge_channels_and_tcp(
                     return Err(e);
                 }
             };
+            let received_ms = relay.map_or(0, relay_timing::RelayTiming::ms);
+            let previous_bytes = rx_total;
             if rx_total <= 20_480 {
                 tls_framing.consume(&buf[..n]);
             }
@@ -2538,15 +3831,44 @@ async fn bridge_channels_and_tcp(
                 release_post_handshake_clamps(u_read.as_ref(), opts);
                 pending_clamp = None;
             }
-            telemetry.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-            if down_tx.send(buf[..n].to_vec()).await.is_err() {
+            telemetry.record_rx_bytes(n, dpi_response);
+            let chunk = buf[..n].to_vec();
+            let enqueue_ms = relay.map_or(0, relay_timing::RelayTiming::ms);
+            if down_tx.send(chunk).await.is_err() {
+                if let Some(timing) = media_timing {
+                    timing.end("client_closed", rx_total, None);
+                }
                 upstream_eof_flag.store(true, Ordering::Release);
                 upstream_eof_notify.notify_waiters();
                 drop(down_tx);
                 wakeup.notify_one();
                 return Ok(());
             }
+            if let Some(trace) = relay {
+                trace.queued(enqueue_ms, trace.ms());
+            }
             wakeup.notify_one();
+            if dpi_response && rx_total >= 65_536 && let Some(proof) = proof.take() {
+                proof.confirm();
+            }
+            if let (Some(trace), Some(timing)) = (relay, media_timing)
+                && let Some(previous) = trace.received(received_ms)
+            {
+                emit_log(0, &format!(
+                    "media_timing id={} stage=read_gap service={} elapsed_ms={received_ms} prev_rx_ms={previous} prev_bytes={previous_bytes} {}",
+                    timing.id, timing.service, trace.summary(),
+                ));
+            }
+            if let Some(timing) = media_timing {
+                if first_bridge_read {
+                    timing.progress("first_relay_bytes", rx_total);
+                    first_bridge_read = false;
+                }
+                if !reached_16k && rx_total >= 16 * 1024 {
+                    timing.progress("relay_16k", rx_total);
+                    reached_16k = true;
+                }
+            }
         }
     };
 
@@ -2602,6 +3924,12 @@ impl TunEngineController {
         self.ctx.reload(next);
     }
 
+    /// Explicit user action only. A normal reload must retain live split-IP bindings.
+    pub fn clear_dns_cache(&self) {
+        self.ctx.tun_telemetry.direct_quic.reset();
+        self.ctx.dns_resolver.clear_cache();
+    }
+
     pub fn apply_custom_dpi_cascade(
         &self,
         preset: DpiProfilePreset,
@@ -2615,7 +3943,13 @@ impl TunEngineController {
     }
 
     pub fn sample_dpi_counters(&self) -> DpiCounterSample {
-        self.ctx.dpi_telemetry.sample_counters()
+        self.ctx.sample_dpi_counters()
+    }
+
+    /// Only the currently running TUN can permit DPI-only screening.
+    pub fn is_active_dpi_only(&self) -> bool {
+        self.ctx.is_dpi_only()
+            && self.session.lock().as_ref().is_some_and(|s| !s.router_task.is_finished())
     }
 
     pub fn configure_warp(
@@ -2649,6 +3983,10 @@ impl TunEngineController {
 
     pub fn notify_warp_control(&self, ev: AwgControlEvent) {
         self.ctx.notify_warp_control(ev);
+    }
+
+    pub fn reset_direct_udp(&self) {
+        self.ctx.reset_direct_udp();
     }
 
     pub fn snapshot_telemetry_json(&self) -> String {
@@ -2692,6 +4030,8 @@ impl TunEngineController {
             let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(2048);
 
             let ctx_clone = Arc::clone(&self.ctx);
+            let io_ctx = Arc::clone(&self.ctx);
+            let warp_writes = Arc::clone(&self.ctx.warp_write_watch);
             let mut io_shutdown = shutdown_rx.clone();
             let mtu_cap = self.ctx.router_cfg.read().mtu.max(2048) + 64;
 
@@ -2725,11 +4065,7 @@ impl TunEngineController {
                     }
 
                     tokio::select! {
-                        _ = io_shutdown.changed() => {
-                            if *io_shutdown.borrow() {
-                                break;
-                            }
-                        }
+                        () = wait_for_tun_shutdown(&mut io_shutdown) => break,
                         pkt_opt = tun_out_rx.recv(), if pending_tx.is_none() => {
                             let Some(pkt) = pkt_opt else { break; };
                             pending_tx = Some(pkt);
@@ -2757,6 +4093,7 @@ impl TunEngineController {
                                 });
                                 match write_rc {
                                     Ok(Ok(n)) => {
+                                        warp_writes.written(pkt, n == pkt.len());
                                         if !saw_first_tx && n > 0 {
                                             saw_first_tx = true;
                                             emit_log(0, &format!("vela-tun: first TX packet written ({n}B)"));
@@ -2764,6 +4101,7 @@ impl TunEngineController {
                                         pending_tx = tun_out_rx.try_recv().ok();
                                     }
                                     Ok(Err(e)) => {
+                                        warp_writes.written(pkt, false);
                                         if tun_should_log(&LAST_TUN_IO_ERR_MS, 5_000) {
                                             emit_log(2, &format!("vela-tun: tun0 write error: {e}"));
                                         }
@@ -2774,9 +4112,9 @@ impl TunEngineController {
                                 }
                             }
                         }
-                        guard_res = async_fd.readable() => {
-                            let Ok(mut guard) = guard_res else { break; };
-                            for _ in 0..32 {
+                        ready = dpi_input::read_batch(&tun_in_tx, async_fd.readable(), || io_ctx.is_dpi_only()) => {
+                            let Some((mut guard, count)) = ready else { break; };
+                            for _ in 0..count {
                                 let read_rc = guard.try_io(|inner| {
                                     use std::os::fd::AsRawFd;
                                     loop {
@@ -2798,7 +4136,7 @@ impl TunEngineController {
                                             saw_first_rx = true;
                                             emit_log(0, &format!("vela-tun: first RX packet read ({n}B)"));
                                         }
-                                        if tun_in_tx.send(rbuf[..n].to_vec()).await.is_err() {
+                                        if !send_tun_packet_until_shutdown(&tun_in_tx, rbuf[..n].to_vec(), &mut io_shutdown).await {
                                             return;
                                         }
                                     }
@@ -2847,12 +4185,690 @@ impl TunEngineController {
             });
             sess.runtime.shutdown_timeout(Duration::from_millis(250));
         }
+        self.ctx.tun_telemetry.direct_quic.reset();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("dns_window_test.rs");
+
+    #[test]
+    fn telegram_web_mode_is_explicit_and_keeps_dpi_policy_for_other_flows() {
+        let mode = TunWarpMode::from_code(3);
+        assert_eq!(mode.as_str(), "telegram_web");
+        assert_eq!(TunWarpMode::from_code(4), TunWarpMode::Disabled);
+        let ctx = TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() });
+        let udp_generation = ctx.direct_udp_gen.load(Ordering::Acquire);
+        ctx.configure_warp(mode, Some(handover_test_config()), vec![]);
+        assert!(ctx.is_dpi_only());
+        assert!(ctx.should_use_dead_video_cdn_fast_failover());
+        assert!(!ctx.router_cfg.read().dns_config.warp_split_enabled);
+        assert!(!ctx.is_telegram_warp_failover_active());
+        assert!(!ctx.abort_smoltcp_flows.load(Ordering::Acquire));
+        ctx.configure_warp(TunWarpMode::Disabled, None, vec![]);
+        assert!(ctx.warp_cfg.read().is_none());
+        assert_eq!(ctx.direct_udp_gen.load(Ordering::Acquire), udp_generation);
+    }
+
+    fn telegram_web_syn() -> [u8; 40] {
+        let mut pkt = [0; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[172, 16, 0, 2]);
+        pkt[16..20].copy_from_slice(&crate::TELEGRAM_WEB_FRONTEND_V4.octets());
+        pkt[20..22].copy_from_slice(&54000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x02;
+        pkt
+    }
+
+    #[test]
+    fn telegram_web_late_awg_readiness_never_teaches_a_shared_ip() {
+        // At first the tunnel is unavailable and the TCP attempt runs directly.
+        // When AWG comes up, even a subsequent failure must not make t.me a split IP.
+        for sni in ["telegram.org", "TeLeGrAm.OrG."] {
+            assert!(is_hybrid_auto_learn_excluded_host(sni));
+        }
+        assert!(!is_hybrid_auto_learn_excluded_host("telegram.org.example"));
+    }
+
+    #[test]
+    fn telegram_web_requires_dpi_and_exact_tcp_destination_and_keeps_existing_sockets() {
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        let mut flows = LocalTcpFlows::default();
+        let web = telegram_web_syn();
+        ctx.configure_warp(TunWarpMode::TelegramWeb, Some(handover_test_config()), vec![]);
+        assert!(!flows.telegram_web_target(&web, &ctx));
+        ctx.reload(TunRouterConfig { dpi_only: true, ..Default::default() });
+        assert!(flows.telegram_web_target(&web, &ctx));
+        let mut ack = web;
+        ack[33] = 0x10;
+        assert!(flows.telegram_web_target(&ack, &ctx));
+        for (index, byte) in [(9, 17), (19, 51), (6, 0x20), (7, 1)] {
+            let mut other = web;
+            other[index] = byte;
+            assert!(!flows.telegram_web_target(&other, &ctx));
+        }
+        for port in [53u16, 80, 853, 1443, 8443] {
+            let mut other = web;
+            other[22..24].copy_from_slice(&port.to_be_bytes());
+            assert!(!flows.telegram_web_target(&other, &ctx));
+        }
+        let key = parse_l3_tcp_initial_syn(&web).unwrap();
+        flows.tuples.insert(key);
+        assert!(!flows.telegram_web_target(&web, &ctx));
+        assert!(!flows.telegram_web_target(&ack, &ctx));
+        flows.tuples.remove(&key);
+        ctx.dns_resolver.bypass_domain_ips.insert_batch(&[crate::TELEGRAM_WEB_FRONTEND_V4]);
+        assert!(!flows.telegram_web_target(&web, &ctx));
+        for name in ["telegram.org", "t.me"] {
+            ctx.set_custom_bypass_domains(vec![name.into()]);
+            assert!(!flows.telegram_web_target(&web, &ctx));
+        }
+        ctx.set_custom_bypass_domains(vec!["example.org".into()]);
+        assert!(flows.telegram_web_target(&web, &ctx));
+        ctx.configure_warp(TunWarpMode::Disabled, None, vec![]);
+        assert!(!flows.telegram_web_target(&ack, &ctx));
+    }
+
+    #[tokio::test]
+    async fn telegram_web_routes_through_the_local_awg_queue() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = handover_test_config();
+            cfg.endpoints = vec![peer.local_addr().unwrap()];
+            let ctx = Arc::new(TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() }));
+            ctx.configure_warp(TunWarpMode::TelegramWeb, Some(cfg), vec![]);
+            let (input, inbound) = mpsc::channel(4);
+            let (outbound, _output) = mpsc::channel(4);
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let router = tokio::spawn(run_tun_packet_router(inbound, outbound, Arc::clone(&ctx), shutdown_rx));
+            peer.recv_from(&mut [0; 2048]).await.unwrap();
+            input.send(telegram_web_syn().to_vec()).await.unwrap();
+            while ctx.tun_telemetry.warp_routed_packets.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ctx.tun_telemetry.telegram_routed_flows.load(Ordering::Acquire), 0);
+            assert!(ctx.snapshot_json().contains("telegram_web"));
+            ctx.configure_warp(TunWarpMode::Disabled, None, vec![]);
+            while ctx.warp_handle.lock().is_some() {
+                tokio::task::yield_now().await;
+            }
+            shutdown.send(true).unwrap();
+            router.await.unwrap();
+        }).await.expect("Telegram web SYN should be queued only for the opted-in session");
+    }
+
+    #[test]
+    fn dpi_service_records_do_not_survive_full_tunnel_round_trip() {
+        let ctx = TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() });
+        let question = vela_dns::build_dns_query(17, "svc.example", vela_dns::DNS_QTYPE_A).unwrap();
+        let generation = || match ctx.dns_resolver.classify_full_tunnel_dns(&question) {
+            vela_dns::FullTunnelDnsDecision::ForwardViaWarp { cache_generation: Some(g), .. } => g,
+            _ => panic!("expected cache generation"),
+        };
+        let direct = generation();
+        ctx.configure_warp(TunWarpMode::FullTunnel, None, vec![]);
+        let full = generation();
+        assert_ne!(direct, full);
+        ctx.configure_warp(TunWarpMode::Disabled, None, vec![]);
+        assert_ne!(full, generation());
+        assert_ne!(direct, generation());
+    }
+
+    #[test]
+    fn dpi_only_requires_explicit_mode_on_start_and_live_reload() {
+        let direct = || TunRouterConfig { dpi_only: true, ..Default::default() };
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        assert!(!ctx.is_dpi_only());
+        ctx.reload(direct());
+        assert!(ctx.is_dpi_only());
+        let epoch = ctx.tun_telemetry.direct_quic.epoch();
+        ctx.reload(direct());
+        assert_eq!(ctx.tun_telemetry.direct_quic.epoch(), epoch);
+        // A hybrid session with registration pending shares Disabled.
+        ctx.reload(TunRouterConfig::default());
+        assert!(!ctx.is_dpi_only());
+        assert_ne!(ctx.tun_telemetry.direct_quic.epoch(), epoch);
+        let ctx = TunSharedContext::new(direct());
+        assert!(ctx.is_dpi_only());
+        for mode in [TunWarpMode::SelectiveSplit, TunWarpMode::FullTunnel] {
+            ctx.warp_mode.store(mode as u8, Ordering::Release);
+            assert!(!ctx.is_dpi_only());
+        }
+    }
+
+    #[test]
+    fn tun_autopilot_discards_proof_from_previous_link_profile_and_mode() {
+        let ctx = TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() });
+        let config = Arc::clone(&ctx.dpi_cfg.read());
+        let epoch = ctx.tun_telemetry.direct_quic.epoch();
+        let proof = || FlowProof { ctx: &ctx, epoch, config: &config };
+        proof().confirm();
+        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((epoch, 1)));
+        let old_link = ctx.sample_dpi_counters().dpi_link_generation.unwrap();
+        ctx.reset_direct_udp();
+        assert_ne!(ctx.sample_dpi_counters().dpi_link_generation, Some(old_link));
+        proof().confirm();
+        let next = ctx.tun_telemetry.direct_quic.epoch();
+        assert_ne!(next, epoch);
+        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((next, 0)));
+        *ctx.dpi_cfg.write() = Arc::new(DpiRuntimeConfig::new(config.preset, true));
+        FlowProof { ctx: &ctx, epoch: next, config: &config }.confirm();
+        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((next, 0)));
+        for mode in [TunWarpMode::SelectiveSplit, TunWarpMode::FullTunnel] {
+            ctx.warp_mode.store(mode as u8, Ordering::Release);
+            assert_eq!(ctx.sample_dpi_counters().verified_flows, None);
+            assert_eq!(ctx.sample_dpi_counters().dpi_link_generation, None);
+        }
+        // The hybrid tunnel can still be registering when its mode is disabled.
+        ctx.warp_mode.store(TunWarpMode::Disabled as u8, Ordering::Release);
+        ctx.reload(TunRouterConfig::default());
+        assert_eq!(ctx.sample_dpi_counters().verified_flows, None);
+    }
+
+    #[tokio::test]
+    async fn tun_autopilot_excludes_other_relays_but_keeps_all_ui_bytes() {
+        let ctx = TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() });
+        let config = Arc::clone(&ctx.dpi_cfg.read());
+        let epoch = ctx.tun_telemetry.direct_quic.epoch();
+        let telemetry = &ctx.dpi_telemetry;
+        let wake = Arc::new(Notify::new());
+        let abort = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Proxy, plain passthrough, and a connection with a DPI first response.
+        for (is_dpi, first_len, expected) in [(false, 0, 0), (true, 0, 0), (true, 1, 65_536)] {
+            let mut socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (tx, mut requests) = mpsc::channel(1);
+            let (responses, mut rx) = mpsc::channel(2);
+            let relay = bridge_channels_and_tcp(
+                &mut requests, responses, &mut socket, telemetry, &wake, first_len,
+                TlsRecordFraming::new(), None, is_dpi,
+                Some(FlowProof { ctx: &ctx, epoch, config: &config }), &abort, None,
+            );
+            let endpoints = async move {
+                drop(tx);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                let writer = async {
+                    peer.write_all(&vec![1; 65_536]).await.unwrap();
+                    peer.shutdown().await.unwrap();
+                };
+                let reader = async {
+                    let mut received = 0;
+                    while let Some(data) = rx.recv().await {
+                        received += data.len();
+                    }
+                    assert_eq!(received, 65_536);
+                };
+                tokio::join!(writer, reader);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(relay, endpoints)
+            }).await.unwrap();
+            result.unwrap();
+            assert_eq!(telemetry.sample_counters().rx_bytes, expected);
+            assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((epoch, u64::from(expected > 0))));
+        }
+        assert_eq!(telemetry.rx_bytes.load(Ordering::Relaxed), 3 * 65_536);
+    }
+
+    fn test_bridge(dst: &str) -> ActiveFlowBridge {
+        let dst = dst.parse::<SocketAddr>().unwrap();
+        ActiveFlowBridge::new(crate::ParsedTcpSyn {
+            src_ip: [10, 10, 10, 1].into(),
+            src_port: 50123,
+            dst_ip: dst.ip(),
+            dst_port: dst.port(),
+        })
+    }
+
+    fn exercise_full_tcp_buffer(reset: bool, partial: bool) {
+        let now = SmolInstant::from_millis(0);
+        let ip = Ipv4Address::new(10, 0, 0, 1);
+        let mut phy = QueuePhyDevice::new(1500);
+        let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut phy, now);
+        iface.update_ip_addrs(|ips| ips.push(IpCidr::new(ip.into(), 24)).unwrap());
+        let mut sockets = SocketSet::new(Vec::new());
+        let buf = || SmolSocketBuffer::new(vec![0u8; 128]);
+        let mut server = SmolTcpSocket::new(buf(), buf());
+        server.listen((ip, 443)).unwrap();
+        let handle = sockets.add(server);
+        let mut client = SmolTcpSocket::new(buf(), buf());
+        client.connect(iface.context(), (ip, 443), 50001).unwrap();
+        sockets.add(client);
+        for _ in 0..4 {
+            phy.rx_queue.append(&mut phy.tx_queue);
+            let _ = iface.poll(now, &mut phy, &mut sockets);
+        }
+        let sock = sockets.get_mut::<SmolTcpSocket>(handle);
+        assert_eq!(sock.state(), SmolTcpState::Established);
+        assert_eq!(sock.send_slice(&[1; 128]).unwrap(), 128);
+        assert!(!sock.can_send());
+        let mut flow = test_bridge("10.0.0.1:443");
+        let (lifetime, _ended) = oneshot::channel();
+        flow.upstream_lifetime = Some(lifetime);
+        let (tx, rx) = mpsc::channel(1);
+        flow.down_rx = rx;
+        if partial {
+            flow.pending_down_chunk = Some((vec![2; 32], 16));
+        } else {
+            tx.try_send(vec![3; 16]).unwrap();
+        }
+        flow.abort_on_eof.store(reset, Ordering::Release);
+        drop(tx);
+        let mut flows = LocalTcpFlows::default();
+        flows.insert(handle, flow);
+        let aborted = service_active_tcp_flows(
+            &mut sockets, &mut flows, &Arc::new(TunSharedContext::new(TunRouterConfig::default())),
+            &Arc::new(Notify::new()), &Arc::new(Semaphore::new(1)),
+        );
+        if reset {
+            assert_eq!(aborted, vec![handle]);
+            phy.tx_queue.clear();
+            let _ = iface.poll(now, &mut phy, &mut sockets);
+            assert!(phy.tx_queue.iter().any(|p| p.len() >= 40 && p[33] & 4 != 0));
+        } else {
+            assert!(aborted.is_empty());
+            assert_eq!(sockets.get::<SmolTcpSocket>(handle).state(), SmolTcpState::Established);
+            assert_eq!(flows.bridges[&handle].pending_down_chunk.is_some(), partial);
+            assert_eq!(flows.bridges[&handle].down_rx.is_empty(), partial);
+        }
+    }
+
+    #[test]
+    fn full_tcp_buffer_reset_bypasses_partial_chunk() {
+        exercise_full_tcp_buffer(true, true);
+    }
+
+    #[test]
+    fn full_tcp_buffer_reset_bypasses_queue() {
+        exercise_full_tcp_buffer(true, false);
+    }
+
+    #[test]
+    fn full_tcp_buffer_fin_preserves_pending_data() {
+        exercise_full_tcp_buffer(false, true);
+        exercise_full_tcp_buffer(false, false);
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_collects_fragmented_header_and_preserves_coalesced_bytes() {
+        let record = vela_proto::build_fake_tls_client_hello("example.org", 1800, 17);
+        for split in 1..=5 {
+            let (tx, mut rx) = mpsc::channel(4);
+            tx.send(record[..split].to_vec()).await.unwrap();
+            tx.send(record[split..37].to_vec()).await.unwrap();
+            let mut last = record[37..].to_vec();
+            last.extend_from_slice(b"tail");
+            tx.send(last).await.unwrap();
+            tx.send(b"next".to_vec()).await.unwrap();
+            let first = read_initial_burst(&mut rx, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(vela_proto::extract_sni_hostname(&first), Some("example.org"));
+            assert_eq!(&first[..record.len()], record);
+            assert_eq!(&first[record.len()..], b"tail");
+            assert_eq!(rx.try_recv().unwrap(), b"next");
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_late_tail_and_half_close_reach_server_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig::default()));
+        let wakeup = Arc::new(Notify::new());
+        let abort = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(4);
+        let (reply_tx, mut replies) = mpsc::channel(4);
+        let hello = vela_proto::build_fake_tls_client_hello("example.org", 384, 19);
+        tx.send(hello[..2].to_vec()).await.unwrap();
+        tx.send(hello[2..31].to_vec()).await.unwrap();
+        let relay = run_upstream_flow_task(
+            listener.local_addr().unwrap(), 50123, rx, reply_tx, &ctx, &wakeup, &abort, None,
+        );
+        let endpoints = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut first = [0; 31];
+            peer.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, hello[..31]);
+            // Deliberately hold the remainder until the relay has already
+            // forwarded the prefix. The peer cannot reply until it sees FIN.
+            tx.send(hello[31..].to_vec()).await.unwrap();
+            drop(tx);
+            let mut tail = Vec::new();
+            peer.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, hello[31..]);
+            peer.write_all(b"response").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            while let Some(bytes) = replies.recv().await {
+                received.extend_from_slice(&bytes);
+            }
+            assert_eq!(received, b"response");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(relay, endpoints)
+        }).await.expect("late client bytes and the reply must cross the relay");
+        result.unwrap();
+        assert!(!abort.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_does_not_wait_on_non_tls_or_oversized_record() {
+        for bytes in [&b"GET /"[..], b"\x16\x04", b"\x16\x03\x03\xff\xff"] {
+            let (tx, mut rx) = mpsc::channel(2);
+            tx.send(bytes.to_vec()).await.unwrap();
+            tx.send(b"next".to_vec()).await.unwrap();
+            assert_eq!(read_initial_burst(&mut rx, Duration::from_secs(1)).await.unwrap(), bytes);
+            assert_eq!(rx.try_recv().unwrap(), b"next");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_relays_empty_datagrams_without_closing_the_flow() {
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig::default()));
+        let nat = Arc::new(Mutex::new(HashMap::new()));
+        let (output, mut replies) = mpsc::channel(2);
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        relay_non_warp_udp(
+            client, 55555, target.ip(), target.port(), Vec::new(), None, &nat, &ctx, &output,
+        );
+        let mut buf = [0; 16];
+        let wait = Duration::from_secs(2);
+        let (len, peer) = tokio::time::timeout(wait, server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(len, 0);
+
+        for expected in [b"".as_slice(), b"second"] {
+            server.send_to(expected, peer).await.unwrap();
+            let packet = tokio::time::timeout(wait, replies.recv()).await.unwrap().unwrap();
+            let udp = parse_l3_udp(&packet).unwrap();
+            assert_eq!((udp.src_ip, udp.src_port), (target.ip(), target.port()));
+            assert_eq!((udp.dst_ip, udp.dst_port), (client, 55555));
+            assert_eq!(udp.payload, expected);
+        }
+        assert_eq!(close_udp_relays(&nat).await, 1);
+    }
+
+    #[tokio::test]
+    async fn tun_router_shuts_down_when_control_or_output_closes() {
+        for close_control in [true, false] {
+            let ctx = Arc::new(TunSharedContext::new(TunRouterConfig::default()));
+            let (_input, inbound) = mpsc::channel(2);
+            let (outbound, mut output) = mpsc::channel(2);
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let runtime = run_tun_packet_router(inbound, outbound, Arc::clone(&ctx), shutdown_rx);
+            if close_control {
+                drop(shutdown);
+            } else {
+                output.close();
+            }
+            tokio::time::timeout(Duration::from_secs(2), runtime).await.unwrap();
+            assert!(!ctx.tun_telemetry.running.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_writer_releases_backpressure_when_control_closes() {
+        let (output, mut unread) = mpsc::channel(1);
+        output.send(vec![1]).await.unwrap();
+        let (control, mut shutdown) = watch::channel(false);
+        let mut pending = Box::pin(send_tun_packet_until_shutdown(&output, vec![2], &mut shutdown));
+
+        assert!(tokio::time::timeout(Duration::from_millis(5), pending.as_mut()).await.is_err());
+        drop(control);
+        assert!(!tokio::time::timeout(Duration::from_secs(2), pending).await.unwrap());
+        assert_eq!(unread.try_recv().unwrap(), vec![1]);
+        assert!(matches!(unread.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn udp_handover_closes_socket_and_reopens_same_flow_with_new_policy() {
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+            drop_quic_on_443: false,
+            ..TunRouterConfig::default()
+        }));
+        let set_strategy = |args| {
+            let parsed = vela_dpi::parse_byedpi_strategy(args).unwrap();
+            let groups = vela_dpi::build_genomes_from_dsl(&parsed, &vela_dpi::DpiUserOverrides::default());
+            ctx.apply_custom_dpi_cascade(DpiProfilePreset::AutoBalanced, groups).unwrap();
+        };
+        let nat = Arc::new(Mutex::new(HashMap::new()));
+        let (out, _replies) = mpsc::channel(4);
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let mut initial = vec![0x42; 1200];
+        initial[0] = 0xc0;
+        initial[1..5].copy_from_slice(&vela_proto::QUIC_V1_VERSION.to_be_bytes());
+        initial[5] = 8;
+        let send = || {
+            let policy = udp_decoy_policy(&ctx.dpi_cfg.read().groups, 443, false, false);
+            relay_non_warp_udp(
+                Ipv4Addr::new(192, 0, 2, 1).into(), 55555, target.ip(), target.port(),
+                initial.clone(), policy, &nat, &ctx, &out,
+            );
+        };
+        let mut buf = [0; 1500];
+        let mut generation = ctx.direct_udp_gen.load(Ordering::Acquire);
+        set_strategy("-a1");
+        send();
+        let (first_len, old_peer) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(first_len, 192);
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(&buf[..n], initial);
+
+        set_strategy("-a3 --quic-rand");
+        ctx.notify_warp_control(AwgControlEvent::Handover { network_key: "cell_test".into() });
+        sync_udp_relays(&ctx, &nat, &mut generation).await;
+        assert!(nat.lock().is_empty());
+        let _reuse = std::net::UdpSocket::bind(old_peer).expect("old relay socket was closed");
+
+        send();
+        let mut cids = HashSet::new();
+        for _ in 0..3 {
+            let (n, peer) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await.unwrap().unwrap();
+            assert_ne!(peer, old_peer);
+            assert_eq!(n, 192);
+            cids.insert(buf[6..14].to_vec());
+        }
+        assert_eq!(cids.len(), 3);
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(&buf[..n], initial);
+        assert_eq!(close_udp_relays(&nat).await, 1);
+    }
+
+    #[test]
+    fn udp_count_and_cid_randomization_can_be_enabled_independently() {
+        for (args, copies, randomize_cid) in [("-a3", 3, false), ("--quic-rand", 1, true)] {
+            let parsed = vela_dpi::parse_byedpi_strategy(args).unwrap();
+            let groups = vela_dpi::build_genomes_from_dsl(&parsed, &vela_dpi::DpiUserOverrides::default());
+            let policy = udp_decoy_policy(&groups, 443, false, false).unwrap();
+            assert_eq!(policy.copies, copies);
+            assert_eq!(policy.randomize_cid, randomize_cid);
+            assert!(policy.custom);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_sends_configured_quic_decoys_and_relays_original_once() {
+        let args = vela_dpi::parse_byedpi_strategy("-s1 -a3 --quic-rand").unwrap();
+        let groups = vela_dpi::build_genomes_from_dsl(&args, &vela_dpi::DpiUserOverrides::default());
+        assert!(udp_decoy_policy(&groups, 53, false, false).is_none());
+        assert!(udp_decoy_policy(&groups, 443, true, false).is_none());
+        assert!(udp_decoy_policy(&groups, 443, false, true).is_none());
+        let policy = udp_decoy_policy(&groups, 443, false, false).unwrap();
+        assert_eq!(policy.copies, 3);
+        assert!(policy.randomize_cid);
+        assert!(!policy.matches_initial(b"other UDP payload"));
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = server.local_addr().unwrap();
+        let nat = Arc::new(Mutex::new(HashMap::new()));
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig::default()));
+        let (out, _replies) = mpsc::channel(4);
+        let src = Ipv4Addr::new(192, 0, 2, 1).into();
+        let mut initial = vec![0x42; 1200];
+        initial[0] = 0xc0;
+        initial[1..5].copy_from_slice(&vela_proto::QUIC_V1_VERSION.to_be_bytes());
+        initial[5] = 8;
+        initial[0] = 0xe0;
+        assert!(!policy.matches_initial(&initial));
+        initial[0] = 0xc0;
+        let send = || relay_non_warp_udp(
+            src, 55555, target.ip(), target.port(), initial.clone(), Some(policy), &nat, &ctx, &out,
+        );
+        send();
+        let mut buf = [0; 1500];
+        let mut cids = HashSet::new();
+        for _ in 0..3 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await.unwrap().unwrap();
+            assert_eq!(n, 192);
+            assert_eq!(&buf[1..5], &vela_proto::QUIC_V2_VERSION.to_be_bytes());
+            cids.insert(buf[6..14].to_vec());
+        }
+        assert_eq!(cids.len(), 3);
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(&buf[..n], initial);
+        send();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(&buf[..n], initial);
+    }
+
+    #[tokio::test]
+    async fn removing_tcp_flow_cancels_pending_upstream_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+            mirrly_socks5_port: listener.local_addr().unwrap().port(),
+            ..TunRouterConfig::default()
+        }));
+        let mut flow = test_bridge("149.154.167.51:443");
+        let wakeup = Arc::new(Notify::new());
+        flow.spawn_upstream(&ctx, &wakeup, &Arc::new(Semaphore::new(1)));
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut greeting = [0; 3];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut greeting))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+
+        flow.up_tx = None;
+        // A client FIN is not a full teardown. The upstream may still send data.
+        assert!(tokio::time::timeout(Duration::from_millis(40), peer.read_u8()).await.is_err());
+        assert_eq!(ctx.tun_telemetry.active_tcp_flows.load(Ordering::Relaxed), 1);
+        drop(flow);
+
+        let mut byte = [0; 1];
+        let received = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+            .await
+            .expect("closing the client flow must release a stalled upstream before its timeout")
+            .unwrap();
+        assert_eq!(received, 0);
+        tokio::time::timeout(Duration::from_secs(1), wakeup.notified()).await.unwrap();
+        assert_eq!(ctx.tun_telemetry.active_tcp_flows.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn orderly_tcp_flow_finish_drains_queued_client_data() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+                mirrly_socks5_port: listener.local_addr().unwrap().port(),
+                ..TunRouterConfig::default()
+            }));
+            let mut flow = test_bridge("149.154.167.51:443");
+            flow.spawn_upstream(&ctx, &Arc::new(Notify::new()), &Arc::new(Semaphore::new(1)));
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            peer.read_exact(&mut greeting).await.unwrap();
+            peer.write_all(&[5, 0]).await.unwrap();
+            let mut connect = [0; 10];
+            peer.read_exact(&mut connect).await.unwrap();
+            peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(flow.down_rx.recv().await.is_none());
+
+            flow.up_tx.as_ref().unwrap().try_send(b"final".to_vec()).unwrap();
+            flow.upstream_eof = true;
+            flow.finish_upstream();
+            drop(flow);
+
+            let mut received = [0; 5];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"final");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn virtual_tcp_dns_accepts_split_and_pipelined_frames_in_offline_full_awg() {
+        assert!(is_virtual_tcp_dns(SocketAddr::new(vela_dns::VIRTUAL_TUN_DNS_V4.into(), 53)));
+        assert!(is_virtual_tcp_dns(SocketAddr::new(vela_dns::VIRTUAL_TUN_DNS_V6.into(), 53)));
+        assert!(!is_virtual_tcp_dns("1.1.1.1:53".parse().unwrap()));
+        assert!(!is_virtual_tcp_dns(SocketAddr::new(vela_dns::VIRTUAL_TUN_DNS_V6.into(), 853)));
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        ctx.warp_mode.store(TunWarpMode::FullTunnel as u8, Ordering::Release);
+        let mut bytes = Vec::new();
+        for (id, host) in [(31, "example.test"), (32, "resolver.arpa")] {
+            let query = vela_dns::build_dns_query(id, host, vela_dns::DNS_QTYPE_A).unwrap();
+            bytes.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(&query);
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        tx.send(bytes[..1].to_vec()).await.unwrap();
+        tx.send(bytes[1..7].to_vec()).await.unwrap();
+        tx.send(bytes[7..].to_vec()).await.unwrap();
+        drop(tx);
+        serve_virtual_tcp_dns(rx, reply_tx, &ctx, &Notify::new(), &Semaphore::new(1)).await;
+        for (id, rcode) in [(31, 2), (32, 3)] {
+            let response = reply_rx.recv().await.unwrap();
+            assert_eq!(u16::from_be_bytes([response[0], response[1]]) as usize, response.len() - 2);
+            assert_eq!(u16::from_be_bytes([response[2], response[3]]), id);
+            assert_eq!(response[5] & 15, rcode);
+            assert_eq!(&response[6..8], &[0, 1]);
+        }
+        assert!(reply_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_full_awg_returns_servfail_to_udp_virtual_dns() {
+        let ctx = Arc::new(TunSharedContext::new(TunRouterConfig::default()));
+        ctx.warp_mode.store(TunWarpMode::FullTunnel as u8, Ordering::Release);
+        let (input, inbound) = mpsc::channel(2);
+        let (outbound, mut output) = mpsc::channel(2);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let runtime = tokio::spawn(run_tun_packet_router(inbound, outbound, ctx, shutdown_rx));
+        let query = vela_dns::build_dns_query(7, "standard.test", vela_dns::DNS_QTYPE_A).unwrap();
+        let client = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2));
+        let server = IpAddr::V4(vela_dns::VIRTUAL_TUN_DNS_V4);
+        input.send(build_l3_udp_packet(client, 19000, server, 53, &query).unwrap()).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_millis(500), output.recv()).await.unwrap().unwrap();
+        let udp = parse_l3_udp(&response).unwrap();
+        assert_eq!((udp.src_ip, udp.dst_ip, udp.src_port, udp.dst_port), (server, client, 53, 19000));
+        assert_eq!(&udp.payload[..2], &query[..2]);
+        assert_eq!(udp.payload[3] & 15, 2);
+        assert_eq!(&udp.payload[4..6], &[0, 1]);
+        shutdown.send(true).unwrap();
+        runtime.await.unwrap();
+    }
 
     #[test]
     fn warp_voip_udp_ip_cache_caps_and_clears_on_configure_and_handover() {
@@ -2885,6 +4901,121 @@ mod tests {
         assert!(!ctx.is_warp_voip_udp_ip(peer_ip));
     }
 
+    pub(super) fn handover_test_config() -> AwgTunnelConfig {
+        AwgTunnelConfig {
+            endpoints: vec!["127.0.0.1:49999".parse().unwrap()],
+            local_private_key: [1u8; 32],
+            peer_public_key: [2u8; 32],
+            preshared_key: [0u8; 32],
+            warp_reserved: [10, 20, 30],
+            address_v4: Ipv4Addr::new(172, 16, 0, 2),
+            address_v6: None,
+            network_key: "cell_1".into(),
+            is_cloudflare_anycast: true,
+            allow_endpoint_fallback: false,
+            multiple_profile_endpoints: false,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            jc: 3,
+            jmin: 40,
+            jmax: 90,
+            h1: 1,
+            h1_max: 1,
+            h2: 2,
+            h2_max: 2,
+            h3: 3,
+            h3_max: 3,
+            h4: 4,
+            h4_max: 4,
+            dns_v4: None,
+            screen_on: true,
+            i1_preset: vela_awg::AwgI1Preset::Auto,
+            custom_i_packets: Vec::new(),
+            disable_i1_decoy: false,
+            disable_junk: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn awg_sample_json_reflects_live_handle_only() {
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        let no_handle = ctx.snapshot_json();
+        assert!(no_handle.contains(r#""awgSampleNetwork":"""#));
+        let mut cfg = handover_test_config();
+        cfg.network_key = "wifi_19".into();
+        ctx.configure_warp(TunWarpMode::SelectiveSplit, Some(cfg), vec![]);
+        let (tx, _rx) = mpsc::channel(8);
+        ctx.start_configured_warp_tunnel(tx, Arc::new(Notify::new()));
+        let live = ctx.snapshot_json();
+        assert!(live.contains(r#""awgSampleNetwork":"wifi_19""#));
+        for json in [&no_handle, &live] {
+            assert!(json.contains(r#""awgTcpDataAgeMs":-1"#));
+            assert!(json.contains(r#""awgIssueAgeMs":-1"#));
+            assert!(json.contains(r#""awgIssue":"""#));
+            assert!(json.contains(r#""awgIssueCount":0"#));
+            assert!(json.contains(r#""awgTcpDataPackets":0"#));
+        }
+        ctx.stop_warp_tunnel();
+        assert!(ctx.snapshot_json().contains(r#""awgSampleNetwork":"""#));
+    }
+
+    #[test]
+    fn manual_dns_clear_forgets_degradation_and_routes_but_preserves_user_rules() {
+        let tun = TunEngineController::new();
+        let mut cfg = TunRouterConfig::default();
+        cfg.dns_config.custom_bypass_domains = vec!["local.example".into()];
+        tun.reload_config(cfg.clone());
+        let resolver = &tun.ctx.dns_resolver;
+        let ip = Ipv4Addr::new(192, 0, 2, 20);
+        resolver.mark_media_ip_degraded(ip);
+        resolver.mark_ru_gfe_range_degraded();
+        resolver.bypass_domain_ips.insert_batch(&[ip]);
+        tun.reload_config(cfg);
+        assert!(resolver.is_media_ip_degraded(ip));
+        assert!(resolver.bypass_domain_ips.contains(ip));
+        tun.clear_dns_cache();
+        assert!(!resolver.is_media_ip_degraded(ip));
+        assert!(!resolver.is_ru_gfe_range_degraded());
+        assert!(!resolver.bypass_domain_ips.contains(ip));
+        assert!(resolver.is_custom_bypass_domain("local.example"));
+    }
+
+    #[tokio::test]
+    async fn handover_before_awg_publication_survives_reapplying_current_settings() {
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        let mut cfg = handover_test_config();
+        ctx.configure_warp(TunWarpMode::SelectiveSplit, Some(cfg.clone()), vec![]);
+        let generation = ctx.warp_gen.load(Ordering::Acquire);
+        assert!(ctx.warp_handle.lock().is_none());
+
+        cfg.network_key = "wifi_2".into();
+        cfg.screen_on = false;
+        ctx.notify_warp_control(AwgControlEvent::Handover {
+            network_key: cfg.network_key.clone(),
+        });
+        ctx.notify_warp_control(AwgControlEvent::ScreenState { screen_on: false });
+        {
+            let saved = ctx.warp_cfg.read();
+            let saved = saved.as_ref().unwrap();
+            assert_eq!(saved.network_key, cfg.network_key);
+            assert!(!saved.screen_on);
+        }
+
+        let (tx, _rx) = mpsc::channel(8);
+        ctx.start_configured_warp_tunnel(tx, Arc::new(Notify::new()));
+        assert!(ctx.warp_handle.lock().is_some());
+        let udp_generation = ctx.direct_udp_gen.load(Ordering::Acquire);
+        let peer = IpAddr::V4(Ipv4Addr::new(95, 161, 76, 100));
+        ctx.record_warp_voip_udp_ip(peer);
+        ctx.configure_warp(TunWarpMode::SelectiveSplit, Some(cfg), vec![]);
+        assert_eq!(ctx.warp_gen.load(Ordering::Acquire), generation);
+        assert_eq!(ctx.direct_udp_gen.load(Ordering::Acquire), udp_generation);
+        assert!(ctx.is_warp_voip_udp_ip(peer));
+        ctx.stop_warp_tunnel();
+    }
+
     #[test]
     fn configure_warp_reuses_live_awg_and_voip_peers_across_hybrid_and_full_tunnel() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2893,31 +5024,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let ctx = TunSharedContext::new(TunRouterConfig::default());
-            let base_cfg = AwgTunnelConfig {
-                endpoints: vec!["127.0.0.1:49999".parse().unwrap()],
-                local_private_key: [1u8; 32],
-                peer_public_key: [2u8; 32],
-                preshared_key: [0u8; 32],
-                warp_reserved: [10, 20, 30],
-                address_v4: Ipv4Addr::new(172, 16, 0, 2),
-                address_v6: None,
-                network_key: "cell_1".into(),
-                is_cloudflare_anycast: true,
-                s1: 0,
-                s2: 0,
-                jc: 3,
-                jmin: 40,
-                jmax: 90,
-                h1: 1,
-                h2: 2,
-                h3: 3,
-                h4: 4,
-                screen_on: true,
-                i1_preset: vela_awg::AwgI1Preset::Auto,
-                custom_i_packets: Vec::new(),
-                disable_i1_decoy: false,
-                disable_junk: false,
-            };
+            let base_cfg = handover_test_config();
             let mut same_params_cfg = base_cfg.clone();
             same_params_cfg.network_key = "cell_2".into();
             same_params_cfg.screen_on = false;
@@ -3002,5 +5109,270 @@ mod tests {
         assert!(!ctx.dns_resolver.is_custom_warp_split_domain("4pda.to"));
         assert!(ctx.dns_resolver.is_custom_warp_split_domain("rutracker.org"));
         assert!(!ctx.dns_resolver.warp_split_ips.contains(warp_ip));
+    }
+
+    #[test]
+    fn full_warp_custom_private_dns_nat_rewrites_and_allows_server_dns() {
+        let cnt = AtomicU64::new(0);
+        let private_dns = Ipv4Addr::new(10, 8, 0, 1);
+        let mut dns_pkt = build_l3_udp_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1)),
+            54321,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)),
+            53,
+            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03dns\x00\x00\x01\x00\x01",
+        )
+        .unwrap();
+        assert!(l3_nat::rewrite_ipv4_dst(&mut dns_pkt, private_dns));
+        assert!(l3_nat::is_disallowed_warp_dst(&dns_pkt));
+        assert!(!l3_nat::is_disallowed_warp_dst_allowing_dns(
+            &dns_pkt,
+            Some(private_dns)
+        ));
+        assert!(l3_nat::translate_outbound_for_warp_allowing_dns(
+            &mut dns_pkt,
+            Ipv4Addr::new(172, 16, 0, 2),
+            None,
+            Some(private_dns),
+            &cnt,
+        ));
+        assert_eq!(&dns_pkt[12..16], &[172, 16, 0, 2]);
+        assert_eq!(&dns_pkt[16..20], &private_dns.octets());
+
+        // Other private IP or non-53 port to the DNS server remain blocked
+        let other_dns = build_l3_udp_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1)),
+            54322,
+            IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)),
+            53,
+            b"q",
+        )
+        .unwrap();
+        assert!(l3_nat::is_disallowed_warp_dst_allowing_dns(
+            &other_dns,
+            Some(private_dns)
+        ));
+        let non_dns_port = build_l3_udp_packet(
+            IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1)),
+            54323,
+            IpAddr::V4(private_dns),
+            443,
+            b"q",
+        )
+        .unwrap();
+        assert!(l3_nat::is_disallowed_warp_dst_allowing_dns(
+            &non_dns_port,
+            Some(private_dns)
+        ));
+    }
+
+    #[test]
+    fn tun_router_redirects_stale_cached_youtube_ip_to_verified_youtube_proxy() {
+        let proxy = Ipv4Addr::new(188, 130, 251, 99);
+        let stale_google = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 217, 117, 4)), 443);
+        assert_eq!(
+            resolve_youtube_proxy_redirect(
+                stale_google,
+                Some("youtubei.googleapis.com"),
+                Some(proxy)
+            ),
+            Some(SocketAddr::new(IpAddr::V4(proxy), 443))
+        );
+        // Same IP, non-YouTube SNI, non-443, non-Google IP, or missing proxy do not redirect
+        assert_eq!(
+            resolve_youtube_proxy_redirect(
+                SocketAddr::new(IpAddr::V4(proxy), 443),
+                Some("youtubei.googleapis.com"),
+                Some(proxy)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_youtube_proxy_redirect(stale_google, Some("example.com"), Some(proxy)),
+            None
+        );
+        assert_eq!(
+            resolve_youtube_proxy_redirect(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 217, 117, 4)), 80),
+                Some("youtubei.googleapis.com"),
+                Some(proxy)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_youtube_proxy_redirect(
+                stale_google,
+                Some("youtubei.googleapis.com"),
+                None
+            ),
+            None
+        );
+    }
+
+    pub(super) fn attach_test_awg(ctx: &TunSharedContext) {
+        let (in_tx, _in_rx) = mpsc::channel::<Vec<u8>>(8);
+        let dummy_cfg = AwgTunnelConfig {
+            endpoints: vec!["127.0.0.1:49997".parse().unwrap()],
+            local_private_key: [1u8; 32],
+            peer_public_key: [2u8; 32],
+            preshared_key: [0u8; 32],
+            warp_reserved: [0u8; 3],
+            address_v4: Ipv4Addr::new(172, 16, 0, 2),
+            address_v6: None,
+            network_key: "test_tg".into(),
+            is_cloudflare_anycast: true,
+            allow_endpoint_fallback: false,
+            multiple_profile_endpoints: false,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            jc: 3,
+            jmin: 40,
+            jmax: 90,
+            h1: 1,
+            h1_max: 1,
+            h2: 2,
+            h2_max: 2,
+            h3: 3,
+            h3_max: 3,
+            h4: 4,
+            h4_max: 4,
+            dns_v4: None,
+            screen_on: true,
+            i1_preset: vela_awg::AwgI1Preset::Auto,
+            custom_i_packets: Vec::new(),
+            disable_i1_decoy: false,
+            disable_junk: false,
+        };
+        let awg_handle = spawn_awg_tunnel_on_current_runtime(
+            dummy_cfg,
+            Arc::clone(&ctx.warp_degrad_cache),
+            in_tx,
+            Arc::new(Notify::new()),
+        );
+        awg_handle.telemetry.connected.store(true, Ordering::Release);
+        *ctx.warp_handle.lock() = Some(awg_handle);
+    }
+
+    #[test]
+    fn telegram_socks5_failover_latches_only_in_selective_split_when_awg_connected() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ctx = TunSharedContext::new(TunRouterConfig::default());
+            attach_test_awg(&ctx);
+
+            // Disabled mode must never latch
+            assert!(!ctx.record_telegram_socks5_failure());
+            assert!(!ctx.record_telegram_socks5_failure());
+            assert!(!ctx.is_telegram_warp_failover_active());
+
+            // Reset and switch to SelectiveSplit with connected AWG
+            ctx.record_telegram_socks5_ok();
+            ctx.warp_mode
+                .store(TunWarpMode::SelectiveSplit as u8, Ordering::Release);
+            assert!(!ctx.record_telegram_socks5_failure());
+            assert!(!ctx.is_telegram_warp_failover_active());
+            assert!(ctx.record_telegram_socks5_failure());
+            assert!(ctx.is_telegram_warp_failover_active());
+            // Already latched -> returns false on subsequent failures
+            assert!(!ctx.record_telegram_socks5_failure());
+
+            // Success resets failover
+            ctx.record_telegram_socks5_ok();
+            assert!(!ctx.is_telegram_warp_failover_active());
+
+            // Re-latch and verify reload resets failover
+            assert!(!ctx.record_telegram_socks5_failure());
+            assert!(ctx.record_telegram_socks5_failure());
+            assert!(ctx.is_telegram_warp_failover_active());
+            ctx.reload(TunRouterConfig::default());
+            assert!(!ctx.is_telegram_warp_failover_active());
+
+            ctx.stop_warp_tunnel();
+        });
+    }
+
+    #[test]
+    fn proven_google_gfe_rejects_ru_throttled_ips_and_builtin_warp_split_sni_excludes_ru_and_tg() {
+        let ctx = TunSharedContext::new(TunRouterConfig::default());
+        let ru_117 = Ipv4Addr::new(172, 217, 117, 4);
+        let ru_152 = Ipv4Addr::new(142, 251, 152, 4);
+        let clean_eu = Ipv4Addr::new(173, 194, 73, 91);
+
+        ctx.record_proven_google_gfe_v4(ru_117);
+        ctx.record_proven_google_gfe_v4(ru_152);
+        assert!(ctx.snapshot_proven_google_gfe_v4().is_empty());
+
+        ctx.record_proven_google_gfe_v4(clean_eu);
+        assert_eq!(ctx.snapshot_proven_google_gfe_v4(), vec![clean_eu]);
+
+        ctx.configure_warp(TunWarpMode::SelectiveSplit, None, vec![]);
+        assert!(ctx.dns_resolver.should_route_host_via_warp_split("z-m-gateway.facebook.com"));
+        assert!(ctx.dns_resolver.should_route_host_via_warp_split("discord.com"));
+        assert!(!ctx.dns_resolver.should_route_host_via_warp_split("vk.com"));
+        assert!(is_telegram_dc_ip(IpAddr::V4(Ipv4Addr::new(149, 154, 167, 51))));
+    }
+
+    #[test]
+    fn full_tunnel_ipv6_dns_nat_roundtrip_and_hybrid_host_classifiers_work() {
+        let mut nat: HashMap<u16, FullWarpDnsNatEntry> = HashMap::new();
+        let p1 = allocate_full_warp_dns_nat_port(&nat, 51234);
+        assert_eq!(p1, 51234);
+        let client_v6 = IpAddr::V6("2606:4700:110:8d90::2".parse().unwrap());
+        let server_v6 = IpAddr::V6(vela_dns::VIRTUAL_TUN_DNS_V6);
+        let target_v4 = Ipv4Addr::new(1, 1, 1, 1);
+        let query = vela_dns::build_dns_query(7, "standard.test", vela_dns::DNS_QTYPE_A).unwrap();
+        nat.insert(
+            p1,
+            FullWarpDnsNatEntry {
+                epoch: dns_window::Epoch { warp: 0, udp: 0 },
+                client_ip: client_v6,
+                client_port: 51234,
+                server_ip: server_v6,
+                target_dns_v4: target_v4,
+                question: vela_dns::parse_dns_query(&query).unwrap(),
+                cache_generation: None,
+                ts: Instant::now(),
+            },
+        );
+        // Second concurrent query on same client_port gets distinct NAT port
+        let p2 = allocate_full_warp_dns_nat_port(&nat, 51234);
+        assert_ne!(p2, p1);
+        let answer_ip = Ipv4Addr::new(192, 0, 2, 1);
+        let entry = nat.get(&p1).unwrap();
+        let valid = vela_dns::synthesize_ipv4_a_reply(&query, &entry.question, answer_ip, 60);
+        assert!(entry.question.matches_reply(&valid));
+        for (old_id, old_name) in [(6, "standard.test"), (7, "previous.test")] {
+            let old = vela_dns::build_dns_query(old_id, old_name, vela_dns::DNS_QTYPE_A).unwrap();
+            let old_question = vela_dns::parse_dns_query(&old).unwrap();
+            let old_reply = vela_dns::synthesize_ipv4_a_reply(&old, &old_question, answer_ip, 60);
+            assert!(!entry.question.matches_reply(&old_reply));
+        }
+        // Rebuilt IPv6 reply preserves exact virtual DNS source and IPv6 client destination
+        let reply_pkt = build_l3_udp_packet(server_v6, 53, client_v6, 51234, b"dns_ok").unwrap();
+        let parsed = parse_l3_udp(&reply_pkt).unwrap();
+        assert_eq!(parsed.src_ip, server_v6);
+        assert_eq!(parsed.dst_ip, client_v6);
+        assert_eq!(parsed.src_port, 53);
+        assert_eq!(parsed.dst_port, 51234);
+        assert_eq!(parsed.payload, b"dns_ok");
+
+        // Control host vs thumbnail/video classification
+        assert!(is_youtube_control_host("youtubei.googleapis.com"));
+        assert!(is_youtube_control_host("www.youtube.com"));
+        assert!(!is_youtube_control_host("i.ytimg.com"));
+        assert!(!is_youtube_control_host("rr4---sn-gvnuxaxjvh-bvwz.googlevideo.com"));
+
+        // Hybrid auto-learn exclusions protect RU domestic, YouTube, and OEM/telemetry hosts
+        assert!(is_hybrid_auto_learn_excluded_host("vk.com"));
+        assert!(is_hybrid_auto_learn_excluded_host("ru.hlth.io.mi.com"));
+        assert!(is_hybrid_auto_learn_excluded_host("pipe.aria.microsoft.com"));
+        assert!(is_hybrid_auto_learn_excluded_host("rr1---sn-test.googlevideo.com"));
+        assert!(!is_hybrid_auto_learn_excluded_host("returnyoutubedislikeapi.com"));
+        assert!(!is_hybrid_auto_learn_excluded_host("raw.githubusercontent.com"));
     }
 }

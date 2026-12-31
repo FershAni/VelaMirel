@@ -16,7 +16,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,12 +35,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -48,8 +51,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -58,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.velamirel.client.BuildConfig
 import app.velamirel.client.R
+import app.velamirel.client.core.TunnelRoutingMode
+import app.velamirel.client.settings.VelaSettingsStore
 import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.VelaAccentPreset
@@ -73,15 +81,21 @@ import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
 import app.velamirel.client.ui.mirrly.MirrlySwitchRow
 import app.velamirel.client.ui.mirrly.MirrlyTwoTapDangerButton
 import app.velamirel.client.ui.mirrly.adaptiveMaxWidth
-import app.velamirel.client.ui.mirrly.fadingEdges
+import app.velamirel.client.ui.mirrly.buildPalette
 import app.velamirel.client.ui.mirrly.springPress
 import app.velamirel.client.ui.mirrly.velaFocusBorder
+import app.velamirel.client.update.AppUpdateState
+import app.velamirel.client.vpn.BackgroundAccess
 import app.velamirel.client.vpn.OemBackgroundHelper
+import app.velamirel.client.vpn.OemFamily
+import app.velamirel.client.vpn.OemSurvivalProfile
 import app.velamirel.client.warp.WarpUiState
+import app.velamirel.xraylab.xrayImportIntent
+import app.velamirel.xraylab.InterfaceScale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private enum class SettingsSection(
+internal enum class SettingsSection(
     @param:StringRes val titleRes: Int,
     @param:DrawableRes val iconRes: Int,
 ) {
@@ -90,9 +104,10 @@ private enum class SettingsSection(
     WARP_TUNNELS(R.string.cat_warp_tunnels, R.drawable.ic_vela_warp),
     TELEGRAM_MIRRLY(R.string.cat_telegram_mirrly, R.drawable.ic_vela_telegram),
     DNS_APPS(R.string.cat_dns_apps, R.drawable.ic_vela_dns),
+    APP_SITE_FILTERS(R.string.cat_app_site_filters, R.drawable.ic_vela_settings),
     SYSTEM_APPEARANCE(R.string.cat_system_appearance, R.drawable.ic_vela_theme),
     BACKUP_LOGS(R.string.cat_backup_logs, R.drawable.ic_vela_backup),
-    ABOUT(R.string.cat_about, R.drawable.ic_vela_settings),
+    ABOUT(R.string.cat_about, R.drawable.ic_tide_sail),
 }
 
 private val CACHE_SHORTCUT_APPS = listOf(
@@ -108,14 +123,13 @@ private val CACHE_SHORTCUT_APPS = listOf(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     tuning: VelaTuningSettings,
     warpState: WarpUiState,
     backupNotice: String?,
     batteryUnrestricted: Boolean = true,
-    batteryBannerDismissed: Boolean = false,
     notificationsGranted: Boolean = true,
-    autostartConfirmed: Boolean = false,
+    autostartReviewed: Boolean = false,
     onSaveTuning: (VelaTuningSettings) -> Unit,
     onSelectTheme: (SurfaceTheme) -> Unit,
     onSelectAccent: (VelaAccentPreset) -> Unit,
@@ -142,12 +156,32 @@ fun SettingsScreen(
     onOpenDiagnostics: () -> Unit,
     onSaveLogFile: () -> Unit,
     onOpenExternalUrl: (String, String) -> Unit,
+    vpnActive: Boolean = false,
+    tideMotion: TideMotionChoice? = null,
+    requestedSection: SettingsSection? = null,
+    onConsumeRequestedSection: () -> Unit = {},
+    updateState: AppUpdateState = AppUpdateState.Idle,
+    onCheckUpdates: () -> Unit = {},
+    onOpenWhatsNew: () -> Unit = {},
+    onOpenAutoSetup: () -> Unit = {},
+    xrayActive: Boolean = false,
+    socksActive: Boolean = false,
+    backgroundAccess: BackgroundAccess = BackgroundAccess(),
 ) {
     val palette = LocalVelaPalette.current
+    val modeNotice = settingsModeNotice(tuning.vpnMode, vpnActive, xrayActive, socksActive)
     var activeSection by rememberSaveable { mutableStateOf<SettingsSection?>(null) }
     var advExpanded by rememberSaveable { mutableStateOf(false) }
     var expandedInfoKey by rememberSaveable { mutableStateOf<String?>(null) }
     var licenseNotice by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(requestedSection) {
+        if (requestedSection != null) {
+            advExpanded = tuning.expertMode
+            activeSection = requestedSection
+            onConsumeRequestedSection()
+        }
+    }
 
     val toggleInfo: (String) -> Unit = { key ->
         expandedInfoKey = if (expandedInfoKey == key) null else key
@@ -157,126 +191,153 @@ fun SettingsScreen(
         activeSection = null
     }
 
+    val menuScroll = rememberScrollState()
+    val sectionScroll = key(activeSection) { rememberScrollState() }
+    val currentSec = activeSection
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .adaptiveMaxWidth()
-            .fadingEdges(topFadeHeight = 10.dp, bottomFadeHeight = 28.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        Modifier.adaptiveMaxWidth(540.dp).fillMaxSize()
+            .verticalScroll(if (currentSec == null) menuScroll else sectionScroll),
     ) {
-        val currentSec = activeSection
-        if (currentSec == null) {
-            SettingsHubContent(
-                tuning = tuning,
-                warpState = warpState,
-                backupNotice = backupNotice,
-                onSaveTuning = onSaveTuning,
-                onOpenSection = { sec ->
-                    advExpanded = tuning.expertMode
-                    activeSection = sec
-                },
-                expandedInfoKey = expandedInfoKey,
-                onToggleInfo = toggleInfo,
-            )
-        } else {
-            SettingsBackHeader(
-                title = stringResource(currentSec.titleRes),
-                onBack = { activeSection = null },
-            )
-
-            val showAdv = tuning.expertMode || advExpanded
-            when (currentSec) {
-                SettingsSection.MODE_QUICK -> SectionModeQuick(
-                    tuning = tuning,
-                    showAdv = showAdv,
-                    onToggleAdv = { advExpanded = !advExpanded },
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    onSaveTuning = onSaveTuning,
-                )
-                SettingsSection.DPI_STRATEGIES -> SectionDpiStrategies(
-                    tuning = tuning,
-                    showAdv = showAdv,
-                    onToggleAdv = { advExpanded = !advExpanded },
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    onSaveTuning = onSaveTuning,
-                    onOpenAutopilot = onOpenAutopilot,
-                    onOpenStrategyStudio = onOpenStrategyStudio,
-                )
-                SettingsSection.WARP_TUNNELS -> SectionWarpTunnels(
+        TideSectionHeader(
+            title = stringResource(currentSec?.titleRes ?: R.string.nav_settings),
+            onBack = if (currentSec == null) null else { { activeSection = null } },
+        )
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            if (currentSec == null) {
+                SettingsHubContent(
                     tuning = tuning,
                     warpState = warpState,
-                    showAdv = showAdv,
-                    onToggleAdv = { advExpanded = !advExpanded },
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    licenseNotice = licenseNotice,
-                    onSetLicenseNotice = { licenseNotice = it },
-                    onSaveTuning = onSaveTuning,
-                    onRefreshWarpKey = onRefreshWarpKey,
-                    onBindWarpLicense = onBindWarpLicense,
-                    onUnbindWarpLicense = onUnbindWarpLicense,
-                    onResetWarpOverrides = onResetWarpOverrides,
-                    onOpenCustomAwgConfig = onOpenCustomAwgConfig,
-                )
-                SettingsSection.TELEGRAM_MIRRLY -> SectionTelegramMirrly(
-                    tuning = tuning,
-                    batteryUnrestricted = batteryUnrestricted,
-                    batteryBannerDismissed = batteryBannerDismissed,
-                    showAdv = showAdv,
-                    onToggleAdv = { advExpanded = !advExpanded },
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    onSaveTuning = onSaveTuning,
-                    onRotateTgSecret = onRotateTgSecret,
-                    onCopyTgLink = onCopyTgLink,
-                    onOpenBatterySettings = onOpenBatterySettings,
-                    onOpenOemBackgroundSettings = onOpenOemBackgroundSettings,
-                )
-                SettingsSection.DNS_APPS -> SectionDnsApps(
-                    tuning = tuning,
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    onSaveTuning = onSaveTuning,
-                    onOpenExcludedAppsPicker = onOpenExcludedAppsPicker,
-                    onOpenSiteFilter = onOpenSiteFilter,
-                    onClearVelaCaches = onClearVelaCaches,
-                    onOpenAppInfo = onOpenAppInfo,
-                )
-                SettingsSection.SYSTEM_APPEARANCE -> SectionSystemAppearance(
-                    tuning = tuning,
-                    batteryUnrestricted = batteryUnrestricted,
-                    batteryBannerDismissed = batteryBannerDismissed,
-                    notificationsGranted = notificationsGranted,
-                    autostartConfirmed = autostartConfirmed,
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                    onSaveTuning = onSaveTuning,
-                    onSelectTheme = onSelectTheme,
-                    onSelectAccent = onSelectAccent,
-                    onToggleAnimations = onToggleAnimations,
-                    onOpenBatterySettings = onOpenBatterySettings,
-                    onOpenOemBackgroundSettings = onOpenOemBackgroundSettings,
-                    onOpenPermissionsWizard = onOpenPermissionsWizard,
-                    onAddQuickTile = onAddQuickTile,
-                )
-                SettingsSection.BACKUP_LOGS -> SectionBackupLogs(
+                    modeNotice = modeNotice,
                     backupNotice = backupNotice,
+                    onSaveTuning = onSaveTuning,
+                    onOpenExternalUrl = onOpenExternalUrl,
+                    onOpenSection = { sec ->
+                        advExpanded = tuning.expertMode
+                        activeSection = sec
+                    },
                     expandedInfoKey = expandedInfoKey,
                     onToggleInfo = toggleInfo,
-                    onImportBackup = onImportBackup,
-                    onExportBackup = onExportBackup,
-                    onOpenDiagnostics = onOpenDiagnostics,
-                    onSaveLogFile = onSaveLogFile,
                 )
-                SettingsSection.ABOUT -> SectionAbout(
-                    onOpenExternalUrl = onOpenExternalUrl,
-                )
+            } else {
+                val showAdv = tuning.expertMode || advExpanded
+                when (currentSec) {
+                    SettingsSection.MODE_QUICK -> SectionModeQuick(
+                        tuning = tuning,
+                        modeNotice = modeNotice,
+                        showAdv = showAdv,
+                        onToggleAdv = { advExpanded = !advExpanded },
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onSaveTuning = onSaveTuning,
+                        onOpenAutoSetup = onOpenAutoSetup,
+                    )
+                    SettingsSection.DPI_STRATEGIES -> SectionDpiStrategies(
+                        tuning = tuning,
+                        showAdv = showAdv,
+                        onToggleAdv = { advExpanded = !advExpanded },
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onSaveTuning = onSaveTuning,
+                        onOpenAutopilot = onOpenAutopilot,
+                        onOpenStrategyStudio = onOpenStrategyStudio,
+                    )
+                    SettingsSection.WARP_TUNNELS -> SectionWarpTunnels(
+                        tuning = tuning,
+                        warpState = warpState,
+                        showAdv = showAdv,
+                        onToggleAdv = { advExpanded = !advExpanded },
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        licenseNotice = licenseNotice,
+                        onSetLicenseNotice = { licenseNotice = it },
+                        onSaveTuning = onSaveTuning,
+                        onRefreshWarpKey = onRefreshWarpKey,
+                        onBindWarpLicense = onBindWarpLicense,
+                        onUnbindWarpLicense = onUnbindWarpLicense,
+                        onResetWarpOverrides = onResetWarpOverrides,
+                        onOpenCustomAwgConfig = onOpenCustomAwgConfig,
+                        onOpenSiteFilter = onOpenSiteFilter,
+                    )
+                    SettingsSection.TELEGRAM_MIRRLY -> SectionTelegramMirrly(
+                        tuning = tuning,
+                        warpState = warpState,
+                        vpnActive = vpnActive,
+                        batteryUnrestricted = batteryUnrestricted,
+                        backgroundAccess = backgroundAccess,
+                        showAdv = showAdv,
+                        onToggleAdv = { advExpanded = !advExpanded },
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onSaveTuning = onSaveTuning,
+                        onRotateTgSecret = onRotateTgSecret,
+                        onCopyTgLink = onCopyTgLink,
+                        onOpenBatterySettings = onOpenBatterySettings,
+                        onOpenOemBackgroundSettings = onOpenOemBackgroundSettings,
+                    )
+                    SettingsSection.DNS_APPS -> SectionDnsApps(
+                        tuning = tuning,
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onSaveTuning = onSaveTuning,
+                        onClearVelaCaches = onClearVelaCaches,
+                        onOpenAppInfo = onOpenAppInfo,
+                    )
+                    SettingsSection.APP_SITE_FILTERS -> SectionAppSiteFilters(
+                        tuning = tuning,
+                        xrayActive = xrayActive,
+                        onOpenExcludedAppsPicker = onOpenExcludedAppsPicker,
+                        onOpenSiteFilter = onOpenSiteFilter,
+                    )
+                    SettingsSection.SYSTEM_APPEARANCE -> SectionSystemAppearance(
+                        tuning = tuning,
+                        batteryUnrestricted = batteryUnrestricted,
+                        backgroundAccess = backgroundAccess,
+                        notificationsGranted = notificationsGranted,
+                        autostartReviewed = autostartReviewed,
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onSaveTuning = onSaveTuning,
+                        onSelectTheme = onSelectTheme,
+                        onSelectAccent = onSelectAccent,
+                        onToggleAnimations = onToggleAnimations,
+                        tideMotion = tideMotion,
+                        onOpenBatterySettings = onOpenBatterySettings,
+                        onOpenOemBackgroundSettings = onOpenOemBackgroundSettings,
+                        onOpenPermissionsWizard = onOpenPermissionsWizard,
+                        onAddQuickTile = onAddQuickTile,
+                    )
+                    SettingsSection.BACKUP_LOGS -> SectionBackupLogs(
+                        hasSavedAddress = tuning.customWarpEndpoint.isNotBlank() || tuning.masqueEndpoint.isNotEmpty(),
+                        backupNotice = backupNotice,
+                        expandedInfoKey = expandedInfoKey,
+                        onToggleInfo = toggleInfo,
+                        onImportBackup = onImportBackup,
+                        onExportBackup = onExportBackup,
+                        onOpenDiagnostics = onOpenDiagnostics,
+                        onSaveLogFile = onSaveLogFile,
+                    )
+                    SettingsSection.ABOUT -> SectionAbout(
+                        updateState = updateState,
+                        onCheckUpdates = onCheckUpdates,
+                        onOpenWhatsNew = onOpenWhatsNew,
+                        onOpenExternalUrl = onOpenExternalUrl,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+internal fun xrayLauncher(largeFont: Boolean, importOnly: Boolean = false): () -> Unit {
+    val context = LocalContext.current
+    val palette = LocalVelaPalette.current
+    val colors = MaterialTheme.colorScheme
+    return {
+        context.startActivity(xrayImportIntent(context, colors, isLight = palette.isLight, largeFont = largeFont, importOnly = importOnly))
     }
 }
 
@@ -284,23 +345,29 @@ fun SettingsScreen(
 private fun SettingsHubContent(
     tuning: VelaTuningSettings,
     warpState: WarpUiState,
+    modeNotice: SettingsModeNotice?,
     backupNotice: String?,
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
     onSaveTuning: (VelaTuningSettings) -> Unit,
+    onOpenExternalUrl: (String, String) -> Unit,
     onOpenSection: (SettingsSection) -> Unit,
 ) {
     val palette = LocalVelaPalette.current
-    Text(
-        text = stringResource(R.string.nav_settings),
-        color = palette.textPrimary,
-        fontSize = 20.sp,
-        fontWeight = FontWeight.Bold,
-    )
+    var showThanks by rememberSaveable { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        MirrlyGroupHeader(title = stringResource(R.string.settings_comfort_header))
         MirrlyGroupCard {
+            val appearance = SettingsSection.SYSTEM_APPEARANCE
+            MirrlyActionRow(
+                iconRes = if (tuning.surfaceTheme.isLight) R.drawable.ic_tide_day else R.drawable.ic_tide_night,
+                title = stringResource(appearance.titleRes),
+                valueText = sectionSummary(appearance, tuning, warpState, modeNotice),
+                accentValue = true,
+                trailingChevron = true,
+                onClick = { onOpenSection(appearance) },
+            )
+            MirrlyHairlineDivider()
             MirrlySwitchRow(
                 iconRes = R.drawable.ic_vela_settings,
                 title = stringResource(R.string.ui_expert_mode_title),
@@ -310,6 +377,32 @@ private fun SettingsHubContent(
                 expandedInfoKey = expandedInfoKey,
                 onToggleInfo = onToggleInfo,
                 helpText = stringResource(R.string.help_expert_mode),
+            )
+            MirrlyHairlineDivider()
+            MirrlySwitchRow(
+                iconRes = R.drawable.ic_vela_dpi,
+                title = stringResource(R.string.home_socks_title),
+                infoKey = "s_home_socks",
+                expandedInfoKey = expandedInfoKey,
+                onToggleInfo = onToggleInfo,
+                helpText = stringResource(R.string.home_socks_hint),
+                checked = tuning.showSocks5OnHome,
+                onCheckedChange = { onSaveTuning(tuning.copy(showSocks5OnHome = it)) },
+            )
+            MirrlyHairlineDivider()
+            PillSelectorBlock(
+                iconRes = R.drawable.ic_vela_theme,
+                title = stringResource(R.string.ui_interface_scale),
+                selectedKey = tuning.interfaceScale.key,
+                options = listOf(
+                    InterfaceScale.AUTO.key to R.string.ui_scale_auto,
+                    InterfaceScale.COMPACT.key to R.string.ui_scale_compact,
+                    InterfaceScale.STANDARD.key to R.string.ui_scale_standard,
+                    InterfaceScale.LARGE.key to R.string.ui_scale_large,
+                    InterfaceScale.SYSTEM.key to R.string.ui_scale_system,
+                ),
+                announceSelection = true,
+                onSelect = { onSaveTuning(tuning.copy(interfaceScale = InterfaceScale.fromKey(it))) },
             )
             MirrlyHairlineDivider()
             MirrlySwitchRow(
@@ -325,24 +418,6 @@ private fun SettingsHubContent(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        MirrlyGroupHeader(title = stringResource(R.string.settings_sections_header))
-        MirrlyGroupCard {
-            SettingsSection.entries.forEachIndexed { idx, sec ->
-                if (idx > 0) MirrlyHairlineDivider()
-                val summary = sectionSummary(sec, tuning, warpState)
-                MirrlyActionRow(
-                    iconRes = sec.iconRes,
-                    title = stringResource(sec.titleRes),
-                    valueText = summary,
-                    accentValue = sec == SettingsSection.WARP_TUNNELS && (warpState.awgEnrolled || warpState.masqueEnrolled),
-                    trailingChevron = true,
-                    onClick = { onOpenSection(sec) },
-                )
-            }
-        }
-    }
-
     if (!backupNotice.isNullOrBlank()) {
         MirrlyGroupCard {
             Text(
@@ -353,19 +428,60 @@ private fun SettingsHubContent(
             )
         }
     }
+
+    for ((label, sections) in settingsGroups) {
+        Column(Modifier.fillMaxWidth()) {
+            MirrlyGroupHeader(title = stringResource(label))
+            MirrlyGroupCard {
+                sections.forEachIndexed { index, section ->
+                    if (index > 0) MirrlyHairlineDivider()
+                    MirrlyActionRow(
+                        iconRes = section.iconRes,
+                        title = stringResource(section.titleRes),
+                        valueText = sectionSummary(section, tuning, warpState, modeNotice),
+                        accentValue = section == SettingsSection.WARP_TUNNELS &&
+                            (warpState.awgEnrolled || warpState.masqueEnrolled),
+                        trailingChevron = true,
+                        onClick = { onOpenSection(section) },
+                    )
+                    if (section == SettingsSection.BACKUP_LOGS) {
+                        MirrlyHairlineDivider()
+                        MirrlyActionRow(
+                            iconRes = thanksCard.iconRes,
+                            title = stringResource(thanksCard.titleRes),
+                            subtitle = stringResource(R.string.tips211_subtitle, thanksCard.label),
+                            accentValue = true,
+                            trailingChevron = true,
+                            onClick = { showThanks = true },
+                        )
+                    }
+                }
+            }
+        }
+    }
+    CommunityLinkSheet(thanksCard.takeIf { showThanks }, { showThanks = false }, onOpenExternalUrl)
 }
+
+private val settingsGroups = listOf(
+    R.string.tide_settings_connections to listOf(
+        SettingsSection.MODE_QUICK, SettingsSection.TELEGRAM_MIRRLY, SettingsSection.APP_SITE_FILTERS,
+    ),
+    R.string.tide_settings_network to listOf(
+        SettingsSection.DPI_STRATEGIES, SettingsSection.WARP_TUNNELS, SettingsSection.DNS_APPS,
+    ),
+    R.string.tide_settings_app to listOf(SettingsSection.BACKUP_LOGS, SettingsSection.ABOUT),
+)
 
 @Composable
 private fun sectionSummary(
     sec: SettingsSection,
     tuning: VelaTuningSettings,
     warpState: WarpUiState,
-): String = when (sec) {
-    SettingsSection.MODE_QUICK -> if (tuning.vpnMode == "proxy") {
-        stringResource(R.string.vpn_mode_proxy)
-    } else {
-        stringResource(R.string.vpn_mode_vpn)
-    }
+    modeNotice: SettingsModeNotice?,
+): String? = when (sec) {
+    SettingsSection.MODE_QUICK -> stringResource(
+        modeNotice?.summary ?: if (tuning.vpnMode == "proxy") R.string.vpn_mode_proxy else R.string.vpn_mode_vpn,
+    )
     SettingsSection.DPI_STRATEGIES -> when (tuning.dpiDesyncMethod) {
         "multisplit" -> stringResource(R.string.dpi_method_multisplit)
         "hostfakesplit" -> stringResource(R.string.dpi_method_hostfake)
@@ -374,63 +490,42 @@ private fun sectionSummary(
         else -> stringResource(R.string.value_auto)
     }
     SettingsSection.WARP_TUNNELS -> when {
+        tuning.customAwgConfigEnabled && warpState.customAwgSummary == null -> stringResource(R.string.net_profile)
         warpState.enrolling -> stringResource(R.string.state_enrolling)
         warpState.awgEnrolled || warpState.masqueEnrolled -> stringResource(R.string.state_key_ready)
         else -> stringResource(R.string.value_auto)
     }
     SettingsSection.TELEGRAM_MIRRLY -> if (tuning.tgHttp80Enabled) "HTTP 80" else "TLS 443"
-    SettingsSection.DNS_APPS -> if (tuning.excludedPackages.isEmpty()) {
-        tuning.dnsProvider.uppercase()
-    } else {
-        stringResource(R.string.summary_apps_count, tuning.excludedPackages.size)
-    }
+    SettingsSection.DNS_APPS -> if (tuning.dohEnabled) tuning.dnsProvider.uppercase() else stringResource(R.string.dns_provider_off)
+    SettingsSection.APP_SITE_FILTERS -> null
     SettingsSection.SYSTEM_APPEARANCE -> localizedThemeName(tuning.surfaceTheme)
     SettingsSection.BACKUP_LOGS -> "JSON · .TXT"
     SettingsSection.ABOUT -> BuildConfig.VERSION_NAME
 }
 
 @Composable
-private fun SettingsBackHeader(title: String, onBack: () -> Unit) {
-    val palette = LocalVelaPalette.current
-    val shape = RoundedCornerShape(12.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .velaFocusBorder(shape, Color.Transparent, 0.dp)
-            .springPress(onClick = onBack)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_vela_chevron),
-            contentDescription = stringResource(R.string.action_back_sections),
-            tint = palette.primary,
-            modifier = Modifier
-                .size(20.dp)
-                .graphicsLayer { rotationZ = 90f },
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = title,
-            color = palette.textPrimary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-        )
-    }
-}
-
-@Composable
 private fun SectionModeQuick(
     tuning: VelaTuningSettings,
+    modeNotice: SettingsModeNotice?,
     showAdv: Boolean,
     onToggleAdv: () -> Unit,
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
     onSaveTuning: (VelaTuningSettings) -> Unit,
+    onOpenAutoSetup: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         MirrlyGroupHeader(title = stringResource(R.string.settings_cat_main))
         MirrlyGroupCard {
+            MirrlyActionRow(
+                iconRes = R.drawable.ic_vela_autopilot,
+                title = stringResource(R.string.auto_setup_row_title),
+                valueText = stringResource(R.string.badge_beta),
+                accentValue = true,
+                trailingChevron = true,
+                onClick = onOpenAutoSetup,
+            )
+            MirrlyHairlineDivider()
             PillSelectorBlock(
                 iconRes = R.drawable.ic_vela_home,
                 title = stringResource(R.string.title_vpn_mode),
@@ -438,6 +533,14 @@ private fun SectionModeQuick(
                 options = listOf("vpn" to R.string.vpn_mode_vpn, "proxy" to R.string.vpn_mode_proxy),
                 onSelect = { onSaveTuning(tuning.copy(vpnMode = it)) },
             )
+            if (modeNotice != null) {
+                Text(
+                    stringResource(modeNotice.description),
+                    color = LocalVelaPalette.current.textPrimary,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
             MirrlyHairlineDivider()
             PillSelectorBlock(
                 iconRes = R.drawable.ic_vela_dpi,
@@ -521,15 +624,15 @@ private fun SectionModeQuick(
                     onSave = { onSaveTuning(tuning.copy(proxyIp = it)) },
                 )
                 MirrlyHairlineDivider()
+                val invalidPort = stringResource(R.string.settings_invalid_proxy_port)
                 MirrlyExpandableEditorRow(
                     iconRes = R.drawable.ic_vela_settings,
                     title = stringResource(R.string.title_proxy_port),
                     summaryValue = tuning.proxyPort.toString(),
                     initialValue = tuning.proxyPort.toString(),
                     placeholder = stringResource(R.string.hint_proxy_port),
-                    onSave = { raw ->
-                        raw.trim().toIntOrNull()?.let { p -> onSaveTuning(tuning.copy(proxyPort = p)) }
-                    },
+                    validationError = { if (parseProxyPort(it) == null) invalidPort else null },
+                    onSave = { raw -> parseProxyPort(raw)?.let { onSaveTuning(tuning.copy(proxyPort = it)) } },
                 )
             }
         }
@@ -548,7 +651,8 @@ private fun SectionDpiStrategies(
     onOpenStrategyStudio: () -> Unit,
 ) {
     val studioContext = LocalContext.current
-    val studioIsMobile = if (app.velamirel.client.vpn.VelaVpnService.isRunning.value) {
+    val vpnRunning by app.velamirel.client.vpn.VelaVpnService.isRunning.collectAsStateWithLifecycle()
+    val studioIsMobile = if (vpnRunning) {
         app.velamirel.client.vpn.VelaVpnService.currentNetworkContext().first
     } else {
         app.velamirel.client.dpi.VelaDpiProxyController.isCellularActive(studioContext)
@@ -655,6 +759,7 @@ private fun SectionDpiStrategies(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SectionWarpTunnels(
     tuning: VelaTuningSettings,
@@ -671,6 +776,7 @@ private fun SectionWarpTunnels(
     onUnbindWarpLicense: ((Boolean, String?) -> Unit) -> Unit,
     onResetWarpOverrides: () -> Unit,
     onOpenCustomAwgConfig: () -> Unit,
+    onOpenSiteFilter: () -> Unit,
 ) {
     val palette = LocalVelaPalette.current
     val appliedMsg = stringResource(R.string.state_license_applied)
@@ -678,6 +784,7 @@ private fun SectionWarpTunnels(
     val licenseErrMsg = stringResource(R.string.state_license_error)
 
     Column(modifier = Modifier.fillMaxWidth()) {
+        PersonalWarpCard()
         MirrlyGroupHeader(title = stringResource(R.string.settings_cat_main))
         MirrlyGroupCard {
             val keyStatus = when {
@@ -695,6 +802,7 @@ private fun SectionWarpTunnels(
             MirrlyHairlineDivider()
             val customAwgSummary = warpState.customAwgSummary
             val customAwgValue = when {
+                customAwgSummary == null && tuning.customAwgConfigEnabled -> stringResource(R.string.net_profile)
                 customAwgSummary != null && tuning.customAwgConfigEnabled ->
                     stringResource(R.string.custom_awg_row_on, customAwgSummary.endpoint)
                 customAwgSummary != null ->
@@ -738,13 +846,20 @@ private fun SectionWarpTunnels(
                 helpText = stringResource(R.string.help_hybrid_youtube_warp),
             )
             MirrlyHairlineDivider()
-            MirrlyExpandableEditorRow(
+            MirrlySwitchRow(
+                iconRes = R.drawable.ic_vela_warp,
+                title = stringResource(R.string.telegram_web_via_awg),
+                subtitle = stringResource(R.string.telegram_web_via_awg_hint),
+                checked = tuning.telegramWebViaAwg,
+                onCheckedChange = { onSaveTuning(tuning.copy(telegramWebViaAwg = it)) },
+            )
+            MirrlyHairlineDivider()
+            MirrlyActionRow(
                 iconRes = R.drawable.ic_vela_warp,
                 title = stringResource(R.string.title_custom_split_domains),
-                summaryValue = tuning.customSplitDomains.ifBlank { stringResource(R.string.value_none) },
-                initialValue = tuning.customSplitDomains,
-                placeholder = stringResource(R.string.hint_custom_split_domains),
-                onSave = { onSaveTuning(tuning.copy(customSplitDomains = it)) },
+                valueText = stringResource(R.string.site_filter_summary_warp, VelaSettingsStore.normalizeDomainList(tuning.customSplitDomains).size),
+                trailingChevron = true,
+                onClick = onOpenSiteFilter,
                 infoKey = "s_split",
                 expandedInfoKey = expandedInfoKey,
                 onToggleInfo = onToggleInfo,
@@ -756,11 +871,12 @@ private fun SectionWarpTunnels(
     AdvancedSectionToggle(expanded = showAdv, isExpertForced = tuning.expertMode, onToggle = onToggleAdv)
     AnimatedVisibility(visible = showAdv) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            MirrlyGroupHeader(title = stringResource(R.string.settings_cat_advanced))
+            MirrlyGroupHeader(title = stringResource(R.string.mode_short_masque))
             MirrlyGroupCard {
                 PillSelectorBlock(
                     iconRes = R.drawable.ic_vela_warp,
                     title = stringResource(R.string.title_masque_transport),
+                    announceSelection = true,
                     selectedKey = tuning.masqueTransport,
                     options = listOf(
                         "auto" to R.string.value_auto,
@@ -770,6 +886,25 @@ private fun SectionWarpTunnels(
                     onSelect = { onSaveTuning(tuning.copy(masqueTransport = it)) },
                 )
                 MirrlyHairlineDivider()
+                MasqueEndpointSettings(tuning.masqueEndpoint) { address ->
+                    onSaveTuning(tuning.copy(masqueEndpoint = address))
+                }
+                MirrlyHairlineDivider()
+                MasqueSniPicker(tuning.masqueSni) { name ->
+                    if (name != tuning.masqueSni) onSaveTuning(tuning.copy(masqueSni = name))
+                }
+            }
+            MirrlyGroupHeader(title = stringResource(R.string.mode_short_awg))
+            MirrlyGroupCard {
+                if (tuning.customAwgConfigEnabled) {
+                    Text(
+                        text = stringResource(R.string.awg_profile_priority),
+                        color = palette.textMuted,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
                 PillSelectorStringBlock(
                     iconRes = R.drawable.ic_vela_warp,
                     title = stringResource(R.string.title_warp_endpoint_preset),
@@ -781,50 +916,58 @@ private fun SectionWarpTunnels(
                         "188.114.96.2:859" to "96.2:859",
                         "162.159.192.1:500" to "192.1:500",
                         "162.159.192.1:4500" to "192.1:4500",
-                        "162.159.198.1:443" to "H3:443",
+                        "162.159.198.1:443" to "198.1:443",
                         "custom" to stringResource(R.string.dns_provider_custom),
                     ),
-                    onSelect = { preset ->
-                        onSaveTuning(
-                            tuning.copy(
-                                warpEndpointPreset = preset,
-                                customWarpEndpoint = if (preset == "custom") tuning.customWarpEndpoint else "",
-                            )
-                        )
-                    },
+                    onSelect = { preset -> onSaveTuning(tuning.copy(warpEndpointPreset = preset)) },
                 )
-                if (tuning.warpEndpointPreset == "custom" || tuning.customWarpEndpoint.isNotBlank()) {
+                if (tuning.warpEndpointPreset == "auto" && !tuning.customAwgConfigEnabled) {
+                    Text(
+                        text = stringResource(R.string.warp_endpoint_auto_info),
+                        color = palette.textMuted,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+                if (tuning.warpEndpointPreset == "custom") {
                     MirrlyHairlineDivider()
+                    val invalidEndpoint = stringResource(R.string.settings_invalid_warp_address)
                     MirrlyExpandableEditorRow(
                         iconRes = R.drawable.ic_vela_warp,
                         title = stringResource(R.string.title_custom_warp_endpoint),
                         summaryValue = tuning.customWarpEndpoint.ifBlank { stringResource(R.string.value_auto) },
                         initialValue = tuning.customWarpEndpoint,
                         placeholder = stringResource(R.string.hint_custom_warp_endpoint),
-                        onSave = { onSaveTuning(tuning.copy(customWarpEndpoint = it)) },
+                        validationError = { if (VelaSettingsStore.sanitizeEndpoint(it).isBlank()) invalidEndpoint else null },
+                        onSave = { onSaveTuning(tuning.copy(customWarpEndpoint = VelaSettingsStore.sanitizeEndpoint(it))) },
                         infoKey = "s_ep",
                         expandedInfoKey = expandedInfoKey,
                         onToggleInfo = onToggleInfo,
                         helpText = stringResource(R.string.help_warp_endpoint),
                     )
                 }
-                MirrlyHairlineDivider()
-                MirrlyExpandableEditorRow(
-                    iconRes = R.drawable.ic_vela_warp,
-                    title = stringResource(R.string.title_masque_sni),
-                    summaryValue = tuning.masqueSni.ifBlank { stringResource(R.string.value_auto) },
-                    initialValue = tuning.masqueSni,
-                    placeholder = stringResource(R.string.hint_masque_sni),
-                    onSave = { onSaveTuning(tuning.copy(masqueSni = it)) },
-                    infoKey = "s_masque_sni",
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = onToggleInfo,
-                    helpText = stringResource(R.string.help_masque_sni),
-                )
+                if (tuning.customWarpEndpoint.isNotBlank()) {
+                    if (tuning.warpEndpointPreset != "custom") {
+                        Text(
+                            stringResource(R.string.settings_warp_address_saved),
+                            color = palette.textMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                    MirrlyTwoTapDangerButton(
+                        idleLabel = stringResource(R.string.settings_forget_warp_address),
+                        confirmLabel = stringResource(R.string.settings_forget_warp_confirm),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        onConfirm = { onSaveTuning(tuning.forgetWarpAddress()) },
+                    )
+                }
                 MirrlyHairlineDivider()
                 PillSelectorBlock(
                     iconRes = R.drawable.ic_vela_warp,
                     title = stringResource(R.string.title_awg_junk_preset),
+                    announceSelection = true,
                     selectedKey = tuning.awgJunkPreset,
                     options = listOf(
                         "auto" to R.string.value_auto,
@@ -840,6 +983,7 @@ private fun SectionWarpTunnels(
                 PillSelectorBlock(
                     iconRes = R.drawable.ic_vela_warp,
                     title = stringResource(R.string.title_awg_i1_preset),
+                    announceSelection = true,
                     selectedKey = tuning.awgI1Preset,
                     options = listOf(
                         "auto" to R.string.value_auto,
@@ -852,7 +996,9 @@ private fun SectionWarpTunnels(
                     ),
                     onSelect = { onSaveTuning(tuning.copy(awgI1Preset = it)) },
                 )
-                MirrlyHairlineDivider()
+            }
+            MirrlyGroupHeader(title = stringResource(R.string.warp_account_and_reset))
+            MirrlyGroupCard {
                 MirrlyExpandableEditorRow(
                     iconRes = R.drawable.ic_vela_warp,
                     title = stringResource(R.string.title_warp_license),
@@ -873,20 +1019,21 @@ private fun SectionWarpTunnels(
                     onToggleInfo = onToggleInfo,
                     helpText = stringResource(R.string.help_warp_license),
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = licenseNotice.orEmpty(),
-                        color = palette.textMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (!licenseNotice.isNullOrBlank()) {
+                        Text(
+                            text = licenseNotice,
+                            color = palette.textMuted,
+                            fontSize = 14.sp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     MirrlyOutlinePill(
                         label = stringResource(R.string.action_unbind_license),
                         active = false,
@@ -910,10 +1057,53 @@ private fun SectionWarpTunnels(
 }
 
 @Composable
+private fun BatterySettingsRows(
+    @StringRes title: Int,
+    batteryUnrestricted: Boolean,
+    backgroundAccess: BackgroundAccess,
+    oem: OemSurvivalProfile,
+    onOpenBatterySettings: () -> Unit,
+    onOpenOemBackgroundSettings: () -> Unit,
+) {
+    val status = when {
+        backgroundAccess.confirmingBattery -> R.string.power211_checking
+        backgroundAccess.batteryUnavailable -> R.string.power211_unknown
+        batteryUnrestricted -> R.string.battery_unrestricted_short
+        else -> R.string.battery_restricted_short
+    }
+    MirrlyActionRow(
+        iconRes = R.drawable.ic_vela_settings,
+        title = stringResource(title),
+        valueText = stringResource(status),
+        accentValue = !batteryUnrestricted && !backgroundAccess.batteryUnavailable,
+        trailingChevron = true,
+        onClick = onOpenBatterySettings,
+    )
+    if (oem.aggressiveBgKiller) {
+        val hyperOs = oem.family == OemFamily.XIAOMI_HYPEROS
+        MirrlyHairlineDivider()
+        MirrlyActionRow(
+            iconRes = R.drawable.ic_vela_settings,
+            title = stringResource(
+                if (hyperOs) R.string.power211_oem_title else R.string.action_oem_autostart,
+                oem.displayName,
+            ),
+            valueText = if (hyperOs && backgroundAccess.batteryReviewed) {
+                stringResource(R.string.onboarding_perm_reviewed_badge)
+            } else null,
+            trailingChevron = true,
+            onClick = onOpenOemBackgroundSettings,
+        )
+    }
+}
+
+@Composable
 private fun SectionTelegramMirrly(
     tuning: VelaTuningSettings,
+    warpState: WarpUiState,
+    vpnActive: Boolean,
     batteryUnrestricted: Boolean,
-    batteryBannerDismissed: Boolean,
+    backgroundAccess: BackgroundAccess,
     showAdv: Boolean,
     onToggleAdv: () -> Unit,
     expandedInfoKey: String?,
@@ -924,15 +1114,11 @@ private fun SectionTelegramMirrly(
     onOpenBatterySettings: () -> Unit,
     onOpenOemBackgroundSettings: () -> Unit,
 ) {
+    val palette = LocalVelaPalette.current
     val oemProfile = OemBackgroundHelper.currentProfile()
-    val oemConfigured = !batteryUnrestricted && batteryBannerDismissed && oemProfile.aggressiveBgKiller
-    val batteryValue = stringResource(
-        when {
-            batteryUnrestricted -> R.string.battery_unrestricted_short
-            oemConfigured -> R.string.battery_oem_configured_short
-            else -> R.string.battery_restricted_short
-        }
-    )
+    val showTgWarpHint = vpnActive &&
+        (warpState.mode == TunnelRoutingMode.FULL_WARP_MASQUE ||
+            warpState.mode == TunnelRoutingMode.FULL_WARP_AWG)
     Column(modifier = Modifier.fillMaxWidth()) {
         MirrlyGroupHeader(title = stringResource(R.string.settings_cat_main))
         MirrlyGroupCard {
@@ -964,6 +1150,16 @@ private fun SectionTelegramMirrly(
                 onToggleInfo = onToggleInfo,
                 helpText = stringResource(R.string.help_tg_http80),
             )
+            if (showTgWarpHint) {
+                MirrlyHairlineDivider()
+                Text(
+                    text = stringResource(R.string.tg_warp_bypass_warning),
+                    color = palette.warning,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
             MirrlyHairlineDivider()
             MirrlySwitchRow(
                 iconRes = R.drawable.ic_vela_telegram,
@@ -980,22 +1176,22 @@ private fun SectionTelegramMirrly(
             )
             MirrlyHairlineDivider()
             MirrlyActionRow(
-                iconRes = R.drawable.ic_vela_settings,
-                title = stringResource(R.string.tg_background_keepalive_row),
-                valueText = batteryValue,
-                accentValue = !batteryUnrestricted && !oemConfigured,
-                trailingChevron = true,
-                onClick = onOpenBatterySettings,
+                iconRes = R.drawable.ic_vela_telegram,
+                title = stringResource(R.string.action_copy_tg_link),
+                onClick = onCopyTgLink,
             )
-            if (oemProfile.aggressiveBgKiller) {
-                MirrlyHairlineDivider()
-                MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_settings,
-                    title = stringResource(R.string.action_oem_autostart, oemProfile.displayName),
-                    trailingChevron = true,
-                    onClick = onOpenOemBackgroundSettings,
-                )
-            }
+            MirrlyHairlineDivider()
+            MirrlyActionRow(
+                iconRes = R.drawable.ic_vela_telegram,
+                title = stringResource(R.string.action_rotate_tg_secret),
+                trailingChevron = true,
+                onClick = onRotateTgSecret,
+            )
+            MirrlyHairlineDivider()
+            BatterySettingsRows(
+                R.string.tg_background_keepalive_row, batteryUnrestricted, backgroundAccess,
+                oemProfile, onOpenBatterySettings, onOpenOemBackgroundSettings,
+            )
         }
     }
 
@@ -1046,19 +1242,6 @@ private fun SectionTelegramMirrly(
                     onCheckedChange = { onSaveTuning(tuning.copy(tgTlsSplit = it)) },
                 )
                 MirrlyHairlineDivider()
-                MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_telegram,
-                    title = stringResource(R.string.action_copy_tg_link),
-                    trailingChevron = true,
-                    onClick = onCopyTgLink,
-                )
-                MirrlyHairlineDivider()
-                MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_telegram,
-                    title = stringResource(R.string.action_rotate_tg_secret),
-                    onClick = onRotateTgSecret,
-                )
-                MirrlyHairlineDivider()
                 MirrlySwitchRow(
                     iconRes = R.drawable.ic_vela_diagnostics,
                     title = stringResource(R.string.tuning_tg_verbose),
@@ -1077,13 +1260,15 @@ private fun SectionDnsApps(
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
     onSaveTuning: (VelaTuningSettings) -> Unit,
-    onOpenExcludedAppsPicker: () -> Unit,
-    onOpenSiteFilter: () -> Unit,
     onClearVelaCaches: () -> Unit,
     onOpenAppInfo: (String) -> Unit,
 ) {
     val palette = LocalVelaPalette.current
     val context = LocalContext.current
+    var confirmNetworkReset by remember { mutableStateOf(false) }
+    if (confirmNetworkReset) {
+        NetworkResetConfirmation(onDismiss = { confirmNetworkReset = false }, onConfirm = onClearVelaCaches)
+    }
     var installedCacheApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     LaunchedEffect(context) {
         installedCacheApps = withContext(Dispatchers.IO) {
@@ -1109,6 +1294,17 @@ private fun SectionDnsApps(
                 title = stringResource(R.string.tuning_doh_enabled),
                 checked = tuning.dohEnabled,
                 onCheckedChange = { onSaveTuning(tuning.copy(dohEnabled = it)) },
+            )
+            val urls = app.velamirel.client.core.MasqueConfigBuilder.resolveDnsUrls(tuning)
+            val tunnelDns = when {
+                !tuning.dohEnabled -> stringResource(R.string.dns_tunnel_default)
+                urls.warpOverrideUrl != null -> stringResource(R.string.dns_tunnel_legacy, tuning.warpDnsPreset)
+                urls.providerUrl != null -> stringResource(R.string.dns_tunnel_selected, tuning.dnsProvider)
+                else -> stringResource(R.string.dns_tunnel_default)
+            }
+            Text(
+                tunnelDns, color = palette.textMuted, fontSize = 12.sp, lineHeight = 17.sp,
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
             )
             MirrlyHairlineDivider()
             PillSelectorBlock(
@@ -1210,43 +1406,6 @@ private fun SectionDnsApps(
                 onToggleInfo = onToggleInfo,
                 helpText = stringResource(R.string.help_game_dns),
             )
-            MirrlyHairlineDivider()
-            val filterSummary = when {
-                tuning.appListType == "whitelist" ->
-                    stringResource(R.string.app_filter_summary_only, tuning.excludedPackages.size)
-                tuning.appListType == "blacklist" && tuning.excludedPackages.isNotEmpty() ->
-                    stringResource(R.string.app_filter_summary_except, tuning.excludedPackages.size)
-                tuning.bypassRuApps -> stringResource(R.string.app_filter_summary_all_ru)
-                else -> stringResource(R.string.app_filter_summary_all)
-            }
-            MirrlyActionRow(
-                iconRes = R.drawable.ic_vela_settings,
-                title = stringResource(R.string.title_app_filter),
-                valueText = filterSummary,
-                accentValue = tuning.appListType != "disable" || tuning.bypassRuApps,
-                trailingChevron = true,
-                onClick = onOpenExcludedAppsPicker,
-            )
-            MirrlyHairlineDivider()
-            val warpSitesCount = tuning.customSplitDomains.split(',').count { it.isNotBlank() }
-            val bypassSitesCount = tuning.customBypassDomains.split(',').count { it.isNotBlank() }
-            val siteSummary = when {
-                warpSitesCount > 0 && bypassSitesCount > 0 ->
-                    stringResource(R.string.site_filter_summary_both, warpSitesCount, bypassSitesCount)
-                warpSitesCount > 0 ->
-                    stringResource(R.string.site_filter_summary_warp, warpSitesCount)
-                bypassSitesCount > 0 ->
-                    stringResource(R.string.site_filter_summary_bypass, bypassSitesCount)
-                else -> stringResource(R.string.site_filter_summary_off)
-            }
-            MirrlyActionRow(
-                iconRes = R.drawable.ic_vela_dns,
-                title = stringResource(R.string.title_site_filter),
-                valueText = siteSummary,
-                accentValue = warpSitesCount > 0 || bypassSitesCount > 0,
-                trailingChevron = true,
-                onClick = onOpenSiteFilter,
-            )
         }
     }
 
@@ -1256,9 +1415,8 @@ private fun SectionDnsApps(
             MirrlyActionRow(
                 iconRes = R.drawable.ic_vela_dns,
                 title = stringResource(R.string.action_clear_vela_cache),
-                valueText = "DNS · DPI",
-                accentValue = true,
-                onClick = onClearVelaCaches,
+                subtitle = stringResource(R.string.summary_clear_vela_cache),
+                onClick = { confirmNetworkReset = true },
                 infoKey = "s_clear_cache",
                 expandedInfoKey = expandedInfoKey,
                 onToggleInfo = onToggleInfo,
@@ -1309,6 +1467,56 @@ private fun SectionDnsApps(
     }
 }
 
+@Composable
+private fun SectionAppSiteFilters(
+    tuning: VelaTuningSettings,
+    xrayActive: Boolean,
+    onOpenExcludedAppsPicker: () -> Unit,
+    onOpenSiteFilter: () -> Unit,
+) {
+    val rules = vpnAppRules(tuning, LocalContext.current.packageName)
+    var showDirectApps by rememberSaveable { mutableStateOf(false) }
+    if (showDirectApps) DirectAppsSheet(rules, xrayActive) { showDirectApps = false }
+    val warpSitesCount = tuning.customSplitDomains.split(',').count { it.isNotBlank() }
+    val bypassSitesCount = tuning.customBypassDomains.split(',').count { it.isNotBlank() }
+    val siteSummary = when {
+        warpSitesCount > 0 && bypassSitesCount > 0 ->
+            stringResource(R.string.site_filter_summary_both, warpSitesCount, bypassSitesCount)
+        warpSitesCount > 0 ->
+            stringResource(R.string.site_filter_summary_warp, warpSitesCount)
+        bypassSitesCount > 0 ->
+            stringResource(R.string.site_filter_summary_bypass, bypassSitesCount)
+        else -> stringResource(R.string.site_filter_summary_off)
+    }
+    MirrlyGroupCard {
+        MirrlyActionRow(
+            iconRes = R.drawable.ic_vela_settings,
+            title = stringResource(R.string.title_app_filter),
+            valueText = rules.summary(),
+            accentValue = tuning.appListType != "disable" || tuning.bypassRuApps,
+            trailingChevron = true,
+            onClick = onOpenExcludedAppsPicker,
+        )
+        MirrlyHairlineDivider()
+        MirrlyActionRow(
+            iconRes = R.drawable.ic_vela_home,
+            title = stringResource(R.string.settings_direct_apps),
+            subtitle = stringResource(if (xrayActive) R.string.settings_filter_xray else R.string.settings_filter_scope),
+            trailingChevron = true,
+            onClick = { showDirectApps = true },
+        )
+        MirrlyHairlineDivider()
+        MirrlyActionRow(
+            iconRes = R.drawable.ic_vela_dns,
+            title = stringResource(R.string.title_site_filter),
+            valueText = siteSummary,
+            accentValue = warpSitesCount > 0 || bypassSitesCount > 0,
+            trailingChevron = true,
+            onClick = onOpenSiteFilter,
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SectionSystemAppearance(
@@ -1319,29 +1527,33 @@ private fun SectionSystemAppearance(
     onSelectTheme: (SurfaceTheme) -> Unit,
     onSelectAccent: (VelaAccentPreset) -> Unit,
     onToggleAnimations: (Boolean) -> Unit,
+    tideMotion: TideMotionChoice?,
     onOpenBatterySettings: () -> Unit,
     onOpenOemBackgroundSettings: () -> Unit,
     onOpenPermissionsWizard: () -> Unit,
     onAddQuickTile: () -> Unit,
     batteryUnrestricted: Boolean,
-    batteryBannerDismissed: Boolean,
+    backgroundAccess: BackgroundAccess,
     notificationsGranted: Boolean,
-    autostartConfirmed: Boolean,
+    autostartReviewed: Boolean,
 ) {
     val palette = LocalVelaPalette.current
     val oemProfile = OemBackgroundHelper.currentProfile()
-    val oemConfigured = !batteryUnrestricted && batteryBannerDismissed && oemProfile.aggressiveBgKiller
-    val allPermissionsReady = notificationsGranted && (batteryUnrestricted || batteryBannerDismissed) && autostartConfirmed
-    val batteryValue = stringResource(
-        when {
-            batteryUnrestricted -> R.string.battery_unrestricted_short
-            oemConfigured -> R.string.battery_oem_configured_short
-            else -> R.string.battery_restricted_short
-        }
-    )
     Column(modifier = Modifier.fillMaxWidth()) {
         MirrlyGroupHeader(title = stringResource(R.string.section_appearance))
         MirrlyGroupCard {
+            MirrlySwitchRow(
+                iconRes = R.drawable.ic_tide_sail,
+                title = stringResource(R.string.title_animations_particles),
+                checked = tideMotion?.enabled ?: tuning.animationsEnabled,
+                onCheckedChange = tideMotion?.onChange ?: onToggleAnimations,
+                subtitle = if (tideMotion?.reduced == true) stringResource(R.string.tide_still_system) else null,
+                infoKey = "s_anim",
+                expandedInfoKey = expandedInfoKey,
+                onToggleInfo = onToggleInfo,
+                helpText = stringResource(R.string.help_animations),
+            )
+            MirrlyHairlineDivider()
             PillSelectorBlock(
                 iconRes = R.drawable.ic_vela_theme,
                 title = stringResource(R.string.title_surface_theme),
@@ -1375,17 +1587,18 @@ private fun SectionSystemAppearance(
                     for (preset in VelaAccentPreset.entries) {
                         val active = tuning.accentPreset == preset
                         val chipShape = RoundedCornerShape(12.dp)
-                        val dotColor = Color(preset.primaryArgb)
+                        val dotColor = buildPalette(tuning.surfaceTheme, preset).primary
                         Surface(
                             shape = chipShape,
                             color = if (active) dotColor.copy(alpha = 0.14f) else Color.Transparent,
                             modifier = Modifier
                                 .velaFocusBorder(chipShape, if (active) dotColor else palette.border)
+                                .semantics { role = Role.RadioButton; selected = active }
                                 .springPress { onSelectAccent(preset) },
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                modifier = Modifier.heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 7.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -1405,18 +1618,11 @@ private fun SectionSystemAppearance(
                     }
                 }
             }
-            MirrlyHairlineDivider()
-            MirrlySwitchRow(
-                iconRes = R.drawable.ic_vela_diagnostics,
-                title = stringResource(R.string.title_animations_particles),
-                checked = tuning.animationsEnabled,
-                onCheckedChange = onToggleAnimations,
-                infoKey = "s_anim",
-                expandedInfoKey = expandedInfoKey,
-                onToggleInfo = onToggleInfo,
-                helpText = stringResource(R.string.help_animations),
-            )
-            MirrlyHairlineDivider()
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        MirrlyGroupHeader(title = stringResource(R.string.tide_settings_system))
+        MirrlyGroupCard {
             PillSelectorBlock(
                 iconRes = R.drawable.ic_vela_settings,
                 title = stringResource(R.string.title_app_language),
@@ -1443,31 +1649,45 @@ private fun SectionSystemAppearance(
                 onCheckedChange = { onSaveTuning(tuning.copy(autostartOnBoot = it)) },
             )
             MirrlyHairlineDivider()
-            MirrlyActionRow(
+            MirrlySwitchRow(
                 iconRes = R.drawable.ic_vela_settings,
-                title = stringResource(R.string.action_battery_settings),
-                valueText = batteryValue,
-                accentValue = !batteryUnrestricted && !oemConfigured,
-                trailingChevron = true,
-                onClick = onOpenBatterySettings,
+                title = stringResource(R.string.tuning_auto_check_updates),
+                checked = tuning.autoCheckUpdates,
+                onCheckedChange = { onSaveTuning(tuning.copy(autoCheckUpdates = it)) },
             )
-            if (oemProfile.aggressiveBgKiller) {
-                MirrlyHairlineDivider()
-                MirrlyActionRow(
-                    iconRes = R.drawable.ic_vela_settings,
-                    title = stringResource(R.string.action_oem_autostart, oemProfile.displayName),
-                    trailingChevron = true,
-                    onClick = onOpenOemBackgroundSettings,
-                )
-            }
+            MirrlyHairlineDivider()
+            MirrlySwitchRow(
+                iconRes = R.drawable.ic_vela_notification,
+                title = stringResource(R.string.tuning_show_whats_new),
+                checked = tuning.showWhatsNewOnUpdate,
+                onCheckedChange = { onSaveTuning(tuning.copy(showWhatsNewOnUpdate = it)) },
+            )
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        MirrlyGroupHeader(title = stringResource(R.string.tide_settings_permissions))
+        MirrlyGroupCard {
+            BatterySettingsRows(
+                R.string.action_battery_settings, batteryUnrestricted, backgroundAccess,
+                oemProfile, onOpenBatterySettings, onOpenOemBackgroundSettings,
+            )
             MirrlyHairlineDivider()
             MirrlyActionRow(
                 iconRes = R.drawable.ic_vela_notification,
                 title = stringResource(R.string.action_permissions_wizard),
                 valueText = stringResource(
-                    if (allPermissionsReady) R.string.onboarding_perm_configured_badge else R.string.onboarding_perm_needed
+                    permissionsReviewSummary(
+                        notificationsGranted = notificationsGranted,
+                        batteryUnrestricted = batteryUnrestricted,
+                        needsOemReview = oemProfile.aggressiveBgKiller,
+                        autostartReviewed = autostartReviewed,
+                        backgroundAccess = backgroundAccess,
+                        oemBatteryPending = oemProfile.family == OemFamily.XIAOMI_HYPEROS &&
+                            !backgroundAccess.batteryReviewed,
+                    )
                 ),
-                accentValue = !allPermissionsReady,
+                accentValue = (!notificationsGranted && !backgroundAccess.notificationsUnavailable) ||
+                    backgroundAccess.restricted == true,
                 trailingChevron = true,
                 onClick = onOpenPermissionsWizard,
             )
@@ -1482,8 +1702,28 @@ private fun SectionSystemAppearance(
     }
 }
 
+internal fun permissionsReviewSummary(
+    notificationsGranted: Boolean,
+    batteryUnrestricted: Boolean,
+    needsOemReview: Boolean,
+    autostartReviewed: Boolean,
+    backgroundAccess: BackgroundAccess = BackgroundAccess(),
+    oemBatteryPending: Boolean = false,
+): Int = when {
+    !notificationsGranted && !backgroundAccess.notificationsUnavailable -> R.string.onboarding_perm_needed
+    backgroundAccess.restricted == true -> R.string.power211_restricted
+    backgroundAccess.confirmingBattery -> R.string.power211_checking
+    backgroundAccess.notificationsUnavailable || backgroundAccess.batteryUnavailable ||
+        backgroundAccess.restrictionUnavailable -> R.string.power211_unknown
+    needsOemReview && !autostartReviewed -> R.string.onboarding_perm_check_autostart
+    !batteryUnrestricted || oemBatteryPending -> R.string.onboarding_perm_battery_status
+    needsOemReview -> R.string.onboarding_perm_reviewed_badge
+    else -> R.string.onboarding_perm_configured_badge
+}
+
 @Composable
 private fun SectionBackupLogs(
+    hasSavedAddress: Boolean,
     backupNotice: String?,
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
@@ -1512,6 +1752,7 @@ private fun SectionBackupLogs(
                 iconRes = R.drawable.ic_vela_backup,
                 title = stringResource(R.string.action_export_backup),
                 valueText = "JSON",
+                subtitle = if (hasSavedAddress) stringResource(R.string.entry_address_in_backup) else null,
                 accentValue = false,
                 onClick = onExportBackup,
             )
@@ -1554,12 +1795,24 @@ private data class CommunityLinkCardSpec(
     val accent: Boolean = false,
 )
 
+private val thanksCard = CommunityLinkCardSpec(
+    iconRes = R.drawable.ic_vela_home,
+    titleRes = R.string.action_support_cloudtips,
+    handleOrHost = "pay.cloudtips.ru",
+    descRes = R.string.about_card_cloudtips_desc,
+    ctaRes = R.string.about_card_cloudtips_cta,
+    url = "https://pay.cloudtips.ru/p/dbcd455b",
+    label = "CloudTips",
+    accent = true,
+)
+
 @Composable
 private fun SectionAbout(
+    updateState: AppUpdateState,
+    onCheckUpdates: () -> Unit,
+    onOpenWhatsNew: () -> Unit,
     onOpenExternalUrl: (String, String) -> Unit,
 ) {
-    val palette = LocalVelaPalette.current
-    val context = LocalContext.current
     var activeLinkCard by remember { mutableStateOf<CommunityLinkCardSpec?>(null) }
 
     val channelCard = CommunityLinkCardSpec(
@@ -1589,19 +1842,8 @@ private fun SectionAbout(
         url = "https://github.com/FershAni/VelaMirel",
         label = "GitHub",
     )
-    val supportCard = CommunityLinkCardSpec(
-        iconRes = R.drawable.ic_vela_home,
-        titleRes = R.string.action_support_cloudtips,
-        handleOrHost = "pay.cloudtips.ru",
-        descRes = R.string.about_card_cloudtips_desc,
-        ctaRes = R.string.about_card_cloudtips_cta,
-        url = "https://pay.cloudtips.ru/p/dbcd455b",
-        label = "CloudTips",
-        accent = true,
-    )
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        MirrlyGroupHeader(title = stringResource(R.string.about_section_title))
         MirrlyGroupCard {
             MirrlyInfoRow(
                 iconRes = R.drawable.ic_vela_settings,
@@ -1620,6 +1862,34 @@ private fun SectionAbout(
                 title = stringResource(R.string.title_about_stack),
                 valueText = stringResource(R.string.value_about_stack),
             )
+            MirrlyHairlineDivider()
+            val updateValueText = when (updateState) {
+                is AppUpdateState.Checking -> stringResource(R.string.update_status_checking)
+                is AppUpdateState.Available -> "v${updateState.info.version}"
+                is AppUpdateState.ReadyToInstall -> "v${updateState.info.version}"
+                is AppUpdateState.Downloading -> "${(updateState.bytesRead * 100L / updateState.totalBytes.coerceAtLeast(1L)).coerceIn(0L, 100L)}%"
+                is AppUpdateState.NoUpdate -> stringResource(
+                    if (updateState.installedIsNewer) R.string.update_status_newer else R.string.update_status_latest
+                )
+                else -> BuildConfig.VERSION_NAME
+            }
+            MirrlyActionRow(
+                iconRes = R.drawable.ic_vela_backup,
+                title = stringResource(R.string.action_check_updates),
+                valueText = updateValueText,
+                accentValue = updateState is AppUpdateState.Available || updateState is AppUpdateState.ReadyToInstall,
+                trailingChevron = true,
+                onClick = onCheckUpdates,
+            )
+            MirrlyHairlineDivider()
+            MirrlyActionRow(
+                iconRes = R.drawable.ic_vela_notification,
+                title = stringResource(R.string.action_open_whats_new, BuildConfig.VERSION_NAME),
+                trailingChevron = true,
+                onClick = onOpenWhatsNew,
+            )
+            MirrlyHairlineDivider()
+            OpenSourceLicenses()
         }
     }
 
@@ -1649,28 +1919,30 @@ private fun SectionAbout(
                 trailingChevron = true,
                 onClick = { activeLinkCard = githubCard },
             )
-            MirrlyHairlineDivider()
-            MirrlyActionRow(
-                iconRes = supportCard.iconRes,
-                title = stringResource(supportCard.titleRes),
-                subtitle = "CloudTips",
-                accentValue = true,
-                trailingChevron = true,
-                onClick = { activeLinkCard = supportCard },
-            )
         }
     }
 
-    val spec = activeLinkCard
+    CommunityLinkSheet(activeLinkCard, { activeLinkCard = null }, onOpenExternalUrl)
+}
+
+@Composable
+private fun CommunityLinkSheet(
+    spec: CommunityLinkCardSpec?,
+    onDismiss: () -> Unit,
+    onOpenExternalUrl: (String, String) -> Unit,
+) {
+    if (spec == null) return
+    val palette = LocalVelaPalette.current
+    val context = LocalContext.current
     MirrlyBottomSheet(
-        visible = spec != null,
-        onDismiss = { activeLinkCard = null },
-        title = spec?.let { stringResource(it.titleRes) }.orEmpty(),
+        visible = true,
+        onDismiss = onDismiss,
+        title = stringResource(spec.titleRes),
     ) {
-        if (spec != null) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = Color(palette.surfaceTheme.elevatedArgb),
+                color = MaterialTheme.colorScheme.surfaceVariant,
                 border = BorderStroke(
                     1.dp,
                     if (spec.accent) palette.primary.copy(alpha = 0.45f) else palette.border,
@@ -1734,7 +2006,7 @@ private fun SectionAbout(
                     .fillMaxWidth()
                     .velaFocusBorder(primaryBtnShape, palette.onPrimary)
                     .springPress {
-                        activeLinkCard = null
+                        onDismiss()
                         onOpenExternalUrl(spec.label, spec.url)
                     },
             ) {
@@ -1765,7 +2037,7 @@ private fun SectionAbout(
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText(spec.label, spec.url))
                         Toast.makeText(context, R.string.link_copied_fallback, Toast.LENGTH_SHORT).show()
-                        activeLinkCard = null
+                        onDismiss()
                     },
             ) {
                 Box(
@@ -1810,6 +2082,7 @@ private fun PillSelectorBlock(
     title: String,
     selectedKey: String,
     options: List<Pair<String, Int>>,
+    announceSelection: Boolean = false,
     onSelect: (String) -> Unit,
 ) {
     val resolved = options.map { (k, res) -> k to stringResource(res) }
@@ -1818,17 +2091,19 @@ private fun PillSelectorBlock(
         title = title,
         selectedKey = selectedKey,
         options = resolved,
+        announceSelection = announceSelection,
         onSelect = onSelect,
     )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PillSelectorStringBlock(
+internal fun PillSelectorStringBlock(
     @DrawableRes iconRes: Int,
     title: String,
     selectedKey: String,
     options: List<Pair<String, String>>,
+    announceSelection: Boolean = true,
     onSelect: (String) -> Unit,
 ) {
     val palette = LocalVelaPalette.current
@@ -1862,6 +2137,10 @@ private fun PillSelectorStringBlock(
                 MirrlyOutlinePill(
                     label = label,
                     active = selectedKey == key,
+                    modifier = if (announceSelection) Modifier.semantics {
+                        role = Role.RadioButton
+                        selected = selectedKey == key
+                    } else Modifier,
                     onClick = { onSelect(key) },
                 )
             }
@@ -1883,6 +2162,7 @@ private fun localizedThemeName(theme: SurfaceTheme): String = stringResource(
 private fun localizedAccentName(preset: VelaAccentPreset): String = stringResource(
     when (preset) {
         VelaAccentPreset.CYAN_PRISM -> R.string.accent_cyan_prism
+        VelaAccentPreset.CLASSIC_TEAL -> R.string.accent_classic_teal
         VelaAccentPreset.WARP_AMBER -> R.string.accent_warp_amber
         VelaAccentPreset.CYBER_RUBY -> R.string.accent_cyber_ruby
         VelaAccentPreset.ACID_LIME -> R.string.accent_acid_lime

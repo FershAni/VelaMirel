@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ap_quality_network">Оценка профиля в этой сети · %1$d/100\nНедавних проверок %2$d · сбоев %3$d</string>
+    <string name="ap_quality_connection">Оценка профиля только для этого подключения · %1$d/100\nНедавних проверок %2$d · сбоев %3$d</string>
+</resources>

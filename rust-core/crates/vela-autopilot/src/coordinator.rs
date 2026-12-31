@@ -16,13 +16,15 @@ use vela_dpi::{DpiCounterSample, DpiProfilePreset, DpiStrategyGenome};
 use crate::genome_learner::StrategyGenomeLearner;
 use crate::probe::{
     NetworkDiagnosis, ProbeConfig, ScreeningResult, build_production_tls_config,
-    run_deterministic_canary_screening,
+    screen_for_session,
 };
 use crate::triplet_store::TripletStore;
+use crate::runtime_quality::{Decision, Health, QualityWatch, Response};
 
 const AUTO_RESCAN_COOLDOWN_MS: u64 = 90_000;
 
-pub type ApplyCascadeCallback = Arc<dyn Fn(DpiProfilePreset, &[DpiStrategyGenome]) + Send + Sync>;
+pub type ApplyCascadeCallback =
+    Arc<dyn Fn(DpiProfilePreset, bool, &[DpiStrategyGenome]) -> bool + Send + Sync>;
 pub type DiagnosisCallback = Arc<dyn Fn(NetworkDiagnosis) + Send + Sync>;
 pub type YoutubeProxyCallback = Arc<dyn Fn(Option<Ipv4Addr>) + Send + Sync>;
 
@@ -44,6 +46,11 @@ pub struct AutopilotSnapshot {
     pub isp_asn: String,
     pub synthesized_args: String,
     pub tspu_profile: String,
+    pub active_since: Option<Instant>,
+    pub decision: Decision,
+    pub runtime_health: Health,
+    pub history: crate::connection_quality::ConnectionQuality,
+    pub history_scope: &'static str,
 }
 
 impl Default for AutopilotSnapshot {
@@ -65,14 +72,31 @@ impl Default for AutopilotSnapshot {
             isp_asn: "unknown".to_owned(),
             synthesized_args: String::new(),
             tspu_profile: String::new(),
+            active_since: None,
+            decision: Decision::None,
+            runtime_health: Health::Unknown,
+            history: Default::default(),
+            history_scope: "",
         }
     }
 }
 
 impl AutopilotSnapshot {
+    fn clear_measurements(&mut self) {
+        self.history = Default::default();
+        self.history_scope = "";
+        self.score_bps = 0;
+        self.handshake_ms = 0;
+        self.probe_rx_bytes = 0;
+        self.elapsed_ms = 0;
+        self.from_cache = false;
+        self.active_since = None;
+    }
+
     pub fn to_json(&self) -> String {
+        let (action, reason) = self.decision.codes();
         format!(
-            "{{\"state\":\"{}\",\"diagnosis\":\"{}\",\"activeLabel\":\"{}\",\"activePresetCode\":{},\"scoreBps\":{},\"handshakeMs\":{},\"probeRxBytes\":{},\"recommendWarp\":{},\"fromCache\":{},\"mutationsCount\":{},\"elapsedMs\":{},\"cachedTriplets\":{},\"networkKey\":\"{}\",\"ispAsn\":\"{}\",\"synthesizedArgs\":\"{}\",\"tspuProfile\":\"{}\"}}",
+            "{{\"state\":\"{}\",\"diagnosis\":\"{}\",\"activeLabel\":\"{}\",\"activePresetCode\":{},\"scoreBps\":{},\"handshakeMs\":{},\"probeRxBytes\":{},\"recommendWarp\":{},\"fromCache\":{},\"mutationsCount\":{},\"elapsedMs\":{},\"cachedTriplets\":{},\"networkKey\":\"{}\",\"ispAsn\":\"{}\",\"synthesizedArgs\":\"{}\",\"tspuProfile\":\"{}\",\"videoTcpSeen\":{},\"decisionAction\":\"{}\",\"decisionReason\":\"{}\",\"runtimeHealth\":\"{}\",\"historyScope\":\"{}\",\"historySamples\":{},\"historyFailures\":{},\"historyRating\":{}}}",
             self.state,
             self.diagnosis.as_str(),
             escape_json(&self.active_label),
@@ -86,17 +110,48 @@ impl AutopilotSnapshot {
             self.elapsed_ms,
             self.cached_triplets,
             escape_json(&self.network_key),
-            escape_json(&self.isp_asn),
+            escape_json(crate::quality_scope::public_tag(&self.isp_asn)),
             escape_json(&self.synthesized_args),
             escape_json(&self.tspu_profile),
+            self.state == "active" && self.active_since.is_some_and(vela_dpi::video_tcp_seen_since),
+            action,
+            reason,
+            self.runtime_health.code(),
+            self.history_scope,
+            self.history.count(),
+            self.history.failures(),
+            self.history.rating().map_or(-1, i16::from),
         )
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Recheck {
+    #[default]
+    Available,
+    Pending(Instant),
+    Spent,
+}
+
+impl Recheck {
+    fn schedule(&mut self, now: Instant) {
+        if matches!(self, Self::Available) {
+            *self = Self::Pending(now + std::time::Duration::from_secs(10));
+        }
+    }
+
+    fn due(self, now: Instant) -> bool {
+        matches!(self, Self::Pending(deadline) if now >= deadline)
+    }
+}
+
 struct CoordinatorState {
+    recheck: Recheck,
     store_path: Option<PathBuf>,
+    store_dirty: bool,
     store: TripletStore,
     learner: StrategyGenomeLearner,
+    quality: QualityWatch,
     snapshot: AutopilotSnapshot,
     cancel_tx: Option<watch::Sender<bool>>,
     last_auto_rescan_ms: u64,
@@ -108,14 +163,58 @@ struct CoordinatorState {
     yt_proxy_cb: Option<YoutubeProxyCallback>,
 }
 
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64
+}
+
+impl CoordinatorState {
+    fn clear_decision(&mut self) {
+        self.quality = QualityWatch::default();
+        self.healthy_recovery_ticks = 0;
+        self.snapshot.decision = Decision::None;
+        self.snapshot.runtime_health = Health::Unknown;
+    }
+
+    fn rejected_change(&mut self) {
+        self.clear_decision();
+        self.snapshot.clear_measurements();
+        self.snapshot.state = "inconclusive";
+        self.snapshot.diagnosis = NetworkDiagnosis::CheckIncomplete;
+        self.snapshot.active_label.clear();
+        self.snapshot.synthesized_args.clear();
+        self.snapshot.tspu_profile.clear();
+        self.snapshot.recommend_warp = false;
+        self.snapshot.mutations_count = 0;
+        self.recheck = Recheck::Spent;
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        vela_dpi::sys::emit_log(1, "autopilot: configuration not applied");
+    }
+
+    fn runtime_change(&mut self, cascade: &[DpiStrategyGenome], decision: Decision) {
+        // A scheduled retry belongs to the old configuration.
+        self.recheck = Recheck::Available;
+        self.snapshot.clear_measurements();
+        self.snapshot.active_label = cascade.first().map(|g| g.label.clone()).unwrap_or_default();
+        self.snapshot.synthesized_args = vela_dpi::format_cascade_as_dsl(cascade);
+        self.snapshot.decision = decision;
+    }
+}
+
 /// Global-friendly Autopilot coordinator owning an async probe runtime and persistent `TripletStore`.
 pub struct AutopilotController {
     boot: Instant,
     probe_gen: Arc<AtomicU64>,
+    // Serializes network transitions with synchronous engine callbacks. Callbacks
+    // must not re-enter coordinator methods that take this lock.
+    transition: Arc<Mutex<()>>,
     state: Arc<Mutex<CoordinatorState>>,
     runtime: Mutex<Option<Runtime>>,
     tls_client: Arc<ClientConfig>,
     dns_resolver: Arc<vela_dns::SmartDnsResolver>,
+    dpi_only_check: Option<fn() -> bool>,
 }
 
 impl Default for AutopilotController {
@@ -130,10 +229,14 @@ impl AutopilotController {
         Self {
             boot: Instant::now(),
             probe_gen: Arc::new(AtomicU64::new(0)),
+            transition: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(CoordinatorState {
+                recheck: Recheck::Available,
                 store_path: None,
+                store_dirty: false,
                 store: TripletStore::new(),
                 learner: StrategyGenomeLearner::new(default_preset, default_preset.build_cascade()),
+                quality: QualityWatch::default(),
                 snapshot: AutopilotSnapshot::default(),
                 cancel_tx: None,
                 last_auto_rescan_ms: 0,
@@ -149,7 +252,17 @@ impl AutopilotController {
             dns_resolver: Arc::new(vela_dns::SmartDnsResolver::new(
                 vela_dns::SmartDnsConfig::default(),
             )),
+            dpi_only_check: None,
         }
+    }
+
+    pub fn with_dpi_only_check(mut self, check: fn() -> bool) -> Self {
+        self.dpi_only_check = Some(check);
+        self
+    }
+
+    fn can_overlap_control_dns(&self, network_key: &str) -> bool {
+        network_key.ends_with("_vpn") && self.dpi_only_check.is_some_and(|check| check())
     }
 
     pub fn set_apply_callback(&self, cb: ApplyCascadeCallback) {
@@ -168,23 +281,44 @@ impl AutopilotController {
         self.dns_resolver.update_config(cfg);
     }
 
-    /// Cancels any active 1-wave canary screen without tearing down active flows.
+    /// End the current automatic session without tearing down flows or deleting triplets.
     pub fn cancel_probe(&self) {
+        let _transition = self.transition.lock();
+        self.cancel_session();
+    }
+
+    // The caller owns transition, including when a monitor changes ownership.
+    fn cancel_session(&self) {
         self.probe_gen.fetch_add(1, Ordering::AcqRel);
+        crate::probe::clear_probe_dns_cache();
         let mut st = self.state.lock();
+        st.recheck = Recheck::Available;
         if let Some(tx) = st.cancel_tx.take() {
             let _ = tx.send(true);
         }
-        if st.snapshot.state == "probing" {
-            st.snapshot.state = "idle";
-            st.snapshot.diagnosis = NetworkDiagnosis::Idle;
+        st.quality = QualityWatch::default();
+        st.healthy_recovery_ticks = 0;
+        // A monitor can keep ticking for a manual network profile. It must not
+        // evaluate, mutate or rescan the previous session from those counters.
+        st.snapshot = AutopilotSnapshot {
+            cached_triplets: st.store.entry_count(),
+            ..AutopilotSnapshot::default()
+        };
+        let yt_cb = st.yt_proxy_cb.clone();
+        drop(st);
+        // A manual profile must not inherit the previous network's temporary
+        // redirect. A subsequent warm start can restore its own verified entry.
+        if let Some(cb) = yt_cb {
+            cb(None);
         }
     }
 
     /// Cancels any active probe, deletes the persisted store file, and clears in-memory triplets.
     pub fn clear_cache(&self) {
+        let _transition = self.transition.lock();
         self.probe_gen.fetch_add(1, Ordering::AcqRel);
         crate::probe::clear_probe_dns_cache();
+        self.dns_resolver.clear_cache();
         let yt_cb = {
             let mut st = self.state.lock();
             if let Some(tx) = st.cancel_tx.take() {
@@ -194,7 +328,10 @@ impl AutopilotController {
                 let _ = std::fs::remove_file(path);
             }
             st.store = TripletStore::new();
+            st.quality = QualityWatch::default();
+            st.recheck = Recheck::Available;
             st.store_path = None;
+            st.store_dirty = false;
             st.last_auto_rescan_ms = 0;
             st.healthy_recovery_ticks = 0;
             let preset = st.preferred_preset;
@@ -224,6 +361,25 @@ impl AutopilotController {
         preferred_preset: DpiProfilePreset,
         force_rescan: bool,
     ) {
+        let mut probe_cfg =
+            ProbeConfig::production_default(network_key, isp_asn, is_mobile, preferred_preset);
+        probe_cfg.force_rescan = force_rescan;
+        let (probe_id, store_snapshot, cancel_rx) = self.begin_probe(store_path, &probe_cfg);
+        self.spawn_screening_task(
+            probe_id,
+            store_path.to_path_buf(),
+            store_snapshot,
+            probe_cfg,
+            cancel_rx,
+        );
+    }
+
+    fn begin_probe(
+        &self,
+        store_path: &Path,
+        cfg: &ProbeConfig,
+    ) -> (u64, TripletStore, watch::Receiver<bool>) {
+        let _transition = self.transition.lock();
         let probe_id = self.probe_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -232,77 +388,86 @@ impl AutopilotController {
             if let Some(prev_tx) = st.cancel_tx.take() {
                 let _ = prev_tx.send(true);
             }
-            if force_rescan || st.snapshot.network_key != network_key {
+            let link_changed = st.snapshot.network_key != cfg.network_key
+                || st.snapshot.isp_asn != cfg.isp_asn
+                || st.is_mobile != cfg.is_mobile
+                || cfg.network_key == "default";
+            if cfg.force_rescan || link_changed {
                 crate::probe::clear_probe_dns_cache();
             }
             if st.store_path.as_deref() != Some(store_path) {
                 st.store = TripletStore::load_from_path(store_path).unwrap_or_default();
                 st.store_path = Some(store_path.to_path_buf());
+                st.store_dirty = false;
             }
+            st.store_dirty |= st.store.retain_current(epoch_ms(), &cfg.network_key, &cfg.isp_asn);
             st.cancel_tx = Some(cancel_tx);
+            st.recheck = Recheck::Available;
             st.last_auto_rescan_ms = 0;
             st.healthy_recovery_ticks = 0;
-            st.is_mobile = is_mobile;
-            st.preferred_preset = preferred_preset;
+            st.is_mobile = cfg.is_mobile;
+            st.preferred_preset = cfg.preferred_preset;
+            st.quality = QualityWatch::default();
+            st.snapshot = AutopilotSnapshot {
+                state: "probing",
+                diagnosis: NetworkDiagnosis::Probing,
+                active_preset: cfg.preferred_preset,
+                network_key: cfg.network_key.clone(),
+                isp_asn: cfg.isp_asn.clone(),
+                cached_triplets: st.store.entry_count(),
+                ..AutopilotSnapshot::default()
+            };
 
-            let warm_hit = if force_rescan {
+            let manual = vela_dpi::has_custom_dpi_overrides();
+            let warm_hit = if cfg.force_rescan || manual {
                 None
             } else {
-                st.store.lookup(network_key, isp_asn)
+                st.store.lookup_exact(&cfg.network_key, &cfg.isp_asn)
+                    .filter(|r| r.consecutive_failures == 0
+                        && (crate::quality_scope::scope(&r.network_key, &r.isp_asn) == crate::quality_scope::Scope::Legacy
+                            || (r.quality.last_success() && epoch_ms().saturating_sub(r.updated_epoch_ms) < 6 * 60 * 60 * 1000)))
+                    .cloned()
             };
 
             let (immediate_cb, immediate_yt) = if let Some(ref hit) = warm_hit {
-                let cascade =
-                    crate::probe::build_full_winning_cascade(hit.preset, vec![hit.genome.clone()]);
+                let cascade = hit.restored_cascade();
                 st.learner.reset_baseline(hit.preset, cascade.clone());
                 st.snapshot.active_label = hit.genome.label.clone();
                 st.snapshot.active_preset = hit.preset;
                 st.snapshot.score_bps = hit.score_bps;
                 st.snapshot.handshake_ms = hit.handshake_ms;
                 st.snapshot.from_cache = true;
-                st.snapshot.synthesized_args = if !hit.synthesized_dsl.is_empty() {
-                    hit.synthesized_dsl.clone()
-                } else {
-                    vela_dpi::format_cascade_as_dsl(&cascade)
-                };
+                st.snapshot.synthesized_args = vela_dpi::format_cascade_as_dsl(&cascade);
                 st.snapshot.tspu_profile = hit.tspu_signature.clone();
                 (
-                    if vela_dpi::current_dpi_user_overrides().has_custom_dsl() {
-                        None
-                    } else {
-                        st.apply_cb.clone().map(|cb| (cb, hit.preset, cascade))
-                    },
-                    hit.verified_yt_proxy_v4
-                        .and_then(|ip| st.yt_proxy_cb.clone().map(|cb| (cb, ip))),
+                    st.apply_cb.clone().map(|cb| (cb, hit.preset, cascade)),
+                    st.yt_proxy_cb.clone().map(|cb| (cb, hit.verified_yt_proxy_v4)),
                 )
             } else {
-                (None, None)
+                st.learner.reset_baseline(cfg.preferred_preset, cfg.preferred_preset.build_cascade());
+                let clear = st.yt_proxy_cb.clone().filter(|_| link_changed || manual).map(|cb| (cb, None));
+                (None, clear)
             };
 
-            st.snapshot.state = "probing";
-            st.snapshot.diagnosis = NetworkDiagnosis::Probing;
-            st.snapshot.recommend_warp = false;
-            st.snapshot.network_key = network_key.to_owned();
-            st.snapshot.isp_asn = isp_asn.to_owned();
-            st.snapshot.cached_triplets = st.store.entry_count();
             (immediate_cb, immediate_yt, st.store.clone())
         };
 
-        if let Some((ycb, ip)) = initial_yt_cb {
-            ycb(Some(ip));
+        let accepted = !vela_dpi::has_custom_dpi_overrides()
+            && initial_apply.is_none_or(|(cb, preset, cascade)| cb(preset, cfg.is_mobile, &cascade));
+        if !accepted {
+            let mut st = self.state.lock();
+            st.learner.reset_baseline(cfg.preferred_preset, cfg.preferred_preset.build_cascade());
+            st.snapshot.clear_measurements();
+            st.snapshot.active_preset = cfg.preferred_preset;
+            st.snapshot.active_label.clear();
+            st.snapshot.tspu_profile.clear();
+            st.snapshot.synthesized_args.clear();
         }
-        if let Some((cb, preset, cascade)) = initial_apply {
-            cb(preset, &cascade);
+        if let Some((ycb, ip)) = initial_yt_cb {
+            ycb(if accepted { ip } else { None });
         }
 
-        let mut probe_cfg = ProbeConfig::production_default(
-            network_key,
-            isp_asn,
-            is_mobile,
-            preferred_preset,
-        );
-        probe_cfg.force_rescan = force_rescan;
-        self.spawn_screening_task(probe_id, store_path.to_path_buf(), store_snapshot, probe_cfg, cancel_rx);
+        (probe_id, store_snapshot, cancel_rx)
     }
 
     fn ensure_runtime_handle(&self) -> tokio::runtime::Handle {
@@ -330,47 +495,25 @@ impl AutopilotController {
 
         let state_arc = Arc::clone(&self.state);
         let gen_arc = Arc::clone(&self.probe_gen);
+        let transition = Arc::clone(&self.transition);
         let tls_client = Arc::clone(&self.tls_client);
         let dns_resolver = Arc::clone(&self.dns_resolver);
+        let overlap = self.can_overlap_control_dns(&probe_cfg.network_key);
 
         handle.spawn(async move {
-            let res = run_deterministic_canary_screening(
+            let res = screen_for_session(
                 &probe_cfg,
                 &mut local_store,
                 tls_client,
                 Some(&dns_resolver),
                 cancel_rx,
+                overlap,
             )
             .await;
 
-            if gen_arc.load(Ordering::Acquire) != probe_id {
-                return;
-            }
-            let diag = res.diagnosis;
-            let yt_proxy = res.verified_youtube_proxy_v4;
-            let Some((cb_to_call, diag_cb, yt_cb)) = apply_screening_result(
-                &state_arc,
-                &gen_arc,
-                probe_id,
-                &store_path,
-                local_store,
-                res,
-            ) else {
-                return;
-            };
-            if let Some(ycb) = yt_cb {
-                if yt_proxy.is_some() {
-                    ycb(yt_proxy);
-                } else if diag == NetworkDiagnosis::DpiBypassActive {
-                    ycb(None);
-                }
-            }
-            if let Some((cb, preset, cascade)) = cb_to_call {
-                cb(preset, &cascade);
-            }
-            if let Some(dcb) = diag_cb {
-                dcb(diag);
-            }
+            apply_screening_result(
+                &transition, &state_arc, &gen_arc, probe_id, &store_path, local_store, res,
+            );
         });
     }
 
@@ -420,12 +563,82 @@ impl AutopilotController {
     }
 
     /// Evaluates runtime DPI counters against hysteresis learner and returns JSON telemetry snapshot.
+    fn prepare_rescan(
+        &self, st: &mut CoordinatorState, path: PathBuf,
+    ) -> (u64, PathBuf, TripletStore, ProbeConfig, watch::Receiver<bool>) {
+        let probe_id = self.probe_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let (tx, rx) = watch::channel(false);
+        st.cancel_tx = Some(tx);
+        let mut cfg = ProbeConfig::production_default(
+            &st.snapshot.network_key, &st.snapshot.isp_asn, st.is_mobile, st.preferred_preset,
+        );
+        cfg.force_rescan = true;
+        st.store_dirty |= st.store.retain_current(epoch_ms(), &cfg.network_key, &cfg.isp_asn);
+        (probe_id, path, st.store.clone(), cfg, rx)
+    }
+
     pub fn tick_and_snapshot_json(&self, sample: DpiCounterSample, auto_enabled: bool) -> String {
+        let _transition = self.transition.lock();
         let now_ms = self.boot.elapsed().as_millis() as u64;
+        let mut restoring = false;
         let (apply_call, diag_call, silent_rescan) = {
             let mut st = self.state.lock();
-            if auto_enabled && st.snapshot.state == "active" {
-                let decision = st.learner.evaluate_tick(sample, now_ms);
+            if !auto_enabled || vela_dpi::has_custom_dpi_overrides() {
+                if st.snapshot.state != "idle" || st.cancel_tx.is_some() {
+                    drop(st);
+                    self.cancel_session();
+                    st = self.state.lock();
+                }
+                return st.snapshot.to_json();
+            }
+            let observation = if st.snapshot.state == "active" || st.snapshot.state == "warp_recommended" {
+                let (health, observation) = st.quality.observe(sample, now_ms);
+                st.snapshot.runtime_health = health;
+                observation
+            } else {
+                Response::Evaluate
+            };
+            // Only the current session can own a checkpoint. Do not mix the
+            // candidate's counters with the learner's next evaluation.
+            if let Response::Restore(previous) = observation {
+                let preset = st.snapshot.active_preset;
+                let Some(cb) = st.apply_cb.clone() else {
+                    st.rejected_change();
+                    return st.snapshot.to_json();
+                };
+                restoring = true;
+                (Some((cb, preset, st.is_mobile, previous)), None, None)
+            } else if !matches!(observation, Response::Evaluate) {
+                st.learner.reanchor(sample);
+                st.healthy_recovery_ticks = 0;
+                if matches!(observation, Response::Confirm) {
+                    st.snapshot.decision = Decision::Confirmed;
+                }
+                (None, None, None)
+            } else if st.cancel_tx.is_none() && st.recheck.due(Instant::now())
+                && matches!(st.snapshot.state, "active" | "inconclusive")
+                && let Some(path) = st.store_path.clone()
+            {
+                st.recheck = Recheck::Spent;
+                st.learner.reanchor(sample);
+                if st.snapshot.state == "inconclusive" {
+                    st.snapshot.state = "probing";
+                    st.snapshot.diagnosis = NetworkDiagnosis::Probing;
+                    st.snapshot.tspu_profile.clear();
+                    st.snapshot.probe_rx_bytes = 0;
+                    st.snapshot.elapsed_ms = 0;
+                }
+                vela_dpi::sys::emit_log(0, "autopilot: retrying incomplete check once");
+                (None, None, Some(self.prepare_rescan(&mut st, path)))
+            } else if st.snapshot.state == "active" && st.cancel_tx.is_some() {
+                // Incomplete background checks leave the current profile active.
+                // Don't replay the entire check's traffic on the next idle tick.
+                st.learner.reanchor(sample);
+                (None, None, None)
+            } else if st.snapshot.state == "active" {
+                let mut previous = (st.quality.current_is_verified(now_ms) && st.apply_cb.is_some())
+                    .then(Vec::new);
+                let decision = st.learner.monitor_tick(sample, now_ms, previous.as_mut());
                 st.snapshot.mutations_count = decision.mutation_generation;
                 let mut diag_cb_call = None;
                 if decision.recommend_warp_rescue {
@@ -438,20 +651,23 @@ impl AutopilotController {
                         .clone()
                         .map(|cb| (cb, NetworkDiagnosis::TspuHardBlock));
                 }
-                let apply = if decision.mutated && !vela_dpi::current_dpi_user_overrides().has_custom_dsl() {
+                let guarded = decision.mutated && !decision.recommend_warp_rescue && previous.is_some();
+                let apply = if decision.mutated {
                     let preset = st.snapshot.active_preset;
-                    if let Some(first) = decision.active_cascade.first() {
-                        st.snapshot.active_label = first.label.clone();
-                    }
-                    st.snapshot.synthesized_args =
-                        vela_dpi::format_cascade_as_dsl(&decision.active_cascade);
+                    let action = if decision.reason == "anti_16kb_mutated" {
+                        Decision::AdjustedData
+                    } else {
+                        Decision::AdjustedHandshake
+                    };
+                    st.quality.adjusted(if guarded { previous } else { None }, now_ms);
+                    st.runtime_change(&decision.active_cascade, action);
                     st.apply_cb
                         .clone()
-                        .map(|cb| (cb, preset, decision.active_cascade))
+                        .map(|cb| (cb, preset, st.is_mobile, decision.active_cascade))
                 } else {
                     None
                 };
-                let rescan = if decision.request_silent_rescan
+                let rescan = if !guarded && decision.request_silent_rescan
                     && !decision.recommend_warp_rescue
                     && st.cancel_tx.is_none()
                     && (st.last_auto_rescan_ms == 0
@@ -459,16 +675,7 @@ impl AutopilotController {
                     && let Some(store_path) = st.store_path.clone()
                 {
                     st.last_auto_rescan_ms = now_ms;
-                    let probe_id = self.probe_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    let (cancel_tx, cancel_rx) = watch::channel(false);
-                    st.cancel_tx = Some(cancel_tx);
-                    let mut cfg = ProbeConfig::production_default(
-                        &st.snapshot.network_key,
-                        &st.snapshot.isp_asn,
-                        st.is_mobile,
-                        st.preferred_preset,
-                    );
-                    cfg.force_rescan = true;
+                    st.recheck = Recheck::Available;
                     vela_dpi::sys::emit_log(
                         0,
                         &format!(
@@ -476,13 +683,12 @@ impl AutopilotController {
                             decision.reason
                         ),
                     );
-                    Some((probe_id, store_path, st.store.clone(), cfg, cancel_rx))
+                    Some(self.prepare_rescan(&mut st, store_path))
                 } else {
                     None
                 };
                 (apply, diag_cb_call, rescan)
-            } else if auto_enabled
-                && st.snapshot.state == "warp_recommended"
+            } else if st.snapshot.state == "warp_recommended"
                 && st.snapshot.diagnosis != NetworkDiagnosis::RegionalWhitelist
             {
                 match st.learner.observe_recovery_tick(sample) {
@@ -491,6 +697,8 @@ impl AutopilotController {
                         if st.healthy_recovery_ticks >= 2 {
                             st.healthy_recovery_ticks = 0;
                             st.learner.clear_warp_escalation_after_recovery();
+                            st.quality = QualityWatch::default();
+                            st.snapshot.decision = Decision::Recovered;
                             st.snapshot.state = "active";
                             st.snapshot.diagnosis = NetworkDiagnosis::DpiBypassActive;
                             st.snapshot.recommend_warp = false;
@@ -508,19 +716,34 @@ impl AutopilotController {
                             (None, None, None)
                         }
                     }
-                    Some(false) => {
+                    Some(false) | None => {
                         st.healthy_recovery_ticks = 0;
                         (None, None, None)
                     }
-                    None => (None, None, None),
                 }
             } else {
                 (None, None, None)
             }
         };
 
-        if let Some((cb, preset, cascade)) = apply_call {
-            cb(preset, &cascade);
+        let applied_change = apply_call.is_some();
+        if let Some((cb, preset, is_mobile, cascade)) = apply_call {
+            if !cb(preset, is_mobile, &cascade) {
+                self.probe_gen.fetch_add(1, Ordering::AcqRel);
+                let mut st = self.state.lock();
+                st.rejected_change();
+                return st.snapshot.to_json();
+            }
+            if restoring {
+                // Commit only after the engine has actually installed the checkpoint.
+                let mut st = self.state.lock();
+                st.runtime_change(&cascade, Decision::Restored);
+                st.learner.reset_baseline(preset, cascade);
+                st.learner.reanchor(sample);
+                st.snapshot.mutations_count = 0;
+            }
+            let (action, reason) = self.state.lock().snapshot.decision.codes();
+            vela_dpi::sys::emit_log(0, &format!("autopilot: action={action} reason={reason}"));
         }
         if let Some((dcb, diag)) = diag_call {
             dcb(diag);
@@ -529,30 +752,84 @@ impl AutopilotController {
             self.spawn_screening_task(probe_id, store_path, local_store, probe_cfg, cancel_rx);
         }
 
-        self.state.lock().snapshot.to_json()
+        let mut st = self.state.lock();
+        if st.snapshot.state != "active" {
+            st.snapshot.active_since = None;
+        } else if st.snapshot.active_since.is_none() || applied_change {
+            st.snapshot.active_since = Some(Instant::now());
+        }
+        st.snapshot.to_json()
     }
 }
 
 fn apply_screening_result(
+    transition: &Mutex<()>,
     state_arc: &Arc<Mutex<CoordinatorState>>,
     gen_arc: &Arc<AtomicU64>,
     probe_id: u64,
     store_path: &Path,
     local_store: TripletStore,
     res: ScreeningResult,
-) -> Option<(
-    Option<(ApplyCascadeCallback, DpiProfilePreset, Vec<DpiStrategyGenome>)>,
-    Option<DiagnosisCallback>,
-    Option<YoutubeProxyCallback>,
-)> {
+) {
+    let _transition = transition.lock();
+    let diag = res.diagnosis;
+    let yt_proxy = res.verified_youtube_proxy_v4;
     let mut st = state_arc.lock();
     if gen_arc.load(Ordering::Acquire) != probe_id {
-        return None;
+        return;
     }
-    let _ = local_store.save_to_path(store_path);
+    if vela_dpi::has_custom_dpi_overrides() {
+        st.rejected_change();
+        return;
+    }
+    if matches!(diag, NetworkDiagnosis::DnsFailed | NetworkDiagnosis::CheckIncomplete)
+        || (diag == NetworkDiagnosis::Offline && st.snapshot.state == "active")
+    {
+        st.recheck.schedule(Instant::now());
+        // A silent test never switched the engine away from the working cascade.
+        // Keep its metrics, learner and disk cache if this test measured nothing.
+        if st.snapshot.state != "probing" {
+            st.cancel_tx = None;
+            st.snapshot.decision = Decision::Kept;
+            vela_dpi::sys::emit_log(1, "autopilot: inconclusive background check; keeping current strategy");
+            return;
+        }
+    } else {
+        st.recheck = Recheck::Available;
+    }
+    // Do not publish a result to disk, the status snapshot, or the video
+    // callback until the receiving engine accepted it. Keep transition held.
+    let mut accepted = false;
+    if diag == NetworkDiagnosis::DpiBypassActive && let Some(cb) = st.apply_cb.clone() {
+        let is_mobile = st.is_mobile;
+        drop(st);
+        accepted = cb(res.winning_preset, is_mobile, &res.winning_cascade);
+        st = state_arc.lock();
+        if !accepted {
+            st.rejected_change();
+            return;
+        }
+    }
+    let provider = crate::quality_scope::scope(&st.snapshot.network_key, &st.snapshot.isp_asn);
+    let persistent = !matches!(provider, crate::quality_scope::Scope::Connection | crate::quality_scope::Scope::Invalid);
+    let write = st.store_dirty || (persistent && (st.store != local_store || !store_path.is_file()));
+    st.store_dirty = write && local_store.save_to_path(store_path).is_err();
+    let stored = persistent && !st.store_dirty;
+    if st.store_dirty {
+        vela_dpi::sys::emit_log(1, "autopilot: history write failed, using memory only");
+    }
+    st.snapshot.history = Default::default();
+    st.snapshot.history_scope = "";
+    if accepted && let Some(row) = local_store.lookup_exact(&st.snapshot.network_key, &st.snapshot.isp_asn)
+        && row.quality.count() > 0
+        && row.preset == res.winning_preset && row.restored_cascade() == res.winning_cascade
+    {
+        st.snapshot.history = row.quality;
+        st.snapshot.history_scope = if stored { "provider" } else { "memory" };
+    }
     st.store = local_store;
     st.cancel_tx = None;
-    st.healthy_recovery_ticks = 0;
+    st.clear_decision();
     st.snapshot.diagnosis = res.diagnosis;
     st.snapshot.active_preset = res.winning_preset;
     st.snapshot.active_label = res
@@ -572,45 +849,328 @@ fn apply_screening_result(
     let diag_cb = st.diag_cb.clone();
     let yt_cb = st.yt_proxy_cb.clone();
 
-    let apply = match res.diagnosis {
+    match res.diagnosis {
         NetworkDiagnosis::DpiBypassActive => {
             st.snapshot.state = "active";
             st.learner
                 .reset_baseline(res.winning_preset, res.winning_cascade.clone());
             st.snapshot.mutations_count = 0;
-            if vela_dpi::current_dpi_user_overrides().has_custom_dsl() {
-                None
-            } else {
-                st.apply_cb
-                    .clone()
-                    .map(|cb| (cb, res.winning_preset, res.winning_cascade))
+            if accepted {
+                st.snapshot.decision = Decision::Selected;
             }
+        }
+        NetworkDiagnosis::DnsFailed | NetworkDiagnosis::CheckIncomplete => {
+            st.snapshot.state = "inconclusive";
+            st.snapshot.active_label.clear();
+            st.snapshot.synthesized_args.clear();
         }
         NetworkDiagnosis::Offline => {
             st.snapshot.state = "offline";
-            None
         }
         NetworkDiagnosis::TspuThrottled16Kb
         | NetworkDiagnosis::TspuHardBlock
         | NetworkDiagnosis::RegionalWhitelist => {
             st.snapshot.state = "warp_recommended";
-            None
         }
         NetworkDiagnosis::Idle | NetworkDiagnosis::Probing => {
             st.snapshot.state = "idle";
-            None
         }
-    };
-    Some((apply, diag_cb, yt_cb))
+    }
+    drop(st);
+    if let Some(cb) = yt_cb
+        && (yt_proxy.is_some() || diag == NetworkDiagnosis::DpiBypassActive)
+    {
+        cb(yt_proxy);
+    }
+    if let Some(cb) = diag_cb {
+        cb(diag);
+    }
+    if diag == NetworkDiagnosis::DpiBypassActive {
+        state_arc.lock().snapshot.active_since = Some(Instant::now());
+    }
 }
 
-fn escape_json(raw: &str) -> String {
-    crate::probe::escape_json_str(raw)
+fn escape_json(raw: &str) -> std::borrow::Cow<'_, str> {
+    // UTF-8 bytes above ASCII are never JSON control characters.
+    if raw.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\')) {
+        std::borrow::Cow::Owned(crate::probe::escape_json_str(raw))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
 }
+
+#[cfg(test)]
+#[path = "quality_tests.rs"]
+mod quality_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_dns_overlap_requires_live_dpi_only_vpn() {
+        let ctrl = AutopilotController::new();
+        assert!(!ctrl.can_overlap_control_dns("wifi_1_b4_vpn"));
+        let ctrl = ctrl.with_dpi_only_check(|| true);
+        assert!(ctrl.can_overlap_control_dns("wifi_1_b4_vpn"));
+        assert!(ctrl.can_overlap_control_dns("cell_1_b4_vpn"));
+        assert!(!ctrl.can_overlap_control_dns("cell_1_b4_standalone"));
+        assert!(!ctrl.can_overlap_control_dns("default"));
+        let ctrl = ctrl.with_dpi_only_check(|| false);
+        assert!(!ctrl.can_overlap_control_dns("cell_1_b4_vpn"));
+    }
+
+    #[test]
+    fn cancelled_session_stays_idle_on_monitor_ticks() {
+        let ctrl = AutopilotController::new();
+        ctrl.set_apply_callback(Arc::new(|_, _, _| panic!("cancelled strategy applied")));
+        ctrl.set_diagnosis_callback(Arc::new(|_| panic!("cancelled diagnosis applied")));
+        for state in ["active", "warp_recommended", "probing", "offline", "inconclusive"] {
+            let (tx, rx) = watch::channel(false);
+            {
+                let mut st = ctrl.state.lock();
+                st.cancel_tx = Some(tx);
+                st.snapshot = AutopilotSnapshot {
+                    state,
+                    diagnosis: NetworkDiagnosis::DpiBypassActive,
+                    active_label: "old".into(),
+                    from_cache: true,
+                    recommend_warp: state == "warp_recommended",
+                    handshake_ms: 87,
+                    network_key: "wifi_previous".into(),
+                    synthesized_args: "previous".into(),
+                    ..AutopilotSnapshot::default()
+                };
+            }
+            ctrl.cancel_probe();
+            assert!(*rx.borrow());
+            for enabled in [false, true, true] {
+                let status = ctrl.tick_and_snapshot_json(DpiCounterSample::default(), enabled);
+                assert_eq!(status, AutopilotSnapshot::default().to_json(), "after {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_clears_live_video_proxy_but_keeps_warm_start_entry() {
+        let ctrl = AutopilotController::new();
+        let preset = DpiProfilePreset::AutoBalanced;
+        let cfg = ProbeConfig::production_default("wifi_1", "wifi", false, preset);
+        let path = std::env::temp_dir().join(format!("vela-cancel-video-{}.tsv", std::process::id()));
+        let proxy = Some(Ipv4Addr::new(192, 0, 2, 1));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&events);
+        let state = Arc::downgrade(&ctrl.state);
+        ctrl.set_youtube_proxy_callback(Arc::new(move |ip| {
+            assert!(state.upgrade().unwrap().try_lock().is_some());
+            received.lock().push(ip);
+        }));
+        {
+            let mut st = ctrl.state.lock();
+            st.store_path = Some(path.clone());
+            st.store.record_success(crate::triplet_store::StrategyTripletRecord {
+                network_key: cfg.network_key.clone(),
+                isp_asn: cfg.isp_asn.clone(),
+                preset,
+                genome: preset.build_cascade()[0].clone(),
+                score_bps: 100,
+                handshake_ms: 20,
+                updated_epoch_ms: 1000,
+                quality: Default::default(),
+                consecutive_failures: 0,
+                verified_yt_proxy_v4: proxy,
+                synthesized_dsl: String::new(),
+                backups: None,
+                tspu_signature: String::new(),
+            });
+        }
+        let (_, _, cancelled) = ctrl.begin_probe(&path, &cfg);
+        ctrl.cancel_probe();
+        assert!(*cancelled.borrow());
+        assert_eq!(ctrl.state.lock().snapshot.cached_triplets, 1);
+        let _restart = ctrl.begin_probe(&path, &cfg);
+        assert_eq!(*events.lock(), [proxy, None, proxy]);
+    }
+
+    #[test]
+    fn handover_clears_previous_metrics_and_rejects_late_results() {
+        let ctrl = AutopilotController::new();
+        ctrl.set_apply_callback(Arc::new(|_, _, _| panic!("obsolete cascade applied")));
+        ctrl.set_youtube_proxy_callback(Arc::new(|ip| assert!(ip.is_none())));
+        let diagnoses = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&diagnoses);
+        let transition = Arc::clone(&ctrl.transition);
+        ctrl.set_diagnosis_callback(Arc::new(move |diag| {
+            assert!(transition.try_lock().is_none());
+            received.lock().push(diag);
+        }));
+        let preset = DpiProfilePreset::AutoBalanced;
+        let tmp = std::env::temp_dir().join(format!(
+            "vela-autopilot-handover-{}.tsv",
+            std::process::id()
+        ));
+        let path = tmp.as_path();
+        assert!(!path.exists());
+        let wifi = ProbeConfig::production_default("wifi", "AS1", false, preset);
+        let mobile = ProbeConfig::production_default("mobile", "AS1", true, preset);
+        let (old_id, old_store, old_cancel) = ctrl.begin_probe(path, &wifi);
+        {
+            let mut st = ctrl.state.lock();
+            st.store.record_success(crate::triplet_store::StrategyTripletRecord {
+                network_key: wifi.network_key.clone(),
+                isp_asn: wifi.isp_asn.clone(),
+                preset,
+                genome: preset.build_cascade()[0].clone(),
+                score_bps: 700,
+                handshake_ms: 80,
+                updated_epoch_ms: 1000,
+                quality: Default::default(),
+                consecutive_failures: 0,
+                verified_yt_proxy_v4: None,
+                synthesized_dsl: "previous args".into(),
+                backups: None,
+                tspu_signature: "previous profile".into(),
+            });
+            st.snapshot.active_label = "previous result".into();
+            st.snapshot.synthesized_args = "previous args".into();
+            st.snapshot.tspu_profile = "previous profile".into();
+            st.snapshot.score_bps = 700;
+            st.snapshot.handshake_ms = 80;
+            st.snapshot.probe_rx_bytes = 900;
+            st.snapshot.elapsed_ms = 100;
+            st.snapshot.mutations_count = 2;
+            st.snapshot.from_cache = true;
+        }
+        let proxy_events = Arc::new(Mutex::new(Vec::new()));
+        let observed = proxy_events.clone();
+        ctrl.set_youtube_proxy_callback(Arc::new(move |ip| observed.lock().push(ip)));
+        let (new_id, new_store, _) = ctrl.begin_probe(path, &mobile);
+        assert_eq!(*proxy_events.lock(), [None]);
+        assert!(*old_cancel.borrow());
+        let result = ScreeningResult {
+            diagnosis: NetworkDiagnosis::Offline,
+            winning_preset: preset,
+            winning_cascade: Vec::new(),
+            synthesized_args: String::new(),
+            tspu_profile: String::new(),
+            score_bps: 0,
+            handshake_ms: 0,
+            probe_rx_bytes: 0,
+            recommend_warp: false,
+            from_cache: false,
+            elapsed_ms: 120,
+            verified_youtube_proxy_v4: None,
+        };
+        let obsolete = ScreeningResult {
+            diagnosis: NetworkDiagnosis::DpiBypassActive,
+            winning_cascade: preset.build_cascade(),
+            verified_youtube_proxy_v4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            ..result.clone()
+        };
+        apply_screening_result(
+            &ctrl.transition, &ctrl.state, &ctrl.probe_gen, old_id, path, old_store, obsolete,
+        );
+        assert!(diagnoses.lock().is_empty());
+        assert_eq!(*proxy_events.lock(), [None]);
+        assert!(!path.exists());
+        {
+            let st = ctrl.state.lock();
+            let snap = &st.snapshot;
+            assert_eq!(snap.state, "probing");
+            assert_eq!(snap.network_key, "mobile");
+            assert_eq!(snap.isp_asn, "AS1");
+            assert!(snap.active_label.is_empty());
+            assert!(snap.synthesized_args.is_empty());
+            assert!(snap.tspu_profile.is_empty());
+            assert_eq!(snap.score_bps, 0);
+            assert_eq!(snap.handshake_ms, 0);
+            assert_eq!(snap.probe_rx_bytes, 0);
+            assert_eq!(snap.elapsed_ms, 0);
+            assert_eq!(snap.mutations_count, 0);
+            assert!(!snap.from_cache);
+            assert!(st.cancel_tx.is_some());
+        }
+        apply_screening_result(
+            &ctrl.transition, &ctrl.state, &ctrl.probe_gen, new_id, path, new_store, result,
+        );
+        std::fs::remove_file(&tmp).expect("remove test triplet store");
+        assert_eq!(*diagnoses.lock(), [NetworkDiagnosis::Offline]);
+        let st = ctrl.state.lock();
+        assert_eq!(st.snapshot.state, "offline");
+        assert_eq!(st.snapshot.elapsed_ms, 120);
+        assert!(st.cancel_tx.is_none());
+    }
+
+    #[test]
+    fn incomplete_background_recheck_keeps_active_strategy_and_retries_once() {
+        let ctrl = AutopilotController::new();
+        let path = std::env::temp_dir().join(format!("vela-retry-{}.tsv", std::process::id()));
+        let preset = DpiProfilePreset::AutoBalanced;
+        let cfg = ProbeConfig::production_default("wifi_1", "wifi", false, preset);
+        let (id, store, _rx) = ctrl.begin_probe(&path, &cfg);
+        {
+            let mut st = ctrl.state.lock();
+            st.snapshot.state = "active";
+            st.snapshot.active_label = "known".into();
+            st.snapshot.handshake_ms = 56;
+            st.snapshot.diagnosis = NetworkDiagnosis::DpiBypassActive;
+        }
+        let failure = ScreeningResult {
+            diagnosis: NetworkDiagnosis::DnsFailed,
+            winning_preset: preset,
+            winning_cascade: Vec::new(),
+            synthesized_args: String::new(),
+            tspu_profile: String::new(),
+            score_bps: 0,
+            handshake_ms: 0,
+            probe_rx_bytes: 0,
+            recommend_warp: false,
+            from_cache: false,
+            elapsed_ms: 120,
+            verified_youtube_proxy_v4: None,
+        };
+        apply_screening_result(&ctrl.transition, &ctrl.state, &ctrl.probe_gen, id, &path, store, failure);
+        let later = Instant::now() + std::time::Duration::from_secs(11);
+        {
+            let mut st = ctrl.state.lock();
+            assert_eq!(st.snapshot.state, "active");
+            assert_eq!(st.snapshot.active_label, "known");
+            assert_eq!(st.snapshot.handshake_ms, 56);
+            assert!(st.cancel_tx.is_none());
+            assert!(!st.recheck.due(Instant::now()));
+            assert!(st.recheck.due(later));
+            st.recheck = Recheck::Spent;
+            st.recheck.schedule(later);
+            assert!(!st.recheck.due(later + std::time::Duration::from_secs(20)));
+            st.recheck = Recheck::Pending(later);
+        }
+        ctrl.cancel_probe();
+        assert!(!ctrl.state.lock().recheck.due(later));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn mutation_clears_metrics_measured_on_previous_strategy() {
+        let ctrl = AutopilotController::new();
+        {
+            let mut st = ctrl.state.lock();
+            st.snapshot.state = "active";
+            st.snapshot.handshake_ms = 45;
+            st.snapshot.probe_rx_bytes = 26000;
+            st.snapshot.score_bps = 123456;
+            st.snapshot.from_cache = true;
+        }
+        ctrl.tick_and_snapshot_json(DpiCounterSample::default(), true);
+        ctrl.tick_and_snapshot_json(DpiCounterSample {
+            total_connections: 5, throttled_16kb_flows: 3, ..DpiCounterSample::default()
+        }, true);
+        let st = ctrl.state.lock();
+        assert!(st.snapshot.mutations_count > 0);
+        assert_eq!(st.snapshot.handshake_ms, 0);
+        assert_eq!(st.snapshot.probe_rx_bytes, 0);
+        assert_eq!(st.snapshot.score_bps, 0);
+        assert!(!st.snapshot.from_cache);
+    }
 
     #[test]
     fn snapshot_json_contains_expected_fields() {
@@ -619,6 +1179,25 @@ mod tests {
         assert!(json.contains("\"state\":\"idle\""));
         assert!(json.contains("\"recommendWarp\":false"));
         assert!(json.contains("\"cachedTriplets\":0"));
+        assert!(json.contains("\"videoTcpSeen\":false"));
+    }
+
+    #[test]
+    fn video_telemetry_is_scoped_to_the_active_strategy() {
+        let start = Instant::now();
+        let mut snap = AutopilotSnapshot {
+            state: "active",
+            active_since: Some(start),
+            ..AutopilotSnapshot::default()
+        };
+        let observed = start + std::time::Duration::from_millis(1);
+        vela_dpi::note_video_tcp_transfer(observed);
+        assert!(snap.to_json().contains("\"videoTcpSeen\":true"));
+        snap.state = "probing";
+        assert!(snap.to_json().contains("\"videoTcpSeen\":false"));
+        snap.state = "active";
+        snap.active_since = Some(observed);
+        assert!(snap.to_json().contains("\"videoTcpSeen\":false"));
     }
 
     #[test]
@@ -638,9 +1217,11 @@ mod tests {
                 score_bps: 2_000_000,
                 handshake_ms: 45,
                 updated_epoch_ms: 1_000,
+                quality: Default::default(),
                 consecutive_failures: 0,
                 verified_yt_proxy_v4: None,
                 synthesized_dsl: String::new(),
+                backups: None,
                 tspu_signature: String::new(),
             });
             let _ = st.store.save_to_path(&tmp);
@@ -650,6 +1231,10 @@ mod tests {
             st.snapshot.cached_triplets = st.store.entry_count();
         }
         assert!(tmp.exists());
+        ctrl.cancel_probe();
+        assert!(tmp.exists());
+        assert_eq!(ctrl.state.lock().store.entry_count(), 1);
+        assert_eq!(ctrl.state.lock().snapshot.cached_triplets, 1);
         ctrl.clear_cache();
         assert!(!tmp.exists());
         let json = ctrl.tick_and_snapshot_json(DpiCounterSample::default(), true);
@@ -820,6 +1405,17 @@ mod pack_v29_tests {
         assert!(is_v2);
         assert_eq!(args, "-r1+s\n-s0+sm");
         assert_eq!(domains, vec!["youtube.com", "googlevideo.com"]);
+    }
+
+    #[test]
+    fn snapshot_borrows_plain_fields_and_preserves_every_json_escape() {
+        for plain in ["", "wifi_1_vpn", "Проверка сети 🌐", "a/b"] {
+            assert!(matches!(escape_json(plain), std::borrow::Cow::Borrowed(_)));
+        }
+        for byte in 0..=127u8 {
+            let value = format!("тест{}ok", char::from(byte));
+            assert_eq!(escape_json(&value), crate::probe::escape_json_str(&value));
+        }
     }
 
     #[test]

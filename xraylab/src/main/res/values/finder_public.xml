@@ -1,0 +1,24 @@
+<resources>
+    <string name="fg_query">Search GitHub</string>
+    <string name="fg_allowlists">Allowlists</string>
+    <string name="fg_privacy">Only the search terms in this field go to GitHub. Leave it empty to find allowlist subscriptions.</string>
+    <string name="fg_search">Search on GitHub</string>
+    <string name="fg_relevance">Relevance</string>
+    <string name="fg_recent">Recent</string>
+    <string name="fg_stars">Stars</string>
+    <string name="fg_found">Repositories found · %1$d</string>
+    <string name="fg_empty">No repositories found. Try different words.</string>
+    <string name="fg_disclaimer">The date is for the repository. An author’s label does not guarantee a connection on your network.</string>
+    <string name="fg_metadata">Updated %1$s · Stars %2$d</string>
+    <string name="fg_marked">Author mentions allowlists</string>
+    <string name="fg_open">View files from README</string>
+    <string name="fg_pick_file">Choose a file to download and preview. You can decide whether to add it afterwards.</string>
+    <string name="fg_preview">Preview file</string>
+    <string name="fg_compatible">Compatible profiles · %1$d · New · %2$d</string>
+    <string name="fg_skipped">Duplicates · %1$d · Skipped · %2$d</string>
+    <string name="fg_truncated">Profile limit reached. Showing the first %1$d.</string>
+    <string name="fg_known">This subscription is already in your catalog.</string>
+    <string name="fg_full">No subscription slots available.</string>
+    <string name="fg_trust">Only add a subscription if you trust its publisher.</string>
+    <string name="fg_add">Add subscription</string>
+</resources>

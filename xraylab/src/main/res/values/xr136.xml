@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xr_sources">Subscriptions</string>
+    <string name="xr_hide_sources">Hide subscriptions</string>
+    <string name="xr_add">Add</string>
+    <string name="xr_txt">Choose file</string>
+    <string name="xr_unique">Unique profiles %1$d\nDuplicates across sources %2$d</string>
+    <string name="xr_source">%1$d · %2$s</string>
+    <string name="xr_local">Local profiles</string>
+    <string name="xr_source_total">Profiles %1$d</string>
+    <string name="xr_all_profiles">All profiles</string>
+    <string name="xr_refresh_all">Update all</string>
+    <string name="xr_show_profiles">Profiles</string>
+    <string name="xr_clear_all">Delete all</string>
+    <string name="xr_remove_source">Delete this source?</string>
+    <string name="xr_remove_info">Profiles from other sources will remain available, including shared profiles.</string>
+    <string name="xr_attempts">Attempts on last update %1$d</string>
+    <string name="xr_retry_at">Update failed. Automatic updates can resume after %1$s. You can try again manually now.</string>
+    <string name="xr_manager_result">New profiles %1$d\nDuplicates in this batch %2$d</string>
+    <string name="xr_failed_sources">Sources with errors %1$d</string>
+    <string name="xr_txt_skipped">Skipped %1$d</string>
+    <string name="xr_manager_skipped">Skipped excluding duplicates · %1$d</string>
+    <string name="xr_txt_happ">Happ Crypt links %1$d · Open these in Happ</string>
+    <string name="xr_close_preview">Close</string>
+</resources>

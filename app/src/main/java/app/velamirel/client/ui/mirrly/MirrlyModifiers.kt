@@ -106,7 +106,7 @@ fun Modifier.velaFocusBorder(
     val effectiveWidth = if (focused) widthDp.dp else idleWidth
     this
         .onFocusChanged { focused = it.isFocused }
-        .border(effectiveWidth, effectiveColor, shape)
+        .then(if (effectiveWidth > 0.dp) Modifier.border(effectiveWidth, effectiveColor, shape) else Modifier)
 }
 
 /**

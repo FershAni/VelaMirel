@@ -3,12 +3,15 @@ package app.velamirel.client.warp
 import android.content.Context
 import android.os.Build
 import app.velamirel.client.core.AwgEnrollmentResult
+import app.velamirel.client.core.AwgTrafficState
 import app.velamirel.client.core.MasqueStatusSnapshot
 import app.velamirel.client.core.TunWarpConfigPayload
 import app.velamirel.client.core.TunnelRoutingMode
 import app.velamirel.client.core.VelaNative
+import app.velamirel.client.core.warpFailureCode
 import app.velamirel.client.settings.VelaSettingsStore
 import app.velamirel.client.settings.VelaTuningSettings
+import app.velamirel.client.vpn.PhysicalNetworkTracker
 import app.velamirel.client.vpn.VelaVpnService
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
@@ -24,6 +27,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal enum class StoredWarpIdentity { MISSING, UNREADABLE, PRESENT }
+
+internal fun storedWarpIdentity(saved: String?, encrypted: Boolean): StoredWarpIdentity = when {
+    !saved.isNullOrBlank() -> StoredWarpIdentity.PRESENT
+    encrypted -> StoredWarpIdentity.UNREADABLE
+    else -> StoredWarpIdentity.MISSING
+}
+
+internal enum class MasqueInspection { VALID, REJECTED, UNKNOWN }
+
+/** A missing or malformed JNI reply is not a rejection of the saved identity. */
+internal fun masqueInspection(envelope: String?): MasqueInspection {
+    if (envelope.isNullOrBlank()) return MasqueInspection.UNKNOWN
+    val ok = runCatching { JsonParser.parseString(envelope).asJsonObject.get("ok")?.asJsonPrimitive }
+        .getOrNull()?.takeIf { it.isBoolean } ?: return MasqueInspection.UNKNOWN
+    return if (ok.asBoolean) MasqueInspection.VALID else MasqueInspection.REJECTED
+}
+
 data class WarpUiState(
     val mode: TunnelRoutingMode = TunnelRoutingMode.HYBRID_WARP_SPLIT,
     val awgEnrolled: Boolean = false,
@@ -34,7 +55,13 @@ data class WarpUiState(
     val masqueStatus: MasqueStatusSnapshot? = null,
     val customAwgSummary: CustomAwgSummary? = null,
     val lastError: String? = null,
-)
+    val runtimeMode: TunnelRoutingMode? = null,
+    val awgTraffic: AwgTrafficState = AwgTrafficState.NO_DATA,
+) {
+    internal val awgUnanswered: Boolean
+        get() = runtimeMode == TunnelRoutingMode.FULL_WARP_AWG &&
+            (awgTraffic == AwgTrafficState.STALLED || awgTraffic == AwgTrafficState.NO_RX)
+}
 
 sealed class CustomAwgImportOutcome {
     data class Success(
@@ -43,6 +70,25 @@ sealed class CustomAwgImportOutcome {
     ) : CustomAwgImportOutcome()
 
     data class Error(val code: String) : CustomAwgImportOutcome()
+}
+
+/** Only guard publication. Keystore and preferences must stay outside this lock. */
+internal class AwgSummaryPublication(private val state: MutableStateFlow<WarpUiState>) {
+    private var generation = 0L
+
+    @Synchronized
+    fun beginRead(): Long = ++generation
+
+    @Synchronized
+    fun finishRead(request: Long, summary: CustomAwgSummary?) {
+        if (request == generation) state.update { it.copy(customAwgSummary = summary) }
+    }
+
+    @Synchronized
+    fun profileChanged(summary: CustomAwgSummary?) {
+        generation++
+        state.update { it.copy(customAwgSummary = summary, lastError = if (summary != null) null else it.lastError) }
+    }
 }
 
 /**
@@ -60,6 +106,7 @@ object VelaWarpController {
 
     private val _state = MutableStateFlow(WarpUiState())
     val state: StateFlow<WarpUiState> = _state.asStateFlow()
+    private val customSummary = AwgSummaryPublication(_state)
 
     fun loadSavedState(context: Context): TunnelRoutingMode {
         val appCtx = context.applicationContext
@@ -67,31 +114,49 @@ object VelaWarpController {
         val mode = TunnelRoutingMode.fromKey(prefs.getString(PREF_ROUTING_MODE, null))
         val hasAwg = WarpCredentialStore.hasAwgIdentity(appCtx)
         val hasMasque = WarpCredentialStore.hasMasqueIdentity(appCtx)
-        val customSummary = loadCustomAwgSummary(appCtx)
         _state.update {
             it.copy(
                 mode = mode,
                 awgEnrolled = hasAwg,
                 masqueEnrolled = hasMasque,
-                customAwgSummary = customSummary,
             )
+        }
+        val request = customSummary.beginRead()
+        if (WarpCredentialStore.hasCustomAwgProfile(appCtx)) {
+            // Metadata alone can survive a lost key. Only publish the actual readable profile.
+            scope.launch {
+                val verified = runCatching { loadCustomAwgProfile(appCtx)?.toSummary() }.getOrNull()
+                customSummary.finishRead(request, verified)
+            }
+        } else {
+            customSummary.finishRead(request, null)
         }
         return mode
     }
 
-    fun loadCustomAwgSummary(context: Context): CustomAwgSummary? {
-        val raw = WarpCredentialStore.loadCustomAwgSummaryJson(context.applicationContext) ?: return null
-        return runCatching {
-            gson.fromJson(raw, CustomAwgSummary::class.java)
-        }.getOrNull()?.takeIf { it.endpoint.isNotBlank() }
-    }
-
     fun loadCustomAwgProfile(context: Context): CustomAwgProfile? {
         val raw = WarpCredentialStore.loadCustomAwgProfileJson(context.applicationContext) ?: return null
-        return runCatching {
-            gson.fromJson(raw, CustomAwgProfile::class.java)
-        }.getOrNull()?.takeIf { it.privateKey.isNotBlank() && it.peerPublicKey.isNotBlank() && it.endpoint.isNotBlank() }
+        return decodeCustomAwgProfile(raw)
     }
+
+    private val customAwgTextFields = setOf(
+        "label", "privateKey", "peerPublicKey", "presharedKey", "addressV4", "addressV6",
+        "endpoint", "dns", "clientId", "i1", "i2", "i3", "i4", "i5",
+    )
+
+    // Missing optional fields use the profile constructor defaults. Explicit nulls would
+    // override those defaults, including values used only later by buildTunWarpPayload.
+    internal fun decodeCustomAwgProfile(raw: String): CustomAwgProfile? = runCatching {
+        val record = JsonParser.parseString(raw).asJsonObject
+        if (customAwgTextFields.any { field ->
+                val value = record.get(field)
+                value != null && (!value.isJsonPrimitive || !value.asJsonPrimitive.isString)
+            }
+        ) return@runCatching null
+        gson.fromJson(record, CustomAwgProfile::class.java)?.takeIf {
+            it.privateKey.isNotBlank() && it.peerPublicKey.isNotBlank() && it.endpoint.isNotBlank()
+        }
+    }.getOrNull()
 
     fun importCustomAwgConfig(
         context: Context,
@@ -108,12 +173,13 @@ object VelaWarpController {
                     return CustomAwgImportOutcome.Error("keystore_failed")
                 }
                 val summary = parsed.profile.toSummary()
+                app.velamirel.client.core.ProtocolHistory.replaceProfile(appCtx)
                 WarpCredentialStore.saveCustomAwgSummaryJson(appCtx, gson.toJson(summary))
                 if (enableImmediately) {
                     val cur = VelaSettingsStore.load(appCtx)
                     VelaSettingsStore.save(appCtx, cur.copy(customAwgConfigEnabled = true))
                 }
-                _state.update { it.copy(customAwgSummary = summary, lastError = null) }
+                customSummary.profileChanged(summary)
                 if (VelaVpnService.isRunning.value) {
                     VelaVpnService.onLiveTuningChanged(appCtx)
                 }
@@ -125,12 +191,13 @@ object VelaWarpController {
     fun deleteCustomAwgConfig(context: Context) {
         val appCtx = context.applicationContext
         WarpCredentialStore.clearCustomAwgProfile(appCtx)
+        app.velamirel.client.core.ProtocolHistory.replaceProfile(appCtx)
         WarpCredentialStore.clearCustomAwgSummary(appCtx)
         val cur = VelaSettingsStore.load(appCtx)
         if (cur.customAwgConfigEnabled) {
             VelaSettingsStore.save(appCtx, cur.copy(customAwgConfigEnabled = false))
         }
-        _state.update { it.copy(customAwgSummary = null) }
+        customSummary.profileChanged(null)
         if (VelaVpnService.isRunning.value) {
             VelaVpnService.onLiveTuningChanged(appCtx)
         }
@@ -159,16 +226,52 @@ object VelaWarpController {
         _state.update { it.copy(mode = mode, lastError = null) }
     }
 
+    internal fun syncTuningForManualModeSelection(
+        current: VelaTuningSettings,
+        mode: TunnelRoutingMode,
+        isMobile: Boolean,
+    ): VelaTuningSettings {
+        val nextOpMode = when (mode) {
+            TunnelRoutingMode.DPI_ONLY -> "dpi_only"
+            TunnelRoutingMode.HYBRID_WARP_SPLIT -> "auto_mixed"
+            TunnelRoutingMode.FULL_WARP_AWG,
+            TunnelRoutingMode.FULL_WARP_MASQUE,
+            -> "warp_only"
+        }
+        var updated = if (current.engineOperatingMode != nextOpMode) {
+            current.copy(engineOperatingMode = nextOpMode)
+        } else {
+            current
+        }
+        if (updated.modeSplitByNetwork) {
+            updated = if (isMobile) {
+                if (updated.mobileRoutingMode != mode.key) updated.copy(mobileRoutingMode = mode.key) else updated
+            } else {
+                if (updated.wifiRoutingMode != mode.key) updated.copy(wifiRoutingMode = mode.key) else updated
+            }
+        }
+        return updated
+    }
+
     fun setMode(context: Context, mode: TunnelRoutingMode) {
         val appCtx = context.applicationContext
+        val cur = VelaSettingsStore.load(appCtx)
+        val isMobile = if (VelaVpnService.isRunning.value) {
+            VelaVpnService.currentNetworkContext().first
+        } else {
+            PhysicalNetworkTracker.detectActivePhysicalLinkFlags(appCtx).first
+        }
+        val updated = syncTuningForManualModeSelection(cur, mode, isMobile)
+        if (updated != cur) {
+            VelaSettingsStore.save(appCtx, updated)
+        }
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(PREF_ROUTING_MODE, mode.key)
             .apply()
         _state.update { it.copy(mode = mode, lastError = null) }
-        scope.launch {
-            VelaVpnService.onLiveRoutingModeChanged(appCtx, mode)
-        }
+        // The service assigns the generation before dispatching I/O. Preserve selection order.
+        VelaVpnService.onLiveRoutingModeChanged(appCtx, mode)
     }
 
     fun refreshIdentity(context: Context) {
@@ -188,7 +291,7 @@ object VelaWarpController {
                         enrolling = false,
                         awgEnrolled = hasAwg,
                         masqueEnrolled = hasMasque,
-                        lastError = if (!anyUpdated) "WARP enroll pending network" else null,
+                        lastError = if (!anyUpdated) it.lastError ?: "WARP enroll pending network" else null,
                     )
                 }
             }
@@ -200,42 +303,51 @@ object VelaWarpController {
 
     suspend fun ensureAwgIdentity(context: Context): AwgEnrollmentResult? = enrollMutex.withLock {
         val appCtx = context.applicationContext
-        WarpCredentialStore.loadAwgIdentityJson(appCtx)?.let { savedJson ->
-            val parsed = VelaNative.parseAwgEnrollmentJson(savedJson)
-            if (parsed != null && parsed.privateKey.isNotBlank()) {
-                _state.update { it.copy(awgEnrolled = true) }
-                return@withLock parsed
+        val saved = WarpCredentialStore.loadAwgIdentityJson(appCtx)
+        when (storedWarpIdentity(saved, WarpCredentialStore.hasAwgIdentity(appCtx))) {
+            StoredWarpIdentity.MISSING -> return@withLock enrollAwgLocked(appCtx)
+            StoredWarpIdentity.PRESENT -> {
+                val parsed = VelaNative.parseAwgEnrollmentJson(saved)
+                if (parsed != null && parsed.privateKey.isNotBlank()) {
+                    _state.update { it.copy(awgEnrolled = true, lastError = null) }
+                    return@withLock parsed
+                }
             }
+            StoredWarpIdentity.UNREADABLE -> Unit
         }
-        return@withLock enrollAwgLocked(appCtx)
+        // Only an explicit user refresh can replace an unreadable stored identity.
+        _state.update { it.copy(lastError = "warp_storage_read") }
+        null
     }
 
     suspend fun ensureMasqueIdentityJson(context: Context): String? = enrollMutex.withLock {
         val appCtx = context.applicationContext
         val saved = WarpCredentialStore.loadMasqueIdentityJson(appCtx)?.takeIf { it.isNotBlank() }
+        if (storedWarpIdentity(saved, WarpCredentialStore.hasMasqueIdentity(appCtx)) == StoredWarpIdentity.UNREADABLE) {
+            _state.update { it.copy(lastError = "warp_storage_read") }
+            return@withLock null
+        }
         if (saved != null) {
             if (!MasqueNativeEngine.ensureLoaded()) {
+                _state.update { it.copy(lastError = "warp_engine_load") }
                 return@withLock null
             }
-            val inspectedRaw = runCatching { MasqueNativeEngine.nativeInspectIdentity(saved) }.getOrNull()
-            val parsedObj = inspectedRaw?.let {
-                runCatching { JsonParser.parseString(it).takeIf { el -> el.isJsonObject }?.asJsonObject }.getOrNull()
+            val inspected = runCatching { MasqueNativeEngine.nativeInspectIdentity(saved) }.getOrNull()
+            when (masqueInspection(inspected)) {
+                MasqueInspection.VALID -> {
+                    _state.update { it.copy(masqueEnrolled = true, lastError = null) }
+                    return@withLock saved
+                }
+                MasqueInspection.UNKNOWN -> {
+                    _state.update { it.copy(lastError = "masque_inspect") }
+                    return@withLock null
+                }
+                MasqueInspection.REJECTED -> {
+                    // The encrypted record is replaced only by a successful save, never cleared on failure.
+                    VelaNative.appendHostLog("masque", "cached identity rejected; re-enrolling")
+                    _state.update { it.copy(masqueEnrolled = false) }
+                }
             }
-            val ok = parsedObj?.get("ok")?.let { runCatching { it.asBoolean }.getOrDefault(false) } ?: false
-            if (ok) {
-                _state.update { it.copy(masqueEnrolled = true) }
-                return@withLock saved
-            }
-            val errMsg = parsedObj?.get("error")?.let { runCatching { it.asString }.getOrNull() }
-                ?.takeIf { it.isNotBlank() } ?: "inspect_null"
-            VelaNative.appendHostLog("masque", "cached identity rejected ($errMsg); re-enrolling")
-            val reenrolled = enrollMasqueLocked(appCtx)
-            if (reenrolled != null) {
-                return@withLock reenrolled
-            }
-            WarpCredentialStore.clearMasqueIdentity(appCtx)
-            _state.update { it.copy(masqueEnrolled = false) }
-            return@withLock null
         }
         return@withLock enrollMasqueLocked(appCtx)
     }
@@ -244,7 +356,10 @@ object VelaWarpController {
         val appCtx = context.applicationContext
         scope.launch {
             val res = enrollMutex.withLock {
-                val idJson = WarpCredentialStore.loadMasqueIdentityJson(appCtx) ?: enrollMasqueLocked(appCtx)
+                val stored = WarpCredentialStore.loadMasqueIdentityJson(appCtx)
+                val idJson = if (storedWarpIdentity(stored, WarpCredentialStore.hasMasqueIdentity(appCtx)) ==
+                    StoredWarpIdentity.MISSING
+                ) enrollMasqueLocked(appCtx) else stored
                 if (idJson.isNullOrBlank() || !MasqueNativeEngine.ensureLoaded()) {
                     false to "MASQUE identity unavailable"
                 } else {
@@ -261,7 +376,7 @@ object VelaWarpController {
             if (res.first && VelaVpnService.isRunning.value && _state.value.mode == TunnelRoutingMode.FULL_WARP_MASQUE) {
                 VelaVpnService.onLiveRoutingModeChanged(appCtx, _state.value.mode, forceRestart = true)
             }
-            onDone(res.first, res.second)
+            onDone(res.first, null)
         }
     }
 
@@ -286,22 +401,27 @@ object VelaWarpController {
             if (res.first && VelaVpnService.isRunning.value && _state.value.mode == TunnelRoutingMode.FULL_WARP_MASQUE) {
                 VelaVpnService.onLiveRoutingModeChanged(appCtx, _state.value.mode, forceRestart = true)
             }
-            onDone(res.first, res.second)
+            onDone(res.first, null)
         }
     }
 
     fun updateRuntimeTelemetry(
+        runtimeMode: TunnelRoutingMode?,
         warpPhase: Int,
         awgConnected: Boolean,
         masqueStatus: MasqueStatusSnapshot? = null,
         activeModeOverride: TunnelRoutingMode? = null,
+        awgTraffic: AwgTrafficState = AwgTrafficState.NO_DATA,
     ) {
         _state.update { cur ->
             cur.copy(
                 mode = activeModeOverride ?: cur.mode,
+                lastError = if (activeModeOverride != null && activeModeOverride != cur.mode) null else cur.lastError,
+                runtimeMode = runtimeMode,
                 warpPhase = warpPhase,
                 awgConnected = awgConnected,
                 masqueStatus = masqueStatus,
+                awgTraffic = if (runtimeMode == TunnelRoutingMode.FULL_WARP_AWG) awgTraffic else AwgTrafficState.NO_DATA,
             )
         }
     }
@@ -320,11 +440,13 @@ object VelaWarpController {
         ipv4Only: Boolean = false,
         customProfile: CustomAwgProfile? = null,
         customFallbackCfEndpoints: Boolean = true,
+        telegramWebViaAwg: Boolean = false,
     ): TunWarpConfigPayload {
         val rustModeCode = when (mode) {
             TunnelRoutingMode.HYBRID_WARP_SPLIT -> 1
             TunnelRoutingMode.FULL_WARP_AWG -> 2
-            TunnelRoutingMode.DPI_ONLY, TunnelRoutingMode.FULL_WARP_MASQUE -> 0
+            TunnelRoutingMode.DPI_ONLY -> if (telegramWebViaAwg) 3 else 0
+            TunnelRoutingMode.FULL_WARP_MASQUE -> 0
         }
         if (rustModeCode == 0) {
             return TunWarpConfigPayload(
@@ -357,13 +479,20 @@ object VelaWarpController {
                 isCloudflareAnycast = customProfile.isCloudflareWarp,
                 s1 = customProfile.s1,
                 s2 = customProfile.s2,
+                s3 = customProfile.s3,
+                s4 = customProfile.s4,
                 jc = customProfile.jc,
                 jmin = customProfile.jmin,
                 jmax = customProfile.jmax,
                 h1 = customProfile.h1,
+                h1Max = customProfile.effectiveH1Max(),
                 h2 = customProfile.h2,
+                h2Max = customProfile.effectiveH2Max(),
                 h3 = customProfile.h3,
+                h3Max = customProfile.effectiveH3Max(),
                 h4 = customProfile.h4,
+                h4Max = customProfile.effectiveH4Max(),
+                customDnsV4 = customProfile.firstDnsV4(),
                 customI1 = customProfile.i1,
                 customI2 = customProfile.i2,
                 customI3 = customProfile.i3,
@@ -420,10 +549,13 @@ object VelaWarpController {
     private data class Quad(val jc: Int, val jmin: Int, val jmax: Int, val disableJunk: Boolean)
 
     private fun enrollAwgLocked(appCtx: Context): AwgEnrollmentResult? {
-        val res = VelaNative.enrollWarpAwgIdentity(Build.MODEL ?: "Android") ?: return null
+        val res = VelaNative.enrollWarpAwgIdentity(Build.MODEL ?: "Android") ?: run {
+            _state.update { it.copy(lastError = "AWG enroll failed") }
+            return null
+        }
         if (!res.ok || res.privateKey.isBlank()) {
-            val err = res.error ?: "AWG enroll failed"
-            VelaNative.appendHostLog("awg", "enrollAwgLocked failed: $err")
+            val err = warpFailureCode(res.error)
+            VelaNative.appendHostLog("awg", "enrollAwgLocked failed")
             _state.update { it.copy(lastError = err) }
             return null
         }
@@ -437,17 +569,20 @@ object VelaWarpController {
 
     private fun enrollMasqueLocked(appCtx: Context): String? {
         if (!MasqueNativeEngine.ensureLoaded()) {
+            _state.update { it.copy(lastError = "warp_engine_load") }
             VelaNative.appendHostLog("masque", "libmasquevpn.so failed to load")
             return null
         }
         val raw = runCatching { MasqueNativeEngine.nativeRegisterFree(Build.MODEL ?: "Android") }.getOrNull()
         if (raw.isNullOrBlank()) {
+            _state.update { it.copy(lastError = "MASQUE enroll failed") }
             VelaNative.appendHostLog("masque", "nativeRegisterFree returned empty")
             return null
         }
         val (ok, err) = parseAndSaveMasqueEnvelope(appCtx, raw)
         if (!ok) {
-            VelaNative.appendHostLog("masque", "nativeRegisterFree rejected: ${err ?: "unknown"}")
+            _state.update { it.copy(lastError = err ?: "MASQUE enroll failed") }
+            VelaNative.appendHostLog("masque", "nativeRegisterFree rejected")
             return null
         }
         val saved = WarpCredentialStore.loadMasqueIdentityJson(appCtx)
@@ -487,10 +622,9 @@ object VelaWarpController {
                     return true to null
                 }
             }
-            val err = obj.get("error")?.let { runCatching { it.asString }.getOrNull() }
-                ?.takeIf { it.isNotBlank() } ?: "MASQUE enroll failed"
+            val err = warpFailureCode(obj.get("error")?.let { runCatching { it.asString }.getOrNull() })
             _state.update { it.copy(lastError = err) }
             false to err
-        }.getOrElse { false to it.message }
+        }.getOrElse { false to "MASQUE enroll failed" }
     }
 }

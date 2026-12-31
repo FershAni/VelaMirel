@@ -1,0 +1,37 @@
+<resources>
+    <string name="sni_custom">Custom domain</string>
+    <string name="sni_invalid">Enter a domain such as example.org without a scheme, path or port.</string>
+    <string name="sni_help">A manual SNI applies to all networks. In Auto, you can find and save separate domains for Wi-Fi and mobile data. Vela checks for a DNS response over MASQUE HTTP/2.</string>
+    <string name="sni_domain">Domain</string>
+
+    <string name="sni_search">Search by domain</string>
+    <string name="sni_all">All</string>
+    <string name="sni_ru">Russian</string>
+    <string name="sni_foreign">International</string>
+    <string name="sni_favorites">Favorites</string>
+    <string name="sni_mine">Mine</string>
+    <string name="sni_empty">No domains found</string>
+    <string name="sni_star_add">Add %1$s to favorites</string>
+    <string name="sni_star_remove">Remove %1$s from favorites</string>
+    <string name="sni_remove">Remove %1$s from my domains</string>
+
+    <string name="sni_check">Find a working SNI</string>
+    <string name="sni_stop">Stop search</string>
+    <string name="sni_check_auto">Select Auto to find an SNI.</string>
+    <string name="sni_saved">%1$s · Saved domain %2$s</string>
+    <string name="sni_reset">Reset result</string>
+    <string name="sni_wifi">Wi-Fi</string>
+    <string name="sni_mobile">Mobile network</string>
+    <string name="sni_progress">Checking %1$d of %2$d</string>
+    <string name="sni_found">%1$s · %2$d ms. Received a DNS response over MASQUE HTTP/2. Tap Save to keep this domain.</string>
+    <string name="sni_none">No DNS response over MASQUE within the time limit.</string>
+    <string name="sni_offline">Connect to Wi-Fi or a mobile network to find an SNI.</string>
+    <string name="sni_changed">The network or settings changed. Run the search again.</string>
+    <string name="sni_missing">Connect to MASQUE once to get a profile.</string>
+    <string name="sni_custom_endpoint">Set MASQUE server to Auto to find an SNI.</string>
+    <string name="sni_search_error">Could not run the check. Try again.</string>
+    <string name="sni_storage_error">Could not save changes. Reopen the list.</string>
+    <string name="sni_read_error">Could not open the domain list.</string>
+    <string name="sni_full">You can add up to %1$d custom domains. Remove one to add another.</string>
+    <string name="sni_removed">Tap Save to remove %1$s from your domains.</string>
+</resources>
