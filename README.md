@@ -1,8 +1,7 @@
-<p align="center">
-  <img src="docs/assets/vela-mirel.png" width="104" alt="Парусник Vela Mirel на закате">
-</p>
+<h1 align="center">
+  <img src="docs/assets/vela-mirel-night.png" width="100%" alt="Vela Mirel — парусник на закате">
+</h1>
 
-<h1 align="center">Vela Mirel</h1>
 <p align="center"><b>Доступ к сайтам и приложениям при блокировках и замедлениях</b><br>
 Android 7.0+ · Android TV · Открытый исходный код</p>
 
@@ -11,7 +10,8 @@ Android 7.0+ · Android TV · Открытый исходный код</p>
   <a href="#start">Быстрый старт</a> ·
   <a href="#modes">Как выбрать режим</a> ·
   <a href="https://t.me/velamirel_news">Новости</a> ·
-  <a href="https://t.me/velamirel">Чат</a>
+  <a href="https://t.me/velamirel">Чат</a> ·
+  <a href="https://pay.cloudtips.ru/p/dbcd455b"><b>Сказать спасибо</b></a>
 </p>
 
 **Vela Mirel** помогает, когда видео загружается с перебоями, сайт не открывается или мессенджер не подключается. Вы выбираете, для каких приложений и сайтов изменить способ подключения, а какие оставить на обычном соединении.
