@@ -50,20 +50,15 @@ internal fun WhatsNewSheet(
     val palette = LocalVelaPalette.current
     val items = listOf(
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_notification,
-            titleRes = R.string.whats_new_updates_title,
-            descRes = R.string.whats_new_updates_desc,
+            iconRes = R.drawable.ic_vela_home,
+            titleRes = R.string.whats_new_landscape_title,
+            descRes = R.string.whats_new_landscape_desc,
+            section = SettingsSection.SYSTEM_APPEARANCE,
         ),
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_backup,
-            titleRes = R.string.whats_new_downloads_title,
-            descRes = R.string.whats_new_downloads_desc,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_diagnostics,
-            titleRes = R.string.apk_check_title,
-            descRes = R.string.whats_new_apk_check_desc,
-            section = SettingsSection.ABOUT,
+            iconRes = R.drawable.ic_vela_theme,
+            titleRes = R.string.whats_new_tablet_title,
+            descRes = R.string.whats_new_tablet_desc,
         ),
         WhatsNewEntry(
             iconRes = R.drawable.ic_vela_servers,
@@ -71,25 +66,14 @@ internal fun WhatsNewSheet(
             descRes = R.string.whats_new_xray_desc,
         ),
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_theme,
-            titleRes = R.string.whats_new_appearance_title,
-            descRes = R.string.whats_new_appearance_desc,
-            section = SettingsSection.SYSTEM_APPEARANCE,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_home,
-            titleRes = R.string.whats_new_tablet_title,
-            descRes = R.string.whats_new_tablet_desc,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_dpi,
-            titleRes = R.string.whats_new_discord_title,
-            descRes = R.string.whats_new_discord_desc,
+            iconRes = R.drawable.ic_vela_diagnostics,
+            titleRes = R.string.whats_new_interface_title,
+            descRes = R.string.whats_new_interface_desc,
         ),
         WhatsNewEntry(
             iconRes = R.drawable.ic_vela_settings,
-            titleRes = R.string.whats_new_interface_title,
-            descRes = R.string.whats_new_interface_desc,
+            titleRes = R.string.whats_new_expert_title,
+            descRes = R.string.whats_new_expert_desc,
         ),
     )
 

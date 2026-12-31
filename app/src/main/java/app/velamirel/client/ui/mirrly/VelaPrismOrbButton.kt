@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -38,6 +39,7 @@ enum class OrbVisualState { IDLE, PROBING, CONNECTED, WARNING }
 /** The sail and action share one click and one D-pad focus stop. */
 @Composable
 fun VelaPrismOrbButton(
+    sceneHeight: Dp,
     orbState: OrbVisualState,
     isProxyMode: Boolean,
     animationsEnabled: Boolean,
@@ -116,7 +118,7 @@ fun VelaPrismOrbButton(
             },
     ) {
         SailScene(
-            Modifier.fillMaxWidth().height(174.dp), accent, palette.bg, palette.isLight,
+            Modifier.fillMaxWidth().height(sceneHeight), accent, palette.bg, palette.isLight,
             connected = orbState == OrbVisualState.CONNECTED, probing = orbState == OrbVisualState.PROBING,
             time = { if (animationsEnabled) (elapsedSec % 3600.0).toFloat() else 0f },
             tilt = { if (animationsEnabled) smoothRollDeg else 0f },

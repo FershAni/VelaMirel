@@ -9,14 +9,37 @@ import org.junit.Test
 import java.io.File
 
 class VelaAppUpdaterTest {
+    private val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86", "universal")
+
+    private fun releaseJson(title: String, version: String): String {
+        val assets = (abis.map { "Vela-Mirel-$version-$it.apk" } + "SHA256SUMS.txt").joinToString {
+            """{"name":"$it","browser_download_url":"https://github.com/FershAni/VelaMirel/releases/download/v$version/$it"}"""
+        }
+        return """{"tag_name":"v$version","name":"$title","body":"Fix notes","assets":[$assets]}"""
+    }
+
+    @Test
+    fun fix112OffersMatchingApkAndChecksumsTo111() {
+        val json = releaseJson("[FIX] Vela Mirel 1.1.2", "1.1.2")
+        val download = "https://github.com/FershAni/VelaMirel/releases/download/v1.1.2"
+        for (abi in abis) {
+            val result = VelaAppUpdater.evaluateLatestRelease(json, "1.1.1", listOf(abi))
+            val info = (result as AppUpdateState.Available).info
+            assertEquals("v1.1.2", info.tagName)
+            assertEquals("1.1.2", info.version)
+            assertEquals(UpdateKind.FIX, info.kind)
+            val apk = "Vela-Mirel-1.1.2-$abi.apk"
+            assertEquals(apk, info.apkAsset.name)
+            assertEquals("$download/$apk", info.apkAsset.downloadUrl)
+            assertEquals("SHA256SUMS.txt", info.sha256SumsAsset?.name)
+            assertEquals("$download/SHA256SUMS.txt", info.sha256SumsAsset?.downloadUrl)
+        }
+    }
+
     @Test
     fun releaseKindDoesNotChangeTheNumericUpgradePath() {
-        val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86", "universal")
-        val assets = (abis.map { "Vela-Mirel-1.1.1-$it.apk" } + "SHA256SUMS.txt").joinToString {
-            """{"name":"$it","browser_download_url":"https://github.com/FershAni/VelaMirel/releases/download/v1.1.1/$it"}"""
-        }
         fun release(title: String, version: String = "1.1.1", abi: String = "arm64-v8a"): UpdateReleaseInfo {
-            val json = """{"tag_name":"v$version","name":"$title","body":"Fix notes","assets":[$assets]}"""
+            val json = releaseJson(title, version)
             return (VelaAppUpdater.evaluateLatestRelease(json, "1.1.0", listOf(abi)) as AppUpdateState.Available).info
         }
         for (abi in abis) {

@@ -17,13 +17,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -72,53 +70,64 @@ private val dashboardTabs = listOf(
 )
 
 @Composable
-internal fun DashboardNavigation(page: DashboardPage, navigate: (DashboardPage) -> Unit) {
+internal fun DashboardNavigation(page: DashboardPage, navigate: (DashboardPage) -> Unit, vertical: Boolean) {
     val colors = MaterialTheme.colorScheme
     val dock = MaterialTheme.shapes.medium
     val frame = RoundedCornerShape(18.dp)
-    val focus = if (colors.surface.luminance() > .5f) Color(0xFFA24200) else Color(0xFFFFDA91)
     BoxWithConstraints(
-        Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        Modifier.fillMaxWidth().padding(vertical = 6.dp)
             .clip(dock).background(colors.surface).border(1.dp, colors.outlineVariant, dock).padding(2.dp),
     ) {
-        // Each tab gets a third of the dock and can grow to fit its actual localized label.
+        // Horizontal tabs have a minimum width, with room to grow for translated labels.
         val viewport = maxWidth
-        val cell = with(LocalDensity.current) { (constraints.maxWidth / dashboardTabs.size).toDp() }
+        val cell = if (vertical) viewport else with(LocalDensity.current) { (constraints.maxWidth / dashboardTabs.size).toDp() }
+        val compact = LocalCompactHubHeader.current
         val scroll = rememberScrollState()
         val activeTab = remember { BringIntoViewRequester() }
-        LaunchedEffect(page, scroll.viewportSize, scroll.maxValue) {
-            if (scroll.viewportSize > 0 && scroll.maxValue > 0) activeTab.bringIntoView()
+        LaunchedEffect(page, vertical, scroll.viewportSize, scroll.maxValue) {
+            if (!vertical && scroll.viewportSize > 0 && scroll.maxValue > 0) activeTab.bringIntoView()
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(scroll).selectableGroup()) {
+        val tabs: @Composable () -> Unit = {
             for ((tab, mark) in dashboardTabs) {
-                var focused by remember { mutableStateOf(false) }
                 val selected = tab == page
                 val ink = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
-                Column(
-                    modifier = Modifier.widthIn(min = cell, max = viewport)
-                        .then(if (selected) Modifier.bringIntoViewRequester(activeTab) else Modifier)
-                        .clip(frame)
-                        .then(if (focused) Modifier.border(3.dp, focus, frame) else Modifier)
-                        .onFocusChanged { focused = it.isFocused }
-                        .selectable(selected, role = Role.Tab) { navigate(tab) }
-                        .padding(5.dp)
-                        .background(if (selected) colors.secondaryContainer else Color.Transparent, RoundedCornerShape(13.dp))
-                        .heightIn(min = 48.dp)
-                        .padding(horizontal = 3.dp, vertical = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
-                ) {
+                val modifier = Modifier.widthIn(min = cell, max = viewport)
+                    .then(if (!vertical && selected) Modifier.bringIntoViewRequester(activeTab) else Modifier)
+                    .clip(frame).hubFocus()
+                    .selectable(selected, role = Role.Tab) { navigate(tab) }
+                    .padding(5.dp)
+                    .background(if (selected) colors.secondaryContainer else Color.Transparent, RoundedCornerShape(13.dp))
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = if (vertical) 14.dp else 3.dp, vertical = 4.dp)
+                val icon: @Composable () -> Unit = {
                     if (mark == null) DashboardHomeIcon(ink) else HubIcon(mark, ink)
+                }
+                val label: @Composable () -> Unit = {
                     Text(
                         stringResource(tab.title), style = MaterialTheme.typography.labelLarge, color = ink,
-                        fontSize = 13.sp, lineHeight = 17.sp, letterSpacing = 0.sp,
-                        maxLines = 1, softWrap = false,
+                        fontSize = if (vertical) 16.sp else 13.sp, lineHeight = if (vertical) 22.sp else 17.sp,
+                        letterSpacing = 0.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         textAlign = TextAlign.Center,
                     )
                 }
+                if (vertical) {
+                    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        icon()
+                        label()
+                    }
+                } else {
+                    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
+                        if (!compact) icon()
+                        label()
+                    }
+                }
             }
         }
+        if (vertical) Column(Modifier.selectableGroup()) { tabs() }
+        else Row(Modifier.fillMaxWidth().horizontalScroll(scroll).selectableGroup()) { tabs() }
     }
 }
 

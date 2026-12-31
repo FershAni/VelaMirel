@@ -1,5 +1,7 @@
 package app.velamirel.client.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsActions
@@ -19,6 +21,7 @@ import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.ui.SurfaceTheme
 import app.velamirel.client.ui.mirrly.VelaMirelTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -26,6 +29,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -34,14 +39,28 @@ class WhatsNew223Test {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
     @Test
+    fun upgradeFrom111ShowsNewsOnceWhenEnabled() {
+        val current = BuildConfig.VERSION_CODE
+        assertEquals(14, current)
+        assertTrue(updateIsDue(baseline = 13, lastSeen = 13, current = current, enabled = true))
+        assertFalse(updateIsDue(baseline = 13, lastSeen = 13, current = current, enabled = false))
+        assertFalse(updateIsDue(baseline = 13, lastSeen = current, current = current, enabled = true))
+        assertFalse(updateIsDue(baseline = current, lastSeen = 0, current = current, enabled = true))
+    }
+
+    @Test
     @Config(qualifiers = "ru-rRU-w320dp-h720dp-port-xhdpi")
-    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it)
+    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_228_ru")
 
     @Test
     @Config(qualifiers = "en-rUS-w320dp-h720dp-port-xhdpi")
-    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close)
+    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close, "news_228_en")
 
-    private fun checkSheet(theme: SurfaceTheme, closeLabel: Int) {
+    @Test
+    @Config(qualifiers = "ru-rRU-w640dp-h300dp-land-mdpi")
+    fun compactLandscapeSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_228_landscape")
+
+    private fun checkSheet(theme: SurfaceTheme, closeLabel: Int, captureName: String) {
         val visible = mutableStateOf(true)
         val showOnUpdate = mutableStateOf(true)
         val opened = mutableListOf<SettingsSection>()
@@ -59,23 +78,20 @@ class WhatsNew223Test {
 
         fun label(id: Int) = rule.activity.getString(id)
         val title = rule.activity.getString(R.string.whats_new_title, BuildConfig.VERSION_NAME)
-        assertTrue(title.contains("1.1.1"))
+        assertEquals("1.1.2", BuildConfig.VERSION_NAME.removeSuffix("-debug"))
+        assertTrue(title.contains(BuildConfig.VERSION_NAME))
         rule.onNodeWithText(title).assertIsDisplayed()
         val subtitle = label(R.string.whats_new_subtitle)
-        assertTrue(subtitle.contains("1.1.0"))
-        val about = "${label(SettingsSection.ABOUT.titleRes)} ›"
+        assertTrue(subtitle.contains("1.1.1"))
         val appearance = "${label(SettingsSection.SYSTEM_APPEARANCE.titleRes)} ›"
         val toggle = label(R.string.tuning_show_whats_new)
         val expected = listOf(
             subtitle,
-            label(R.string.whats_new_updates_title), label(R.string.whats_new_updates_desc),
-            label(R.string.whats_new_downloads_title), label(R.string.whats_new_downloads_desc),
-            label(R.string.apk_check_title), label(R.string.whats_new_apk_check_desc), about,
-            label(R.string.whats_new_xray_title), label(R.string.whats_new_xray_desc),
-            label(R.string.whats_new_appearance_title), label(R.string.whats_new_appearance_desc), appearance,
+            label(R.string.whats_new_landscape_title), label(R.string.whats_new_landscape_desc), appearance,
             label(R.string.whats_new_tablet_title), label(R.string.whats_new_tablet_desc),
-            label(R.string.whats_new_discord_title), label(R.string.whats_new_discord_desc),
+            label(R.string.whats_new_xray_title), label(R.string.whats_new_xray_desc),
             label(R.string.whats_new_interface_title), label(R.string.whats_new_interface_desc),
+            label(R.string.whats_new_expert_title), label(R.string.whats_new_expert_desc),
             toggle,
         )
         val scroll = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy)
@@ -84,15 +100,26 @@ class WhatsNew223Test {
             node.config[SemanticsProperties.Text].map { it.text }
         }
         assertEquals(expected, actual)
+        captureDialog(captureName)
         for (text in expected) {
             val row = rule.onNodeWithText(text).performScrollTo().assertIsDisplayed()
             when (text) {
-                about, appearance -> row.performClick()
+                appearance -> row.performClick()
                 toggle -> row.assertIsOn().performClick().assertIsOff()
             }
         }
-        rule.runOnIdle { assertEquals(listOf(SettingsSection.ABOUT, SettingsSection.SYSTEM_APPEARANCE), opened) }
+        rule.runOnIdle { assertEquals(listOf(SettingsSection.SYSTEM_APPEARANCE), opened) }
         rule.onNodeWithText(label(closeLabel)).assertIsDisplayed().performClick()
         rule.onNodeWithText(title).assertDoesNotExist()
+    }
+
+    private fun captureDialog(name: String) {
+        val bitmap = rule.runOnIdle {
+            val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+            val view = checkNotNull(dialog.window).decorView
+            Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).apply { view.draw(Canvas(this)) }
+        }
+        val out = File(checkNotNull(System.getProperty("vela.screens"))).apply { mkdirs() }
+        File(out, "$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
     }
 }

@@ -419,6 +419,58 @@ class VisualFlowTest {
         }
     }
 
+    @Test @Config(qualifiers = "ru-rRU-w490dp-h1089dp-port-xhdpi")
+    fun comparePortrait226() = compareStyles("portrait")
+
+    @Test @Config(qualifiers = "ru-rRU-w1089dp-h490dp-land-xhdpi")
+    fun compareLandscape226() = compareStyles("landscape", wide = true)
+
+    @Test @Config(qualifiers = "ru-rRU-w1280dp-h819dp-land-mdpi")
+    fun compareTablet226() = compareStyles("tablet", wide = true)
+
+    @Test @Config(qualifiers = "ru-rRU-w960dp-h540dp-land-television-xhdpi")
+    fun compareTv226() = compareStyles("tv", wide = true)
+
+    private fun compareStyles(device: String, wide: Boolean = false) {
+        val appearance = app.velamirel.client.ui.VelaAppearance(rule.activity)
+        val initial = appearance.classic
+        try {
+            mode = TunnelRoutingMode.FULL_WARP_MASQUE
+            appearance.setClassic(false)
+            launch(active = false)
+            assertDock()
+            rule.onNodeWithText(text(R.string.action_connect)).assertIsDisplayed()
+            val power = rule.onNodeWithTag("tide_power").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val masque = text(R.string.mode_short_masque)
+            val picker = rule.onNodeWithTag("tide_mode_open")
+                .assert(hasText(rule.activity.getString(R.string.tide_mode_current, masque)))
+            if (wide) {
+                val modeBounds = picker.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val tools = rule.onNodeWithText(text(R.string.action_network_test), substring = true)
+                    .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                check(modeBounds.left > power.right && modeBounds.bottom <= tools.top)
+            }
+            rule.capture("home_226_${device}_modern")
+            rule.runOnIdle { showRoot.value = false }
+            rule.waitForIdle()
+            rule.runOnIdle { appearance.setClassic(true); showRoot.value = true }
+            assertDock()
+            rule.onNodeWithTag("tide_power").assertDoesNotExist()
+            val connect = rule.onNodeWithText(text(R.string.action_connect), useUnmergedTree = true)
+                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val selected = rule.onNodeWithText(masque).assertIsSelected()
+            if (wide) {
+                val modeBounds = selected.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val tools = rule.onNodeWithText(text(R.string.action_network_test), substring = true)
+                    .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                check(modeBounds.left > connect.right && tools.left > connect.right)
+            }
+            rule.capture("home_226_${device}_classic")
+        } finally {
+            appearance.setClassic(initial)
+        }
+    }
+
     private fun assertDock(xray: Boolean = false, selected: VelaTab = VelaTab.HOME) {
         val tabs = if (xray) {
             listOf(VelaTab.HOME, VelaTab.SERVERS, VelaTab.ROUTES, VelaTab.SETTINGS)

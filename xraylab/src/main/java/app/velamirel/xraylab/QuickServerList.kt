@@ -31,6 +31,7 @@ internal fun CatalogTabs(showServers: Boolean, switch: () -> Unit) {
             val selected = showServers == servers
             Column(
                 Modifier.weight(1f).testTag(if (servers) "hub_tab_servers" else "hub_tab_subscriptions")
+                    .hubFocus()
                     .selectable(selected, role = Role.Tab) { if (!selected) switch() },
             ) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {

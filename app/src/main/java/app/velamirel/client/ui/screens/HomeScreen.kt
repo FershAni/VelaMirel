@@ -238,13 +238,28 @@ internal fun HomeScreen(
     val tide = !isProxyMode && tideEnabled()
     val pillLabel = stringResource(homeControlTitle(primaryControl, vpnStatus, hybridActive))
     val stopping = primaryControl == PrimaryControl.XRAY_STOPPING
-    HomeScroll(tide, hero = { viewport, split ->
+    val modePicker: @Composable (Boolean) -> Unit = { split ->
+        TideModePicker(
+            selected = ModeChoice.from(displayedMode, target),
+            onSelect = { choice ->
+                if (choice.mode == TunnelRoutingMode.HYBRID_WARP_SPLIT) chooseHybrid(choice.variant)
+                else onSelectMode(choice.mode)
+            },
+            modifier = Modifier.focusRequester(selectedModeFocus).focusProperties {
+                up = powerFocus
+                if (split) left = powerFocus
+                down = if (hintsVisible) FocusRequester.Default else testFocus
+            },
+        )
+    }
+    HomeScroll(tide, modePicker = modePicker, hero = { viewport, split ->
         val detail = when {
             stopping || !primaryActive -> ""
             xrayStatus != null || warpState.runtimeMode != warpState.mode -> statusSummary
             else -> statusSummary.substringAfter('\n', "")
         }
         TideHome(
+            sharedScenery = split,
             viewport = viewport, title = pillLabel, detail = detail, state = orbState,
             action = xrayAction ?: stringResource(when {
                 stopping -> R.string.home_xray_stopping
@@ -255,23 +270,14 @@ internal fun HomeScreen(
             animationsEnabled = animationsEnabled,
             compact = !split && (hintsVisible || xrayPanel != null || dpiState.running),
             onPower = onToggleVpn,
-            powerModifier = Modifier.focusRequester(powerFocus).focusProperties { down = selectedModeFocus },
+            powerModifier = Modifier.focusRequester(powerFocus).focusProperties {
+                down = selectedModeFocus
+                if (split) right = selectedModeFocus
+            },
             onDiagnostics = onOpenDiagnostics,
             onTheme = onToggleTheme,
-        ) {
-            TideModePicker(
-                selected = ModeChoice.from(displayedMode, target),
-                onSelect = { choice ->
-                    if (choice.mode == TunnelRoutingMode.HYBRID_WARP_SPLIT) chooseHybrid(choice.variant)
-                    else onSelectMode(choice.mode)
-                },
-                modifier = Modifier.focusRequester(selectedModeFocus).focusProperties {
-                    up = powerFocus
-                    down = if (hintsVisible) FocusRequester.Default else testFocus
-                },
-            )
-        }
-    }, header = {
+        ) { modePicker(false) }
+    }, header = { shortViewport ->
         if (!tide) Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -299,6 +305,7 @@ internal fun HomeScreen(
         HomeUpdateBanner(updateState, onOpenUpdateSheet, onDismissUpdateBanner)
 
         if (!tide) VelaPrismOrbButton(
+            sceneHeight = shortViewport?.let { (it * .32f).coerceIn(80.dp, 134.dp) } ?: 174.dp,
             orbState = orbState,
             title = pillLabel,
             detail = statusSummary.takeUnless { it == pillLabel || primaryControl == PrimaryControl.XRAY_STOPPING }.orEmpty(),

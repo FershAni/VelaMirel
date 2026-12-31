@@ -81,9 +81,9 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, showServers: () -> Unit, re
     HubCard {
         Row(Modifier.fillMaxWidth().heightIn(min = 70.dp).padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).clickable { details = !details }.heightIn(min = 56.dp),
+            Row(Modifier.weight(1f).hubFocus().clickable { details = !details }.heightIn(min = 56.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                HubBadge(Mark.STACK)
+                if (LocalDensity.current.fontScale <= 1.6f) HubBadge(Mark.STACK)
                 Column(Modifier.weight(1f).padding(horizontal = 11.dp, vertical = 7.dp)) {
                     Text(row.title?.let { "\u2068$it\u2069" } ?: name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 20.sp)
                     if (row.title != null && row.host != null) Hint(stringResource(R.string.xr_source, index + 1, row.host))
@@ -92,7 +92,7 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, showServers: () -> Unit, re
                 }
             }
             if (row.host != null) Switch(row.enabled, { vm.setSourceEnabled(row.id, it) },
-                Modifier.semantics { contentDescription = name }, enabled = editable,
+                Modifier.hubFocus().semantics { contentDescription = name }, enabled = editable,
                 colors = hubSwitchColors())
         }
         HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant)
@@ -101,19 +101,29 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, showServers: () -> Unit, re
             if (row.enabled) row.failure?.let { Warning(it.failureMessageRes) }
             val waiting = row.enabled && waitingForServer(row.serverRetryAfter)
             SourceRetry(row, waiting)
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val time = if (row.updated <= 0) "" else if (DateUtils.isToday(row.updated))
                     stringResource(R.string.hub_today, DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(row.updated)))
                     else shortDate(row.updated)
                 val lastUpdate = if (row.host != null && time.isNotEmpty())
                     stringResource(R.string.xr_last_subscription_update, time) else time
-                Text(lastUpdate, Modifier.weight(1f), color = colors.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp)
-                if (row.host != null && row.enabled) TextButton({ vm.refreshOne(row.id) }, enabled = editable && !waiting) {
-                    Text(stringResource(R.string.xr_refresh))
-                }
-                IconButton({ details = !details }) {
-                    val desc = stringResource(if (details) R.string.xr_cancel else R.string.hub_details)
-                    Text(if (details) "−" else "•••", Modifier.semantics { contentDescription = desc })
+                val stacked = maxWidth < 260.dp * LocalDensity.current.fontScale
+                Column {
+                    if (stacked && lastUpdate.isNotEmpty()) Hint(lastUpdate)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End) {
+                        if (!stacked) Text(lastUpdate, Modifier.weight(1f), color = colors.onSurfaceVariant,
+                            fontSize = 13.sp, lineHeight = 17.sp)
+                        if (row.host != null && row.enabled) TextButton({ vm.refreshOne(row.id) },
+                            modifier = (if (stacked) Modifier.weight(1f, fill = false) else Modifier).hubFocus(),
+                            enabled = editable && !waiting) {
+                            Text(stringResource(R.string.xr_refresh))
+                        }
+                        IconButton({ details = !details }, Modifier.hubFocus()) {
+                            val desc = stringResource(if (details) R.string.xr_cancel else R.string.hub_details)
+                            Text(if (details) "−" else "•••", Modifier.semantics { contentDescription = desc })
+                        }
+                    }
                 }
             }
             if (details) {
@@ -121,10 +131,10 @@ private fun XrayHub.Feed(index: Int, row: SourceRow, showServers: () -> Unit, re
                 if (row.intervalHours > 0) Hint(stringResource(R.string.xa_interval, row.intervalHours))
                 if (row.attempts > 0) Hint(stringResource(R.string.xr_attempts, row.attempts))
                 if (!row.enabled) Hint(stringResource(R.string.xa_disabled))
-                if (row.count > 0) TextButton(showServers, Modifier.testTag("hub_source_servers_$index")) {
+                if (row.count > 0) TextButton(showServers, Modifier.testTag("hub_source_servers_$index").hubFocus()) {
                     Text(stringResource(R.string.tide_subs_servers))
                 }
-                TextButton(remove, enabled = editable) { Text(stringResource(R.string.xr_clear), color = colors.error) }
+                TextButton(remove, Modifier.hubFocus(), enabled = editable) { Text(stringResource(R.string.xr_clear), color = colors.error) }
             }
         }
     }
@@ -142,35 +152,50 @@ fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit
         vm.chooseHomeServer(profile)
         servers()
     }
-    Column(Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 16.dp)) {
+    val tools: @Composable () -> Unit = {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val refresh: @Composable () -> Unit = {
+                rows.firstManualRefresh()?.let { firstRefresh ->
+                    TextButton(vm::refresh, Modifier.hubFocus(), enabled = editable && !waitingForServer(firstRefresh)) {
+                        Text(stringResource(R.string.hub_refresh))
+                    }
+                }
+            }
+            val capacity: @Composable () -> Unit = {
+                if (vm.loaded && !vm.unreadable) CatalogCapacity(rows.size, vm.uniqueCount)
+            }
+            if (maxWidth < 310.dp * LocalDensity.current.fontScale) {
+                Column(Modifier.fillMaxWidth()) { capacity(); refresh() }
+            } else {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { capacity() }
+                    refresh()
+                }
+            }
+        }
+        if (vm.loaded && !vm.unreadable) {
+            FinderEntry(!vm.busy && !vm.awaitingConsent) { finding = true }
+        }
+    }
+    val addButton: @Composable () -> Unit = {
+        Button(if (vm.unreadable) manage else add, Modifier.fillMaxWidth().heightIn(min = 48.dp).hubFocus(),
+            shape = RoundedCornerShape(16.dp), enabled = editable || vm.unreadable) {
+            Text(stringResource(if (vm.unreadable) R.string.hub_more else R.string.hub_add))
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+    HubAdaptiveLayout(controls = { wide ->
         HubHeader(stringResource(R.string.xd_xray), back, diagnostics, description)
         CatalogTabs(showServers = false, switch = servers)
+        if (wide) {
+            tools()
+            addButton()
+        }
+    }) { wide ->
         LazyColumn(Modifier.weight(1f).testTag("hub_subscription_list"), verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 18.dp)) {
             item {
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val refresh: @Composable () -> Unit = {
-                        rows.firstManualRefresh()?.let { firstRefresh ->
-                            TextButton(vm::refresh, enabled = editable && !waitingForServer(firstRefresh)) {
-                                Text(stringResource(R.string.hub_refresh))
-                            }
-                        }
-                    }
-                    val capacity: @Composable () -> Unit = {
-                        if (vm.loaded && !vm.unreadable) CatalogCapacity(rows.size, vm.uniqueCount)
-                    }
-                    if (maxWidth < 310.dp * LocalDensity.current.fontScale) {
-                        Column(Modifier.fillMaxWidth()) { capacity(); refresh() }
-                    } else {
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) { capacity() }
-                            refresh()
-                        }
-                    }
-                }
-                if (vm.loaded && !vm.unreadable) {
-                    FinderEntry(!vm.busy && !vm.awaitingConsent) { finding = true }
-                }
+                if (!wide) tools()
                 Notice()
                 vm.notice?.let { ManagerResult(it) }
                 if (rows.isEmpty() && vm.loaded && !vm.unreadable) Hint(stringResource(R.string.xd_empty))
@@ -182,14 +207,10 @@ fun XrayHub.Subscriptions(back: () -> Unit, servers: () -> Unit, add: () -> Unit
                 }, remove = { removing = row.id })
             }
             item {
-                Button(if (vm.unreadable) manage else add, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(16.dp), enabled = editable || vm.unreadable) {
-                    Text(stringResource(if (vm.unreadable) R.string.hub_more else R.string.hub_add))
-                }
-                Spacer(Modifier.height(10.dp))
+                if (!wide) addButton()
                 if (rows.any { it.host != null }) Hint(stringResource(R.string.hub_schedule))
                 if (rows.isNotEmpty() && !vm.unreadable) {
-                    TextButton({ confirmClear = true }, Modifier.testTag("hub_clear_catalog"), enabled = editable) {
+                    TextButton({ confirmClear = true }, Modifier.testTag("hub_clear_catalog").hubFocus(), enabled = editable) {
                         Text(stringResource(R.string.xr_clear_all), color = colors.error)
                     }
                 }

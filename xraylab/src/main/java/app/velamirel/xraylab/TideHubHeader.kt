@@ -37,23 +37,25 @@ internal fun TideHubHeader(
 ) {
     val config = LocalConfiguration.current
     val fontScale = LocalDensity.current.fontScale
-    val compact = config.screenHeightDp < 600 || fontScale > 1.6f
-    val narrow = config.screenWidthDp < 320 * fontScale
-    Column(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    val compact = LocalCompactHubHeader.current || config.screenHeightDp < 600 || fontScale > 1.6f
+    Column(modifier.fillMaxWidth().padding(vertical = if (compact) 0.dp else 6.dp)) {
         if (!compact) TideHarbour(colors.background.luminance() > .5f)
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = backLabel }) {
-                HubIcon(Mark.BACK)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val narrow = maxWidth < 300.dp * fontScale
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.hubFocus().semantics { contentDescription = backLabel }) {
+                    HubIcon(Mark.BACK)
+                }
+                Text(
+                    title, Modifier.weight(1f).padding(horizontal = 6.dp).semantics { heading() },
+                    fontWeight = FontWeight.Bold, fontSize = if (narrow) 18.sp else 22.sp,
+                    lineHeight = if (narrow) 22.sp else 27.sp, color = colors.onBackground,
+                )
+                actions()
             }
-            Text(
-                title, Modifier.weight(1f).padding(horizontal = 6.dp).semantics { heading() },
-                fontWeight = FontWeight.Bold, fontSize = if (narrow) 18.sp else 22.sp,
-                lineHeight = if (narrow) 22.sp else 27.sp, color = colors.onBackground,
-            )
-            actions()
         }
     }
 }

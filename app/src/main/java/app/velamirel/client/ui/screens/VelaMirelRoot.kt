@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -556,7 +557,8 @@ fun VelaMirelRoot(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .then(if (currentTab == VelaTab.HOME) Modifier else Modifier.displayCutoutPadding()),
                     contentAlignment = Alignment.TopCenter,
                 ) {
                     Crossfade(
@@ -1260,15 +1262,19 @@ private fun FloatingOutlineNavDock(
 ) {
     val palette = LocalVelaPalette.current
     val dockShape = RoundedCornerShape(20.dp)
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val short = tideOnPhone() && config.screenWidthDp > config.screenHeightDp && config.screenHeightDp < 540
+    val dockPadding = if (short) 2.dp else 6.dp
 
     Surface(
         shape = dockShape,
         color = palette.sheetSurface,
         border = BorderStroke(1.dp, palette.border),
         modifier = Modifier
-            .adaptiveMaxWidth(if (tideOnPhone() && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600) 760.dp else 480.dp)
+            .displayCutoutPadding()
+            .adaptiveMaxWidth(if (config.screenWidthDp >= 600) 760.dp else 480.dp)
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = dockPadding),
     ) {
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
             val titles = tabs.map { stringResource(it.labelRes) }
@@ -1314,7 +1320,7 @@ private fun FloatingOutlineNavDock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth().horizontalScroll(scroll)
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 6.dp, vertical = dockPadding),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1514,7 +1520,7 @@ private fun AppFilterScreen(
             val remote = !tideOnPhone()
             val keyboard = LocalSoftwareKeyboardController.current
             Column(
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.adaptiveMaxWidth(960.dp).fillMaxSize()
                     .background(palette.sheetSurface.copy(alpha = 1f))
                     .systemBarsPadding()
                     .imePadding()

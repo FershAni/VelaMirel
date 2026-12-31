@@ -220,14 +220,25 @@ private fun LabScreen(
         if (vm.message != 0 || vm.otherVpn || vm.unreadable) list.scrollToItem(0)
     }
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-        val header = Modifier.widthIn(max = 680.dp).fillMaxWidth()
+    val navigation: @Composable (Boolean) -> Unit = { wide ->
+        if (active) {
+            OutlinedButton(
+                onClick = { XrayEngine.stop() }, enabled = state != LabState.STOPPING,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).heightIn(min = 50.dp).hubFocus(),
+            ) {
+                Text(stringResource(if (state == LabState.STOPPING) R.string.xr_stopping else R.string.xr_stop))
+            }
+        } else if (!editing) {
+            DashboardNavigation(page, navigate, vertical = wide)
+        }
+    }
+    HubAdaptiveLayout(Modifier.safeDrawingPadding().imePadding(), allowSplit = !editing, controls = { wide ->
         if (!editing) {
             TideHubHeader(
                 title = stringResource(if (page == DashboardPage.HOME) R.string.xr_title else page.title),
                 onBack = leave,
                 backLabel = stringResource(R.string.xr_back),
-                modifier = header.padding(horizontal = 16.dp),
             ) {
                 if (page == DashboardPage.SERVERS && profiles.isNotEmpty()) {
                     ServerHelp(hybrid) { CheckScope(hybrid) }
@@ -235,7 +246,7 @@ private fun LabScreen(
             }
         } else {
             // Keep space for the editor and keyboard.
-            Row(header.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 ImportBackButton(leave)
                 Text(
                     stringResource(page.title),
@@ -244,19 +255,20 @@ private fun LabScreen(
                 )
             }
         }
+        if (wide) navigation(true)
         if (page == DashboardPage.SERVERS) {
-            CatalogDiagnosticPanel(vm, ready, Modifier.widthIn(max = 680.dp).padding(horizontal = 12.dp))
-            ManualServerPager(window, selectedIndex, changePage = {
+            CatalogDiagnosticPanel(vm, ready)
+            HubServerPager(window, selectedIndex, changePage = {
                 manualPage = it
                 focusServer = null
                 jumpTo = it * MANUAL_SERVER_PAGE_SIZE
-            }, showSelected = { showServer(selectedIndex) },
-                modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth())
+            }, showSelected = { showServer(selectedIndex) })
         }
+    }) { wide ->
         LazyColumn(
-            modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth().weight(1f),
+            modifier = Modifier.fillMaxWidth().weight(1f),
             state = list,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = if (page == DashboardPage.HOME || editing) 14.dp else 6.dp),
+            contentPadding = PaddingValues(vertical = if (page == DashboardPage.HOME || editing) 14.dp else 6.dp),
             verticalArrangement = Arrangement.spacedBy(if (page == DashboardPage.SERVERS) 8.dp else 12.dp),
         ) {
             if (warningVisible) {
@@ -346,7 +358,7 @@ private fun LabScreen(
                                 },
                                 enabled = if (setup) editable else ready,
                                 shape = MaterialTheme.shapes.medium,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).hubFocus(),
                             ) {
                                 val retry = vm.permissionRetry && ready && !setup
                                 Text(stringResource(if (retry) R.string.xr_permission_retry else action.label),
@@ -480,18 +492,7 @@ private fun LabScreen(
                 }
             }
         }
-        if (active) {
-            OutlinedButton(
-                onClick = { XrayEngine.stop() }, enabled = state != LabState.STOPPING,
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp).heightIn(min = 50.dp),
-            ) {
-                Text(stringResource(if (state == LabState.STOPPING) R.string.xr_stopping else R.string.xr_stop))
-            }
-        } else if (!editing) {
-            DashboardNavigation(page, navigate)
-        }
+        if (!wide) navigation(false)
     }
 
     vm.pendingDocument?.let { document ->

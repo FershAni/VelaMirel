@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.*
@@ -23,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -32,7 +32,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected as isSelected
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -95,7 +94,7 @@ internal fun HubIcon(mark: Mark, ink: Color) {
 @Composable
 internal fun HubHeader(title: String, back: () -> Unit, diagnostics: () -> Unit, description: String) {
     TideHubHeader(title, back, stringResource(R.string.hub_back)) {
-        IconButton(onClick = diagnostics, modifier = Modifier.semantics { contentDescription = description }) {
+        IconButton(onClick = diagnostics, modifier = Modifier.hubFocus().semantics { contentDescription = description }) {
             HubIcon(Mark.PULSE)
         }
     }
@@ -104,14 +103,14 @@ internal fun HubHeader(title: String, back: () -> Unit, diagnostics: () -> Unit,
 @Composable
 private fun XrayHub.AutoSwitch(explain: Boolean, choose: () -> Unit) {
     val enabled = editable
-    Row(Modifier.fillMaxWidth().toggleable(automatic, enabled, Role.Switch) {
+    Row(Modifier.fillMaxWidth().hubFocus().toggleable(automatic, enabled, Role.Switch) {
         if (it) vm.enableHomeAuto() else {
             vm.chooseHomeServer(null)
             choose()
         }
     }.heightIn(min = 58.dp).padding(horizontal = 15.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        HubBadge(Mark.AUTO)
+        if (LocalDensity.current.fontScale <= 1.6f) HubBadge(Mark.AUTO)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(stringResource(R.string.hub_auto), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             if (explain) Hint(stringResource(R.string.hub_auto_desc))
@@ -122,9 +121,9 @@ private fun XrayHub.AutoSwitch(explain: Boolean, choose: () -> Unit) {
 
 @Composable
 private fun LinkRow(mark: Mark, name: String, value: String, click: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = click).heightIn(min = 58.dp)
+    Row(Modifier.fillMaxWidth().hubFocus().clickable(onClick = click).heightIn(min = 58.dp)
         .padding(horizontal = 15.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        HubBadge(mark)
+        if (LocalDensity.current.fontScale <= 1.6f) HubBadge(mark)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 20.sp)
             Text(value, color = colors.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp)
@@ -138,7 +137,6 @@ private fun XrayHub.ServerRow(
     profile: Profile?, checked: Boolean, open: Boolean, modifier: Modifier = Modifier,
     filters: ServerFilters? = null, click: () -> Unit,
 ) {
-    var focused by remember { mutableStateOf(false) }
     val match = profile != null && profile == vm.selected && !active
     val delay = vm.probeResult?.takeIf { match && profile?.network != "quic" && it.confirmed && it.tcpMs >= 0 }?.tcpMs
     val label = when {
@@ -148,19 +146,15 @@ private fun XrayHub.ServerRow(
         else -> stringResource(R.string.hub_select)
     }
     Row(modifier.fillMaxWidth().then(if (open) Modifier else Modifier.semantics { isSelected = checked })
-        .onFocusChanged { focused = it.isFocused }
-        .background(when {
-            focused -> colors.secondaryContainer
-            checked -> colors.primary.copy(alpha = .08f)
-            else -> Color.Transparent
-        })
+        .hubFocus()
+        .background(if (checked) colors.primary.copy(alpha = .08f) else Color.Transparent)
         .then(if (open || editable) Modifier.clickable(onClick = click) else Modifier.focusable())
         .heightIn(min = 70.dp).padding(start = if (open) 14.dp else 4.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        if (profile != null && filters != null) filters.Favorite(profile) else HubBadge(Mark.SERVER)
+        if (profile != null && filters != null) filters.Favorite(profile)
+        else if (LocalDensity.current.fontScale <= 1.6f) HubBadge(Mark.SERVER)
         Column(Modifier.weight(1f).padding(horizontal = if (open) 12.dp else 4.dp)) {
-            Text(label, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-                lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(label, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp)
             if (profile != null) {
                 Hint(profile.connectionLabel())
                 val ping = if (open && active) {
@@ -282,7 +276,19 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
     LaunchedEffect(window.pageIndex) {
         if (manualPage != window.pageIndex) manualPage = window.pageIndex
     }
-    Column(Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 16.dp)) {
+    val tools: @Composable () -> Unit = {
+        HubCard { AutoSwitch(true) {} }
+        Notice()
+        if (source != null) {
+            val index = catalog.sources.indexOfFirst { it.id == source }
+            if (index >= 0) Hint(sourceTitle(index, catalog.sources[index]))
+            TextButton({ sourceFilter.value = null }, Modifier.testTag("hub_source_reset").hubFocus()) {
+                Text(stringResource(R.string.xr_all_profiles))
+            }
+        }
+        if (vm.profiles.isNotEmpty()) QuickServerTools(filters, servers.size)
+    }
+    HubAdaptiveLayout(controls = { wide ->
         HubHeader(
             stringResource(R.string.xd_xray),
             { vm.leaveCatalogDiagnostics(); back() },
@@ -291,22 +297,16 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
         )
         CatalogTabs(showServers = true, switch = subscriptions)
         CatalogDiagnosticPanel(vm, editable && !vm.quickRunning)
-        ManualServerPager(window, selectedIndex,
+        HubServerPager(window, selectedIndex,
             changePage = { focusTarget = null; manualPage = it; scroll.requestScrollToItem(1) },
             showSelected = { showServer(selectedIndex) },
         )
+        if (wide) tools()
+    }) { wide ->
         LazyColumn(Modifier.weight(1f), state = scroll, contentPadding = PaddingValues(bottom = 12.dp)) {
+            // Both layouts retain one preamble so paging and focus use the same row index.
             item {
-                HubCard { AutoSwitch(true) {} }
-                Notice()
-                if (source != null) {
-                    val index = catalog.sources.indexOfFirst { it.id == source }
-                    if (index >= 0) Hint(sourceTitle(index, catalog.sources[index]))
-                    TextButton({ sourceFilter.value = null }, Modifier.testTag("hub_source_reset")) {
-                        Text(stringResource(R.string.xr_all_profiles))
-                    }
-                }
-                if (vm.profiles.isNotEmpty()) QuickServerTools(filters, servers.size)
+                if (!wide) tools()
                 if (last != null && confirmedIndex >= 0) {
                     Hint(stringResource(R.string.xr_last_success, shortDate(last.time)))
                     Text(stringResource(R.string.xr_target, last.profile.host, last.profile.port), color = colors.onSurface)
@@ -314,7 +314,7 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
                     TextButton(onClick = {
                         if (!chosen) vm.chooseHomeServer(last.profile)
                         showServer(confirmedIndex)
-                    }, modifier = Modifier.testTag("hub_last_success"), enabled = editable) {
+                    }, modifier = Modifier.testTag("hub_last_success").hubFocus(), enabled = editable) {
                         val label = if (chosen) R.string.xr_show_confirmed else R.string.xr_select_confirmed
                         Text(stringResource(label, confirmedIndex + 1))
                     }
@@ -344,7 +344,7 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
                         if (current && !active) {
                             Column(Modifier.padding(horizontal = 14.dp)) {
                                 vm.probeResult?.let { ProbeDetails(it, profile) }
-                                TextButton(onClick = vm::probe, enabled = editable && !vm.otherVpn) {
+                                TextButton(onClick = vm::probe, modifier = Modifier.hubFocus(), enabled = editable && !vm.otherVpn) {
                                     Text(stringResource(R.string.xr_check))
                                 }
                             }
@@ -356,7 +356,7 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
             item {
                 Spacer(Modifier.height(12.dp))
                 if (!active && servers.isNotEmpty()) Hint(stringResource(R.string.hub_manual))
-                OutlinedButton(back, Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 48.dp),
+                OutlinedButton(back, Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 48.dp).hubFocus(),
                     shape = RoundedCornerShape(14.dp)) { Text(stringResource(R.string.hub_home)) }
             }
         }
@@ -366,10 +366,15 @@ fun XrayHub.Servers(back: () -> Unit, subscriptions: () -> Unit, diagnostics: ()
 @Composable
 fun XrayHub.Routes(mixed: Boolean, back: () -> Unit, diagnostics: () -> Unit, description: String, applied: (Boolean) -> Unit) {
     var editing by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.widthIn(max = 680.dp).fillMaxSize().padding(horizontal = 16.dp)) {
+    HubAdaptiveLayout(controls = { wide ->
         HubHeader(stringResource(R.string.hub_routing), back, diagnostics, description)
+        if (wide) {
+            Notice()
+            TextButton(back, Modifier.hubFocus()) { Text(stringResource(R.string.hub_home)) }
+        }
+    }) { wide ->
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
-            item { Notice() }
+            if (!wide) item { Notice() }
             item {
                 HubCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -380,14 +385,14 @@ fun XrayHub.Routes(mixed: Boolean, back: () -> Unit, diagnostics: () -> Unit, de
                         }
                         Hint(stringResource(if (mixed && count == 0) R.string.xh_empty else dashboardScope(mixed)))
                         if (mixed && count > 0) Text(stringResource(R.string.hub_routes, count))
-                        if (!active) Button({ editing = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        if (!active) Button({ editing = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp).hubFocus(),
                             enabled = editable, shape = RoundedCornerShape(16.dp)) {
                             Text(stringResource(if (mixed && count > 0) R.string.hub_edit else R.string.hub_new_rules))
                         }
                     }
                 }
             }
-            item { TextButton(back) { Text(stringResource(R.string.hub_home)) } }
+            if (!wide) item { TextButton(back) { Text(stringResource(R.string.hub_home)) } }
         }
     }
     if (editing && editable) RouteEditor(vm.routing, dismiss = { editing = false }) { rules ->

@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -42,7 +41,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -81,7 +79,6 @@ import app.velamirel.client.ui.mirrly.MirrlyInfoRow
 import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
 import app.velamirel.client.ui.mirrly.MirrlySwitchRow
 import app.velamirel.client.ui.mirrly.MirrlyTwoTapDangerButton
-import app.velamirel.client.ui.mirrly.adaptiveMaxWidth
 import app.velamirel.client.ui.mirrly.buildPalette
 import app.velamirel.client.ui.mirrly.springPress
 import app.velamirel.client.ui.mirrly.velaFocusBorder
@@ -179,7 +176,7 @@ internal fun SettingsScreen(
 
     LaunchedEffect(requestedSection) {
         if (requestedSection != null) {
-            advExpanded = tuning.expertMode
+            advExpanded = false
             activeSection = requestedSection
             onConsumeRequestedSection()
         }
@@ -193,36 +190,25 @@ internal fun SettingsScreen(
         activeSection = null
     }
 
-    val menuScroll = rememberScrollState()
-    val sectionScroll = key(activeSection) { rememberScrollState() }
     val currentSec = activeSection
-    Column(
-        Modifier.adaptiveMaxWidth(sectionWidthLimit()).fillMaxSize()
-            .verticalScroll(if (currentSec == null) menuScroll else sectionScroll),
+    val openSection: (SettingsSection) -> Unit = { section ->
+        advExpanded = false
+        activeSection = section
+    }
+    TideSectionLayout(
+        title = stringResource(R.string.nav_settings),
+        detailTitle = currentSec?.let { stringResource(it.titleRes) },
+        onBack = { activeSection = null },
+        primary = {
+            SettingsQuickControls(tuning, warpState, modeNotice, expandedInfoKey, toggleInfo, onSaveTuning, openSection)
+        },
     ) {
-        TideSectionHeader(
-            title = stringResource(currentSec?.titleRes ?: R.string.nav_settings),
-            onBack = if (currentSec == null) null else { { activeSection = null } },
-        )
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             if (currentSec == null) {
-                SettingsHubContent(
-                    tuning = tuning,
-                    warpState = warpState,
-                    modeNotice = modeNotice,
-                    backupNotice = backupNotice,
-                    onSaveTuning = onSaveTuning,
-                    onOpenExternalUrl = onOpenExternalUrl,
-                    onOpenSection = { sec ->
-                        advExpanded = tuning.expertMode
-                        activeSection = sec
-                    },
-                    expandedInfoKey = expandedInfoKey,
-                    onToggleInfo = toggleInfo,
-                )
+                SettingsHubContent(tuning, warpState, modeNotice, backupNotice, onOpenExternalUrl, openSection)
             } else {
                 val showAdv = tuning.expertMode || advExpanded
                 when (currentSec) {
@@ -345,21 +331,16 @@ internal fun xrayLauncher(largeFont: Boolean, importOnly: Boolean = false): () -
 }
 
 @Composable
-private fun SettingsHubContent(
+private fun SettingsQuickControls(
     tuning: VelaTuningSettings,
     warpState: WarpUiState,
     modeNotice: SettingsModeNotice?,
-    backupNotice: String?,
     expandedInfoKey: String?,
     onToggleInfo: (String) -> Unit,
     onSaveTuning: (VelaTuningSettings) -> Unit,
-    onOpenExternalUrl: (String, String) -> Unit,
     onOpenSection: (SettingsSection) -> Unit,
 ) {
-    val palette = LocalVelaPalette.current
-    var showThanks by rememberSaveable { mutableStateOf(false) }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 14.dp)) {
         MirrlyGroupCard {
             val appearance = SettingsSection.SYSTEM_APPEARANCE
             MirrlyActionRow(
@@ -420,7 +401,19 @@ private fun SettingsHubContent(
             )
         }
     }
+}
 
+@Composable
+private fun SettingsHubContent(
+    tuning: VelaTuningSettings,
+    warpState: WarpUiState,
+    modeNotice: SettingsModeNotice?,
+    backupNotice: String?,
+    onOpenExternalUrl: (String, String) -> Unit,
+    onOpenSection: (SettingsSection) -> Unit,
+) {
+    val palette = LocalVelaPalette.current
+    var showThanks by rememberSaveable { mutableStateOf(false) }
     if (!backupNotice.isNullOrBlank()) {
         MirrlyGroupCard {
             Text(

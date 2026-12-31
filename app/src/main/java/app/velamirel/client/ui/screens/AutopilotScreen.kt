@@ -14,20 +14,18 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -72,7 +70,6 @@ import app.velamirel.client.ui.mirrly.MirrlyHairlineDivider
 import app.velamirel.client.ui.mirrly.MirrlyOutlinePill
 import app.velamirel.client.ui.mirrly.MirrlySwitchRow
 import app.velamirel.client.ui.mirrly.MirrlyTwoTapDangerButton
-import app.velamirel.client.ui.mirrly.adaptiveMaxWidth
 import app.velamirel.client.ui.mirrly.velaFocusBorder
 import app.velamirel.client.vpn.PhysicalNetworkTracker
 import app.velamirel.client.vpn.VelaVpnService
@@ -194,14 +191,9 @@ fun AutopilotScreen(
         blockReason == RescanBlockReason.MANUAL_STRATEGY ||
         (blockReason == null && snap.state == "warp_recommended" && snap.tspuProfile.isNotBlank())
 
-    Column(
-        modifier = Modifier.adaptiveMaxWidth(sectionWidthLimit()).fillMaxSize()
-            .verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        TideSectionHeader(title = stringResource(R.string.autopilot_screen_title))
+    val status: @Composable ColumnScope.() -> Unit = {
 
-        MirrlyGroupCard(Modifier.padding(horizontal = 16.dp)) {
+        MirrlyGroupCard(Modifier.padding(horizontal = 16.dp).padding(top = 16.dp)) {
             MirrlySwitchRow(
                 iconRes = R.drawable.ic_vela_autopilot,
                 title = stringResource(R.string.autopilot_card_title),
@@ -263,7 +255,12 @@ fun AutopilotScreen(
                 }
             }
         }
-
+    }
+    TideSectionLayout(
+        title = stringResource(R.string.autopilot_screen_title),
+        secondarySpacing = 16.dp,
+        primary = status,
+    ) {
         AnimatedVisibility(
             modifier = Modifier.padding(horizontal = 16.dp),
             visible = !autopilotState.enabled,
