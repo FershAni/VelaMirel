@@ -19,16 +19,21 @@ class VelaAppUpdaterTest {
     }
 
     @Test
-    fun fix112OffersMatchingApkAndChecksumsTo111() {
-        val json = releaseJson("[FIX] Vela Mirel 1.1.2", "1.1.2")
-        val download = "https://github.com/FershAni/VelaMirel/releases/download/v1.1.2"
+    fun fixReleasesOfferMatchingApkAndChecksumsToPreviousVersion() {
+        assertFixUpgrade("1.1.1", "1.1.2")
+        assertFixUpgrade("1.1.2", "1.1.3")
+    }
+
+    private fun assertFixUpgrade(installed: String, published: String) {
+        val json = releaseJson("[FIX] Vela Mirel $published", published)
+        val download = "https://github.com/FershAni/VelaMirel/releases/download/v$published"
         for (abi in abis) {
-            val result = VelaAppUpdater.evaluateLatestRelease(json, "1.1.1", listOf(abi))
+            val result = VelaAppUpdater.evaluateLatestRelease(json, installed, listOf(abi))
             val info = (result as AppUpdateState.Available).info
-            assertEquals("v1.1.2", info.tagName)
-            assertEquals("1.1.2", info.version)
+            assertEquals("v$published", info.tagName)
+            assertEquals(published, info.version)
             assertEquals(UpdateKind.FIX, info.kind)
-            val apk = "Vela-Mirel-1.1.2-$abi.apk"
+            val apk = "Vela-Mirel-$published-$abi.apk"
             assertEquals(apk, info.apkAsset.name)
             assertEquals("$download/$apk", info.apkAsset.downloadUrl)
             assertEquals("SHA256SUMS.txt", info.sha256SumsAsset?.name)

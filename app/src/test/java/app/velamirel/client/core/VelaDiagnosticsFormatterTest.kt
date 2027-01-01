@@ -80,6 +80,21 @@ class VelaDiagnosticsFormatterTest {
         )
 
     @Test
+    fun callEvidenceIsExplicitlyLimitedToPacketObservations() {
+        val noTrace = report("", logs = listOf("telegram_test mtproto=CONNECTED call_route=AWG"))
+        assertTrue(noTrace.contains("Звонки Telegram: качество не проверялось"))
+        assertFalse(noTrace.contains("Наблюдения UDP"))
+        val trace = "call_udp path=masque kind=telegram_dc out=3 back=1 rejected=0"
+        val withTrace = report("", logs = listOf(trace))
+        assertTrue(withTrace.contains("Наблюдения UDP"))
+        assertTrue(withTrace.contains("IPv4 и IPv6"))
+        assertTrue(withTrace.contains("TURN send/data"))
+        assertTrue(withTrace.contains("без привязки к конкретному звонку"))
+        assertTrue(withTrace.contains(trace))
+        assertTrue(withTrace.contains("качество не проверялось"))
+    }
+
+    @Test
     fun reportsAutomaticSniAndOmitsInactiveCustomEndpoint() {
         val report = report("")
         assertTrue("expected [AUTO-DIAGNOSIS] header in report: $report", report.contains("[AUTO-DIAGNOSIS]"))

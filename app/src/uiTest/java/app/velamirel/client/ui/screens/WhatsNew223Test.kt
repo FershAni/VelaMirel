@@ -39,26 +39,26 @@ class WhatsNew223Test {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun upgradeFrom111ShowsNewsOnceWhenEnabled() {
+    fun upgradeFrom112ShowsNewsOnceWhenEnabled() {
         val current = BuildConfig.VERSION_CODE
-        assertEquals(14, current)
-        assertTrue(updateIsDue(baseline = 13, lastSeen = 13, current = current, enabled = true))
-        assertFalse(updateIsDue(baseline = 13, lastSeen = 13, current = current, enabled = false))
-        assertFalse(updateIsDue(baseline = 13, lastSeen = current, current = current, enabled = true))
+        assertEquals(15, current)
+        assertTrue(updateIsDue(baseline = 14, lastSeen = 14, current = current, enabled = true))
+        assertFalse(updateIsDue(baseline = 14, lastSeen = 14, current = current, enabled = false))
+        assertFalse(updateIsDue(baseline = 14, lastSeen = current, current = current, enabled = true))
         assertFalse(updateIsDue(baseline = current, lastSeen = 0, current = current, enabled = true))
     }
 
     @Test
     @Config(qualifiers = "ru-rRU-w320dp-h720dp-port-xhdpi")
-    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_228_ru")
+    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_232_ru")
 
     @Test
     @Config(qualifiers = "en-rUS-w320dp-h720dp-port-xhdpi")
-    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close, "news_228_en")
+    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close, "news_232_en")
 
     @Test
     @Config(qualifiers = "ru-rRU-w640dp-h300dp-land-mdpi")
-    fun compactLandscapeSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_228_landscape")
+    fun compactLandscapeSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_232_landscape")
 
     private fun checkSheet(theme: SurfaceTheme, closeLabel: Int, captureName: String) {
         val visible = mutableStateOf(true)
@@ -78,20 +78,22 @@ class WhatsNew223Test {
 
         fun label(id: Int) = rule.activity.getString(id)
         val title = rule.activity.getString(R.string.whats_new_title, BuildConfig.VERSION_NAME)
-        assertEquals("1.1.2", BuildConfig.VERSION_NAME.removeSuffix("-debug"))
+        assertEquals("1.1.3", BuildConfig.VERSION_NAME.removeSuffix("-debug"))
         assertTrue(title.contains(BuildConfig.VERSION_NAME))
         rule.onNodeWithText(title).assertIsDisplayed()
         val subtitle = label(R.string.whats_new_subtitle)
-        assertTrue(subtitle.contains("1.1.1"))
-        val appearance = "${label(SettingsSection.SYSTEM_APPEARANCE.titleRes)} ›"
+        assertTrue(subtitle.contains("1.1.2"))
+        val hybrid = label(R.string.whats_new_hybrid_desc)
+        val russian = rule.activity.resources.configuration.locales[0].language == "ru"
+        assertTrue(hybrid.contains(if (russian) "с Wi-Fi на LTE" else "from Wi-Fi to LTE"))
+        assertTrue(hybrid.contains(if (russian) "иногда зависает" else "can still get stuck"))
+        val logs = "${label(SettingsSection.BACKUP_LOGS.titleRes)} ›"
         val toggle = label(R.string.tuning_show_whats_new)
         val expected = listOf(
             subtitle,
-            label(R.string.whats_new_landscape_title), label(R.string.whats_new_landscape_desc), appearance,
-            label(R.string.whats_new_tablet_title), label(R.string.whats_new_tablet_desc),
-            label(R.string.whats_new_xray_title), label(R.string.whats_new_xray_desc),
-            label(R.string.whats_new_interface_title), label(R.string.whats_new_interface_desc),
-            label(R.string.whats_new_expert_title), label(R.string.whats_new_expert_desc),
+            label(R.string.whats_new_calls_title), label(R.string.whats_new_calls_desc),
+            label(R.string.whats_new_hybrid_title), hybrid,
+            label(R.string.whats_new_diagnostics_title), label(R.string.whats_new_diagnostics_desc), logs,
             toggle,
         )
         val scroll = SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy)
@@ -104,11 +106,11 @@ class WhatsNew223Test {
         for (text in expected) {
             val row = rule.onNodeWithText(text).performScrollTo().assertIsDisplayed()
             when (text) {
-                appearance -> row.performClick()
+                logs -> row.performClick()
                 toggle -> row.assertIsOn().performClick().assertIsOff()
             }
         }
-        rule.runOnIdle { assertEquals(listOf(SettingsSection.SYSTEM_APPEARANCE), opened) }
+        rule.runOnIdle { assertEquals(listOf(SettingsSection.BACKUP_LOGS), opened) }
         rule.onNodeWithText(label(closeLabel)).assertIsDisplayed().performClick()
         rule.onNodeWithText(title).assertDoesNotExist()
     }

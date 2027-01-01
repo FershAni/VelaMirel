@@ -170,13 +170,32 @@ pub(super) async fn first(
 
 #[derive(Clone, Copy)]
 pub(super) struct ProbeRoute {
+    pub(super) verified_http: bool,
+    pub(super) alternate: bool,
     local: Ipv4Addr,
     port: u16,
 }
 
 impl ProbeRoute {
-    fn new(local: Ipv4Addr) -> Self {
+    pub(super) fn verified_alternate(self) -> bool {
+        self.alternate && self.verified_http
+    }
+
+    pub(super) fn follow_up(self) -> Option<readiness::Check> {
+        readiness::Check::new(self.local, self.port)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_result(mut self, alternate: bool, verified: bool) -> Self {
+        self.alternate = alternate;
+        self.verified_http = verified;
+        self
+    }
+
+    pub(super) fn new(local: Ipv4Addr) -> Self {
         Self {
+            verified_http: false,
+            alternate: false,
             local,
             port: 20_000
                 + (std::time::SystemTime::now()
@@ -299,7 +318,7 @@ async fn verify(
     if remaining.is_zero() {
         return Evidence::Inconclusive;
     }
-    let Some(mut check) = readiness::Check::new(route.local, route.port) else {
+    let Some(mut check) = route.follow_up() else {
         return Evidence::Inconclusive;
     };
     let outcome = tokio::select! {
@@ -363,8 +382,9 @@ pub(super) async fn select(
         return (Some(winner), None);
     }
     let started = Instant::now();
-    let route = ProbeRoute::new(cfg.address_v4);
+    let mut route = ProbeRoute::new(cfg.address_v4);
     let result = verify(&mut winner, route, &mut screen, CHECK_LIMIT).await;
+    route.verified_http = result == Evidence::Http;
     emit_log(
         0,
         &format!(
@@ -395,6 +415,8 @@ pub(super) async fn select(
                 winner = other;
                 let budget = TOTAL_LIMIT.saturating_sub(started.elapsed());
                 let status = verify(&mut winner, route, &mut screen, budget).await;
+                route.alternate = true;
+                route.verified_http = status == Evidence::Http;
                 emit_log(
                     0,
                     &format!(
@@ -523,6 +545,8 @@ mod tests {
     #[test]
     fn mobile_filter_checks_both_addresses_and_ports_and_icmp_quote() {
         let r = ProbeRoute {
+            verified_http: false,
+            alternate: false,
             local: Ipv4Addr::new(172, 16, 0, 2),
             port: 22001,
         };

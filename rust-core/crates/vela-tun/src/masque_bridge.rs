@@ -279,6 +279,7 @@ async fn pump(
     let incoming_epoch = epoch.clone();
     // Both halves are polled on this one worker. No borrow spans an await.
     let retry = &RefCell::new(UdpRetry::default());
+    let calls = &RefCell::new((Link::INITIAL, super::call_udp::Calls::default()));
     let routes = client.clone();
     let outbound = async move {
         let mut buffer = vec![0; 65575];
@@ -292,6 +293,7 @@ async fn pump(
             }
             if current != link {
                 current = link;
+                calls.replace((link, super::call_udp::Calls::default()));
                 if link.online {
                     retry.borrow_mut().handover(Instant::now());
                 } else {
@@ -368,7 +370,17 @@ async fn pump(
                     } else {
                         let token = stall.before_write(seg.as_ref(), packet, link.online);
                         retry.borrow_mut().sent(packet, Instant::now());
-                        write_packet(native, packet).await?;
+                        let result = write_packet(native, packet).await;
+                        if link.online && *epoch.borrow() == link
+                            && let Some(udp) = crate::parse_l3_udp(packet)
+                        {
+                            let now = Instant::now();
+                            let trace = &mut calls.borrow_mut().1;
+                            if let Some(c) = trace.outgoing(&udp, now) {
+                                trace.sent("masque", c, result.is_ok(), now);
+                            }
+                        }
+                        result?;
                         if let Some(token) = token && *epoch.borrow() == link {
                             stall.sent(token, packet, Instant::now());
                         }
@@ -391,6 +403,13 @@ async fn pump(
                         routes.deliver(seg.src.ip(), seg.dst.ip(), seg.dst.port(), &mut packet.to_vec(), incoming_epoch.borrow().generation);
                     } else {
                         retry.borrow_mut().received(packet);
+                        let link = *incoming_epoch.borrow();
+                        if link.online && let Some(udp) = crate::parse_l3_udp(packet) {
+                            let mut trace = calls.borrow_mut();
+                            if trace.0 == link {
+                                trace.1.received("masque", &udp, Instant::now());
+                            }
+                        }
                         write_packet(tun, packet).await?;
                     }
                 }

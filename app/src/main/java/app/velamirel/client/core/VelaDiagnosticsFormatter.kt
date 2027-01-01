@@ -500,6 +500,14 @@ object VelaDiagnosticsFormatter {
                     "pool=${tuning.tgPoolSize} | buf=${tuning.tgBufferKb}KB"
             )
 
+            appendLine("Звонки Telegram: качество не проверялось. MTProto показывает только состояние прокси.")
+            if (visibleLogs.any { "call_udp path=" in it }) {
+                appendLine("Наблюдения UDP (call_udp) за время журнала. out — очередь AWG или запись в мост MASQUE, back — обратные пакеты, rejected — отказ при отправке.")
+                appendLine("telegram_dc — узлы Telegram, stun_peer — другие узлы STUN любого приложения. Эти данные не подтверждают звук.")
+                appendLine("Для IPv4 и IPv6 показаны исходящие запросы и входящие успешные ответы STUN Binding (bind/bound) и TURN Allocate (alloc/allocated).")
+                appendLine("errors — входящие ошибки STUN, включая запрос авторизации. TURN send/data — отправка и приём, control — прочие служебные сообщения STUN/TURN.")
+                appendLine("other_out/other_back — остальные UDP-пакеты в обе стороны. Счётчики накопительные, без привязки к конкретному звонку.")
+            }
             if (visibleLogs.size < minOf(logLimit, logs.size)) {
                 appendLine("Длинные строки не поместились в предпросмотр. Сохраните журнал в файл.")
             }

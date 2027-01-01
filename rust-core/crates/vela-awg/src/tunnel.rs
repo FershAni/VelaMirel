@@ -46,6 +46,8 @@ use reserve::{FirstReserve, ReserveRace, reserve_batch};
 mod mobile_batch;
 #[path = "mobile_start.rs"]
 mod mobile_start;
+#[path = "handover_check.rs"]
+mod handover_check;
 #[path = "personal_dns.rs"]
 mod personal_dns;
 #[path = "readiness.rs"]
@@ -291,6 +293,7 @@ impl AwgTunnelConfig {
 #[derive(Debug, Default)]
 pub struct AwgTunnelTelemetry {
     relay_epoch: AtomicU64,
+    selective_split: AtomicBool,
     pub phase_code: AtomicU8, // 0 = standard, 1 = stun_burst, 2 = h2_escalated
     pub connected: AtomicBool,
     pub escalated_phase2_h2: AtomicBool,
@@ -314,6 +317,7 @@ pub struct AwgSampleSnapshot {
 
 #[derive(Debug)]
 struct AwgNetworkSample {
+    hybrid_handover: bool,
     generation: u64,
     network: String,
     started: Instant,
@@ -326,6 +330,7 @@ impl Default for AwgNetworkSample {
     fn default() -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Self {
+            hybrid_handover: false,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             network: String::new(),
             started: Instant::now(),
@@ -386,9 +391,19 @@ impl AwgTunnelTelemetry {
         // Failure of the previous link says nothing about UDP on this generation.
         self.phase_code.store(0, Ordering::Release);
         self.escalated_phase2_h2.store(false, Ordering::Release);
-        let next = Arc::new(AwgNetworkSample::new(key));
-        *self.sample.lock() = Arc::clone(&next);
+        let mut previous = self.sample.lock();
+        let mut sample = AwgNetworkSample::new(key);
+        sample.hybrid_handover = previous.network.starts_with("wifi_")
+            && sample.network.starts_with("cell_")
+            && self.selective_split.load(Ordering::Acquire);
+        let next = Arc::new(sample);
+        *previous = Arc::clone(&next);
         next
+    }
+
+    pub fn set_relay_mode(&self, selective: bool) {
+        self.selective_split.store(selective, Ordering::Release);
+        self.relay_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn sample_snapshot(&self) -> AwgSampleSnapshot {
@@ -419,10 +434,6 @@ impl AwgTunnelHandle {
     pub fn try_send_routed(&self, packet: Vec<u8>, relay: Option<IpAddr>) -> bool {
         let relay = relay.map(|ip| (ip, self.telemetry.relay_epoch.load(Ordering::Acquire)));
         self.outbound_tx.try_send(session_io::Outbound { packet, relay }).is_ok()
-    }
-
-    pub fn reset_relay_watch(&self) {
-        self.telemetry.relay_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn notify_control(&self, ev: AwgControlEvent) {
@@ -1227,13 +1238,21 @@ async fn run_awg_tunnel_loop(
         let mut unanswered_syns: Option<UnansweredSyns> = None;
         let mut https_retries = HttpsRetries::default();
         let mut relays = relay_watch::Watch::default();
-        telemetry.relay_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = telemetry.relay_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut follow_up = None;
+        let mut verified_start = None;
         let cellular = sample.network.starts_with("cell_");
         if mobile_start::take_first(&mut mobile_publication, sample.generation, remote)
             && can_recover && cfg.screen_on && noise.is_established()
         {
             emit_log(0, "vela-awg: mobile_watch awaiting_app_syn_ack");
             https_retries.enable_mobile_start(Instant::now());
+            if automatic_pool && sample.hybrid_handover && probe_route.is_some()
+                && telemetry.selective_split.load(Ordering::Acquire)
+            {
+                follow_up = Some(handover_check::FollowUp::arm(epoch, Instant::now()));
+                verified_start = probe_route.filter(|r| r.verified_http).map(|_| epoch);
+            }
         }
         let mut consecutive_udp_errs: u32 = 0;
         let mut last_rekey_attempt: Option<Instant> = None;
@@ -1274,6 +1293,8 @@ async fn run_awg_tunnel_loop(
                         }
                         Some(AwgControlEvent::ScreenState { screen_on }) => {
                             if cfg.screen_on != screen_on {
+                                follow_up = None;
+                                verified_start = None;
                                 relays.reset();
                                 unanswered_syns = None;
                                 https_retries = HttpsRetries::default();
@@ -1305,6 +1326,9 @@ async fn run_awg_tunnel_loop(
                         if probe_route.is_some_and(|route| route.claimed_by_app(&pkt)) {
                             probe_route = None;
                         }
+                        // A queued relay can be the first application packet on LTE.
+                        // Yield before sending, even if it predates the new session epoch.
+                        handover_check::yield_to_app(&mut follow_up, relay.is_some(), probe_route.is_some());
                         if noise.is_established() {
                             if let Ok(wire) = noise.encapsulate_data(&pkt) {
                                 if send_awg_data(&udp, &wire, &pkt, &mut delivery, &telemetry).await {
@@ -1314,10 +1338,14 @@ async fn run_awg_tunnel_loop(
                                             (cfg.screen_on && can_recover).then_some(&mut unanswered_syns));
                                         if cfg.screen_on && can_recover {
                                             https_retries.sent(&pkt, last_tx);
-                                            if cellular && received_transport_pkt && let Some((ip, epoch)) = relay
+                                            if cellular && let Some((ip, epoch)) = relay
                                                 && epoch == telemetry.relay_epoch.load(Ordering::Acquire)
                                             {
-                                                relays.sent_in(epoch, ip, last_tx);
+                                                if received_transport_pkt {
+                                                    relays.sent_in(epoch, ip, last_tx, &pkt);
+                                                } else if sample.recovery_window(initial_generation, last_tx) {
+                                                    relays.before_reply(epoch, verified_start, ip, last_tx, &pkt);
+                                                }
                                             }
                                         }
                                     }
@@ -1363,6 +1391,8 @@ async fn run_awg_tunnel_loop(
                                 if noise.has_pending_handshake() && noise.is_handshake_response(slice) {
                                     let was_established = noise.is_established();
                                     if noise.consume_response(slice).is_ok() {
+                                        follow_up = None;
+                                        verified_start = None;
                                         relays.reset();
                                         unanswered_syns = None;
                                         https_retries = HttpsRetries::default();
@@ -1412,6 +1442,8 @@ async fn run_awg_tunnel_loop(
                                     }
                                 } else if noise.is_cookie_reply(slice) {
                                     if noise.consume_cookie_reply(slice).is_ok() {
+                                        follow_up = None;
+                                        verified_start = None;
                                         relays.reset();
                                         unanswered_syns = None;
                                         https_retries = HttpsRetries::default();
@@ -1423,6 +1455,8 @@ async fn run_awg_tunnel_loop(
                                         }
                                     }
                                 } else if noise.is_likely_responder_gone(slice) {
+                                    follow_up = None;
+                                    verified_start = None;
                                     relays.reset();
                                     unanswered_syns = None;
                                     https_retries = HttpsRetries::default();
@@ -1437,6 +1471,9 @@ async fn run_awg_tunnel_loop(
                                     match noise.decapsulate_data(slice) {
                                         Ok(Some(inner_ip)) => {
                                             if probe_route.is_some_and(|route| route.reply(&inner_ip)) {
+                                                if let Some(pending) = &mut follow_up {
+                                                    pending.reply(inner_ip);
+                                                }
                                                 if let Some(trace) = &mut delivery.path {
                                                     trace.filtered();
                                                 }
@@ -1459,6 +1496,9 @@ async fn run_awg_tunnel_loop(
                                             );
                                             if !queued {
                                                 https_retries.disable_mobile_start();
+                                                follow_up = None;
+                                            } else if let Some(pending) = &mut follow_up {
+                                                pending.application_reply();
                                             }
                                             if queued && payload {
                                                 first_reserve.observe(last_rx);
@@ -1569,6 +1609,18 @@ async fn run_awg_tunnel_loop(
                         // alone, keepalives, or while a soft rekey is pending.
                         let now = Instant::now();
                         let at_network_start = sample.recovery_window(initial_generation, now);
+                        let check_stall = if follow_up.is_some() && cfg.screen_on && at_network_start
+                            && age_secs < REKEY_AFTER_SECS && last_stall_recovery.is_none()
+                        {
+                            if let Some(pending) = &mut follow_up {
+                                pending.unanswered(now, delivery.unanswered, delivery.since);
+                            }
+                            handover_check::tick(&mut follow_up, probe_route,
+                                telemetry.relay_epoch.load(Ordering::Acquire), now, last_rx, &mut noise, &udp).await
+                        } else {
+                            follow_up = None;
+                            None
+                        };
                         let https_stall = https_retries.stalled(now);
                         let repeated = if at_network_start && received_transport_pkt
                             && can_recover && cfg.screen_on
@@ -1618,6 +1670,8 @@ async fn run_awg_tunnel_loop(
                         } else {
                             None
                         };
+                        let early = early.or(check_stall.filter(|_| first_rotation && stalled.is_none()
+                            && mobile_stall.is_none() && epoch == telemetry.relay_epoch.load(Ordering::Acquire)));
                         let (fresh, primary_grace) = if mobile_stall.is_some() && first_rotation && can_recover {
                             reserve::mobile_reserve(&endpoints, &batch, remote, &penalized_data_endpoints, now)
                         } else if early.is_some() || (stalled.is_some() && (first_rotation || retry) && can_recover) {
@@ -1635,7 +1689,9 @@ async fn run_awg_tunnel_loop(
                                 && penalized_data_endpoints.get(ep).is_none_or(|until| *until <= Instant::now()))
                         {
                             let now = Instant::now();
-                            if watch == "relay_udp" {
+                            if watch == "hybrid_check" {
+                                emit_log(1, "vela-awg: hybrid_check recovery=first_reserve");
+                            } else if watch == "relay_udp" {
                                 emit_log(1, &format!(
                                     "vela-awg: stalled session reason=relay_no_rx recovery={recovery} sent_udp={count} duration_ms={} rotating endpoint watch={watch}",
                                     now.duration_since(first).as_millis(),
@@ -1661,7 +1717,7 @@ async fn run_awg_tunnel_loop(
                             }
                             penalized_data_endpoints.insert(remote, now + DATA_BLACKHOLE_PENALTY);
                             // UDP silence is a local recovery hint, not a persistent server verdict.
-                            if watch != "relay_udp" && let Some(round) = ranking {
+                            if !matches!(watch, "relay_udp" | "hybrid_check") && let Some(round) = ranking {
                                 round.observe(remote, Observation::Blackhole);
                             }
                             reorder = automatic_pool;
@@ -2162,6 +2218,20 @@ mod tests {
                 assert!(!watch.masque_stalled(at(8)));
             }
         }
+    }
+
+    #[test]
+    fn hybrid_check_is_only_armed_on_wifi_to_cell_in_selective_mode() {
+        let t = AwgTunnelTelemetry::default();
+        t.reset_sample("wifi_1");
+        assert!(!t.reset_sample("cell_1").hybrid_handover);
+        t.set_relay_mode(true);
+        assert!(!t.reset_sample("cell_2").hybrid_handover);
+        assert!(!t.reset_sample("wifi_2").hybrid_handover);
+        assert!(t.reset_sample("cell_3").hybrid_handover);
+        t.set_relay_mode(false);
+        t.reset_sample("wifi_3");
+        assert!(!t.reset_sample("cell_4").hybrid_handover);
     }
 
     #[test]

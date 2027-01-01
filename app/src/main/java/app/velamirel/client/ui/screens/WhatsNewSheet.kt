@@ -50,30 +50,20 @@ internal fun WhatsNewSheet(
     val palette = LocalVelaPalette.current
     val items = listOf(
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_home,
-            titleRes = R.string.whats_new_landscape_title,
-            descRes = R.string.whats_new_landscape_desc,
-            section = SettingsSection.SYSTEM_APPEARANCE,
+            iconRes = R.drawable.ic_vela_telegram,
+            titleRes = R.string.whats_new_calls_title,
+            descRes = R.string.whats_new_calls_desc,
         ),
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_theme,
-            titleRes = R.string.whats_new_tablet_title,
-            descRes = R.string.whats_new_tablet_desc,
+            iconRes = R.drawable.ic_vela_warp,
+            titleRes = R.string.whats_new_hybrid_title,
+            descRes = R.string.whats_new_hybrid_desc,
         ),
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_servers,
-            titleRes = R.string.whats_new_xray_title,
-            descRes = R.string.whats_new_xray_desc,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_diagnostics,
-            titleRes = R.string.whats_new_interface_title,
-            descRes = R.string.whats_new_interface_desc,
-        ),
-        WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_settings,
-            titleRes = R.string.whats_new_expert_title,
-            descRes = R.string.whats_new_expert_desc,
+            iconRes = R.drawable.ic_vela_backup,
+            titleRes = R.string.whats_new_diagnostics_title,
+            descRes = R.string.whats_new_diagnostics_desc,
+            section = SettingsSection.BACKUP_LOGS,
         ),
     )
 

@@ -1,8 +1,8 @@
 # Исходники Vela Mirel к APK
 
-Vela Mirel 1.1.2 (versionCode 14) распространяется по GNU GPL версии 3 (GPL-3.0-only). Исходники этой сборки закреплены [тегом v1.1.2](https://github.com/FershAni/VelaMirel/tree/v1.1.2). Сохраните [LICENSE](../LICENSE), [уведомления](../THIRD_PARTY_LICENSES.txt) и исходные лицензии зависимостей. Сведения о происхождении приложите к каждому комплекту сборок.
+Vela Mirel 1.1.3 (versionCode 15) распространяется по GNU GPL версии 3 (GPL-3.0-only). Исходники этой сборки закреплены [тегом v1.1.3](https://github.com/FershAni/VelaMirel/tree/v1.1.3). Сохраните [LICENSE](../LICENSE), [уведомления](../THIRD_PARTY_LICENSES.txt) и исходные лицензии зависимостей. Сведения о происхождении приложите к каждому комплекту сборок.
 
-1 января 2027 г. по сравнению с 1.1.1 обновлены интерфейс и навигация на телефонах, планшетах и Android TV. В [выпуске 1.1.2](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.2) доступны сборки для arm64-v8a, armeabi-v7a, x86, x86_64, универсальный APK и файл SHA256SUMS.txt.
+1 января 2027 г. по сравнению с 1.1.2 изменены обработка запросов при звонках Telegram, проверка соединения в гибриде после смены сети и диагностика. В [выпуске 1.1.3](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.3) доступны сборки для arm64-v8a, armeabi-v7a, x86, x86_64, универсальный APK и файл SHA256SUMS.txt.
 
 ## Состав комплекта
 

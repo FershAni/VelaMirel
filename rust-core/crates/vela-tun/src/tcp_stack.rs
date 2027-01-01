@@ -69,6 +69,8 @@ mod masque_bridge;
 #[cfg(unix)]
 pub use masque_bridge::MasqueBridge;
 
+#[path = "call_udp.rs"]
+mod call_udp;
 #[path = "route_log.rs"]
 mod route_log;
 #[path = "client_delivery.rs"]
@@ -500,6 +502,7 @@ pub struct TunSharedContext {
     hybrid_tcp: hybrid_replies::Replies,
     dns_window: dns_window::Window,
     warp_route_log: route_log::WarpRouteLog,
+    call_udp: Mutex<call_udp::Calls>,
     video_routes: video_trial::Routes,
     warp_reload_notify: Arc<Notify>,
     abort_smoltcp_flows: AtomicBool,
@@ -551,6 +554,7 @@ impl TunSharedContext {
             hybrid_tcp: hybrid_replies::Replies::default(),
             dns_window: dns_window::Window::default(),
             warp_route_log: route_log::WarpRouteLog::default(),
+            call_udp: Mutex::new(call_udp::Calls::default()),
             video_routes: video_trial::Routes::default(),
             warp_reload_notify: Arc::new(Notify::new()),
             abort_smoltcp_flows: AtomicBool::new(false),
@@ -1023,7 +1027,7 @@ impl TunSharedContext {
         let handover = reused.is_some_and(|(prev, next)| prev.network_key != next.network_key);
         if prev_mode != mode {
             if let Some(handle) = self.warp_handle.lock().as_ref() {
-                handle.reset_relay_watch();
+                handle.telemetry.set_relay_mode(mode == TunWarpMode::SelectiveSplit);
             }
             self.video_routes.reset(true);
             // Finish both generation changes under warp_cfg before the router
@@ -1064,6 +1068,7 @@ impl TunSharedContext {
         } else {
             self.clear_dead_video_cdn_ips();
             self.warp_voip_udp_ips.lock().clear();
+            self.call_udp.lock().reset();
             self.warp_gen.fetch_add(1, Ordering::Release);
             drop(saved);
             self.warp_reload_notify.notify_one();
@@ -1317,6 +1322,7 @@ impl TunSharedContext {
         // A live AWG handover keeps established streams, but never carries trial evidence.
         self.video_routes.reset(false);
         self.tun_telemetry.direct_quic.reset();
+        self.call_udp.lock().reset();
         self.direct_udp_gen.fetch_add(1, Ordering::Release);
         self.warp_reload_notify.notify_one();
     }
@@ -1400,7 +1406,9 @@ impl TunSharedContext {
                 Arc::clone(&self.warp_write_watch),
             );
             let mut active = self.warp_handle.lock();
-            let mobile_start = self.current_warp_mode() == TunWarpMode::FullTunnel
+            let mode = self.current_warp_mode();
+            handle.telemetry.set_relay_mode(mode == TunWarpMode::SelectiveSplit);
+            let mobile_start = mode == TunWarpMode::FullTunnel
                 && self.begin_mobile_dns_start(&handle);
             *active = Some(handle);
             self.published_warp_gen.store(self.warp_gen.load(Ordering::Acquire), Ordering::Release);
@@ -1413,6 +1421,7 @@ impl TunSharedContext {
     }
 
     pub fn stop_warp_tunnel(&self) {
+        self.call_udp.lock().reset();
         self.video_routes.reset(true);
         if let Some(prev) = self.warp_handle.lock().take() {
             self.published_warp_gen.store(u64::MAX, Ordering::Release);
@@ -1603,6 +1612,11 @@ pub async fn run_tun_packet_router(
                         ctx.tun_telemetry
                             .tun_tx_packets
                             .fetch_add(1, Ordering::Relaxed);
+                        if let Some(udp) = parse_l3_udp(&cur_warp_pkt)
+                            && udp.src_port != 53
+                        {
+                            ctx.call_udp.lock().received(ctx.current_warp_mode().as_str(), &udp, Instant::now());
+                        }
                         if !send_tun_packet_until_shutdown(&tun_out_tx, cur_warp_pkt, &mut shutdown_rx).await {
                             break 'router;
                         }
@@ -2096,14 +2110,19 @@ fn handle_inbound_l3_packet(
         _ => None,
     };
 
+    // Require a selected WARP route and a matching UDP tuple, never just a shared relay IP.
+    let udp = parse_l3_udp(&pkt);
+    let call = udp.as_ref().filter(|_| warp_route_reason.is_some())
+        .and_then(|u| ctx.call_udp.lock().outgoing(u, Instant::now()));
     let drop_quic =
         ctx.router_cfg.read().drop_quic_on_443 || ctx.dpi_cfg.read().effective_drop_quic();
-    if let Some(udp) = parse_l3_udp(&pkt)
+    if let Some(udp) = udp.as_ref()
         && udp.dst_port == 443
         && drop_quic
         && !is_telegram_dc_ip(udp.dst_ip)
         && !udp.payload.is_empty()
-        && !(ctx.is_dpi_only() && is_direct_discord_voice(&udp, udp_nat))
+        && call.is_none()
+        && !(ctx.is_dpi_only() && is_direct_discord_voice(udp, udp_nat))
     {
         ctx.tun_telemetry
             .dropped_quic_packets
@@ -2142,6 +2161,9 @@ fn handle_inbound_l3_packet(
             ctx.tun_telemetry
                 .warp_routed_packets
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(candidate) = call {
+            ctx.call_udp.lock().sent(warp_mode.as_str(), candidate, queued, Instant::now());
         }
         if let Some(flow) = flow {
             if flow.queued_telegram_udp(queued) {
@@ -4662,6 +4684,52 @@ mod tests {
         assert_eq!((udp.dst_ip, udp.dst_port), (client, 55555));
         assert_eq!(udp.payload, packets[1]);
         assert_eq!(close_udp_relays(&nat).await, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn telegram_call_stun_443_preserves_warp_and_quic_policy() {
+        for mode in [TunWarpMode::SelectiveSplit, TunWarpMode::FullTunnel] {
+            let ctx = Arc::new(TunSharedContext::new(TunRouterConfig {
+                drop_quic_on_443: true, ..Default::default()
+            }));
+            ctx.configure_warp(mode, Some(handover_test_config()), vec![]);
+            attach_test_awg(&ctx);
+            let mut phy = QueuePhyDevice::new(1280);
+            let now = || SmolInstant::from_micros(0);
+            let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut phy, now());
+            let (output, mut replies) = mpsc::channel(16);
+            let client = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2));
+            let dest = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+            // No yield to the local test tunnel. Observe only queue admission and ICMP.
+            let mut route = |port, payload: &[u8]| {
+                let packet = build_l3_udp_packet(client, port, dest, 443, payload).unwrap();
+                let before = ctx.tun_telemetry.warp_routed_packets.load(Ordering::Relaxed);
+                handle_inbound_l3_packet(
+                    packet, &mut phy, &mut iface, &now, &mut SocketSet::new(vec![]),
+                    &mut LocalTcpFlows::default(), &Arc::new(Mutex::new(HashMap::new())),
+                    &mut HashMap::new(), &mut dns_window::Pending::default(), &ctx,
+                    &Arc::new(Semaphore::new(1)), &output,
+                );
+                let after = ctx.tun_telemetry.warp_routed_packets.load(Ordering::Relaxed);
+                (after - before, replies.try_recv().is_ok())
+            };
+            let stun = [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            let rtp = [0x80, 120, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4, 5];
+            let quic = [0xc3, 0, 0, 0, 1, 8, 1, 2];
+            assert_eq!(route(55555, &rtp), (0, true));
+            assert_eq!(route(55555, &stun), (1, false), "{mode:?} STUN");
+            assert_eq!(route(55555, &rtp), (1, false), "{mode:?} media");
+            assert_eq!(route(55556, &rtp), (0, true));
+            assert_eq!(route(55555, &quic), (0, true));
+            let peer = crate::ParsedL3Udp { src_ip: client, src_port: 55555, dst_ip: dest, dst_port: 443, payload: &stun };
+            let candidate = ctx.call_udp.lock().outgoing(&peer, Instant::now()).unwrap();
+            ctx.reset_direct_udp();
+            ctx.call_udp.lock().sent(mode.as_str(), candidate, true, Instant::now());
+            assert_eq!(route(55555, &rtp), (0, true));
+            assert_eq!(route(55555, &stun), (1, false));
+            ctx.stop_warp_tunnel();
+            assert_eq!(route(55555, &rtp), (0, true));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

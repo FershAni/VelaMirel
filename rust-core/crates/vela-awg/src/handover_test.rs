@@ -61,7 +61,15 @@ mod handover_loopback {
         }
     }
 
-    pub(super) async fn exercise(two_failures: bool, relay_outage: bool) {
+    pub(super) enum Traffic {
+        Https,
+        Relay,
+        CallSetup,
+    }
+
+    pub(super) async fn exercise(two_failures: bool, traffic: Traffic) {
+        let relay_outage = !matches!(traffic, Traffic::Https);
+        let setup = matches!(traffic, Traffic::CallSetup);
         let primary = listener(1).await;
         let backup = listener(2).await;
         let third = if two_failures {
@@ -109,14 +117,22 @@ mod handover_loopback {
             assert_eq!(sample.issue_count, 0);
         }
 
-        // Three parallel SYNs on the LTE primary at t=0, 1, 3 s.
+        let mut last_request = None;
         let started = Instant::now();
         if relay_outage {
-            for step in 0..=8 {
+            let end = if setup { 2 } else { 8 };
+            for step in 0..=end {
                 if step != 0 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                for n in 0..if step == 8 { 1 } else { 4 } {
+                let count = if step == end {
+                    1
+                } else if setup {
+                    8
+                } else {
+                    4
+                };
+                for n in 0..count {
                     let dst = [192, 0, 2, 1 + n % 2];
                     let mut udp = vec![0u8; 32];
                     udp[0] = 0x45;
@@ -125,6 +141,15 @@ mod handover_loopback {
                     udp[12..16].copy_from_slice(&[10, 0, 0, 1]);
                     udp[16..20].copy_from_slice(&dst);
                     udp[20..26].copy_from_slice(&[0x90, 1, 5, 120, 0, 12]);
+                    if setup {
+                        udp.resize(48, 0);
+                        udp[3] = 48;
+                        udp[25] = 28;
+                        udp[29] = if n < 2 { 3 } else { 1 };
+                        udp[32..36].copy_from_slice(&vela_proto::STUN_MAGIC_COOKIE.to_be_bytes());
+                        udp[47] = n;
+                        last_request = Some((udp.clone(), dst));
+                    }
                     assert!(handle.try_send_routed(udp.clone(), Some(dst.into())));
                     let (wire, _) = receive(&primary).await;
                     assert_eq!(peer.decapsulate_from_client(&wire).unwrap(), udp);
@@ -141,14 +166,24 @@ mod handover_loopback {
 
         let mut second = responder();
         let backup_client = tokio::time::timeout_at(
-            (started + Duration::from_secs(if relay_outage { 13 } else { 7 })).into(),
+            (started
+                + Duration::from_secs(if setup {
+                    5
+                } else if relay_outage {
+                    13
+                } else {
+                    7
+                }))
+            .into(),
             async {
                 let init = tokio::select! {
                     biased;
                     _ = receive(&primary) => panic!("stalled primary was selected again"),
                     init = receive(&backup) => init,
                 };
-                assert!(started.elapsed() >= Duration::from_millis(4_500));
+                assert!(
+                    started.elapsed() >= Duration::from_millis(if setup { 2_000 } else { 4_500 })
+                );
                 if let Some(socket) = &third {
                     assert_eq!(receive(socket).await.0[0], 1);
                 }
@@ -159,11 +194,26 @@ mod handover_loopback {
         )
         .await
         .expect("no working backup within the LTE handover window");
+        if let Some((mut request, dst)) = last_request {
+            request[46] = 1;
+            assert!(handle.try_send_routed(request.clone(), Some(dst.into())));
+            let (wire, from) = receive(&backup).await;
+            assert_eq!(second.decapsulate_from_client(&wire).unwrap(), request);
+            let mut reply = request;
+            reply[12..20].rotate_left(4);
+            reply[20..24].rotate_left(2);
+            reply[28] = 1;
+            backup
+                .send_to(&second.encapsulate_to_client(&reply), from)
+                .await
+                .unwrap();
+            assert_eq!(inbound.recv().await.unwrap(), reply);
+        }
         assert_eq!(handle.telemetry.handshakes_ok.load(Ordering::Acquire), 3);
         let sample = handle.telemetry.sample_snapshot();
         assert_eq!(sample.network, "cell_842");
         if relay_outage {
-            assert!(started.elapsed() >= Duration::from_secs(8));
+            assert!(started.elapsed() >= Duration::from_secs(if setup { 2 } else { 8 }));
             assert_eq!(sample.issue_count, 0, "UDP must not report a TCP failure");
         } else {
             assert_eq!(sample.issue, "tcp_unanswered");
@@ -220,7 +270,7 @@ mod handover_loopback {
 async fn awg_wifi_to_cell_recovers_three_stalled_https_flows_on_loopback() {
     tokio::time::timeout(
         Duration::from_secs(12),
-        handover_loopback::exercise(false, false),
+        handover_loopback::exercise(false, handover_loopback::Traffic::Https),
     )
     .await
     .expect("local AWG handover stalled");
@@ -230,7 +280,7 @@ async fn awg_wifi_to_cell_recovers_three_stalled_https_flows_on_loopback() {
 async fn awg_wifi_to_cell_recovers_through_third_loopback_peer_before_cooldown() {
     tokio::time::timeout(
         Duration::from_secs(27),
-        handover_loopback::exercise(true, false),
+        handover_loopback::exercise(true, handover_loopback::Traffic::Https),
     )
     .await
     .expect("local AWG handover and second recovery stalled");
@@ -240,8 +290,18 @@ async fn awg_wifi_to_cell_recovers_through_third_loopback_peer_before_cooldown()
 async fn awg_lte_relay_outage_moves_to_backup_and_receives_reply() {
     tokio::time::timeout(
         Duration::from_secs(20),
-        handover_loopback::exercise(false, true),
+        handover_loopback::exercise(false, handover_loopback::Traffic::Relay),
     )
     .await
     .expect("local AWG relay recovery stalled");
+}
+
+#[tokio::test]
+async fn awg_lte_unanswered_call_setup_recovers_before_generic_udp_timeout() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        handover_loopback::exercise(false, handover_loopback::Traffic::CallSetup),
+    )
+    .await
+    .expect("local AWG call setup recovery stalled");
 }
