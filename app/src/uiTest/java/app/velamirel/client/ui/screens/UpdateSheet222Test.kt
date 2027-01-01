@@ -1,7 +1,12 @@
 package app.velamirel.client.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -11,6 +16,8 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import app.velamirel.client.BuildConfig
 import app.velamirel.client.R
 import app.velamirel.client.settings.VelaTuningSettings
@@ -28,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -56,9 +64,9 @@ class UpdateSheet222Test {
 
     private fun node(id: Int, vararg args: Any) = rule.onNodeWithText(rule.activity.getString(id, *args))
 
-    private fun showSheet(onDismiss: () -> Unit = {}) {
+    private fun showSheet(theme: SurfaceTheme = SurfaceTheme.OCEAN, onDismiss: () -> Unit = {}) {
         rule.setContent {
-            VelaMirelTheme(SurfaceTheme.OCEAN, VelaTuningSettings().accentPreset) {
+            VelaMirelTheme(theme, VelaTuningSettings().accentPreset) {
                 AppUpdateSheet(
                     visible = true,
                     state = state.value,
@@ -70,6 +78,102 @@ class UpdateSheet222Test {
                 )
             }
         }
+    }
+
+    @Test
+    fun hotfixNotesInLightTheme() = checkHotfix(SurfaceTheme.DAYLIGHT, "light")
+
+    @Test
+    fun hotfixNotesInDarkTheme() = checkHotfix(SurfaceTheme.OBSIDIAN, "dark")
+
+    private fun checkHotfix(theme: SurfaceTheme, name: String) {
+        val release = info.copy(
+            kind = UpdateKind.HOTFIX,
+            apkAsset = info.apkAsset.copy(name = "Vela-Mirel-1.2.0-arm64-v8a.apk", sizeBytes = 24_000_000),
+            releaseNotes = """
+                ![Vela Mirel HOTFIX](https://raw.githubusercontent.com/FershAni/VelaMirel/abc/docs/design/releases/vela-mirel-hotfix.png)
+
+                ### Звонки Telegram
+                > [!WARNING]
+                > После перехода с Wi-Fi на LTE первый звонок может зависнуть.
+                > Выберите **AWG** или **MASQUE** и позвоните снова.
+
+                ### Как обновиться
+                Установите APK поверх текущей версии.
+
+                | APK | Для каких устройств |
+                | --- | --- |
+                | `arm64-v8a` | Большинство телефонов |
+                | `universal` | Если не знаете архитектуру |
+            """.trimIndent(),
+        )
+        state.value = AppUpdateState.Available(release)
+        showSheet(theme)
+        checkNotes("hotfix_235_${name}_available")
+        node(R.string.update_download_btn).assertIsDisplayed().performClick()
+        rule.runOnIdle {
+            assertEquals(release, downloads.single())
+            state.value = ready.copy(info = release)
+        }
+        checkNotes("hotfix_235_${name}_ready")
+        node(R.string.update_install_btn).assertIsDisplayed().assertIsEnabled()
+    }
+
+    private fun checkNotes(captureName: String) {
+        node(R.string.update_kind_hotfix).assertIsDisplayed()
+        val notes = rule.onNodeWithText("первый звонок может зависнуть", substring = true)
+            .performScrollTo().assertIsDisplayed()
+        val bitmap = rule.runOnIdle {
+            val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+            val view = checkNotNull(dialog.window).decorView
+            Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).apply { view.draw(Canvas(this)) }
+        }
+        val out = File(checkNotNull(System.getProperty("vela.screens"))).apply { mkdirs() }
+        File(out, "$captureName.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        for (markup in listOf("![Vela Mirel", "raw.githubusercontent.com", "[!WARNING]", "###", "**", "`", "|")) {
+            rule.onNodeWithText(markup, substring = true).assertDoesNotExist()
+        }
+        for (text in listOf("Выберите AWG или MASQUE", "Установите APK поверх текущей версии", "universal")) {
+            rule.onNodeWithText(text, substring = true).assertIsDisplayed()
+        }
+        notes.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { read ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            check(read(layouts) && !layouts.single().hasVisualOverflow)
+        }
+    }
+
+    @Test
+    fun longNotesScrollToChecksumWhileDownloadAndInstallStayEnabled() {
+        val changes = "Описание изменений в приложении.\n".repeat(80)
+        val release = info.copy(releaseNotes = "$changes\n### Проверка APK\nСверьте SHA-256 с файлом\n`SHA256SUMS.txt`")
+        state.value = AppUpdateState.Available(release)
+        showSheet()
+
+        fun checkEnd(action: Int) {
+            node(action).assertIsDisplayed().assertIsEnabled()
+            val scroll = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy))
+            val range = scroll.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+            scroll.performSemanticsAction(SemanticsActions.ScrollBy) { move ->
+                check(range.maxValue() > 0f && move(0f, range.maxValue()))
+            }
+            val notes = rule.onNodeWithText("SHA256SUMS.txt", substring = true).assertIsDisplayed()
+            val textNode = notes.fetchSemanticsNode()
+            notes.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { read ->
+                val layouts = mutableListOf<TextLayoutResult>()
+                check(read(layouts))
+                val layout = layouts.single()
+                check(!layout.hasVisualOverflow && layout.layoutInput.text.text.endsWith("SHA256SUMS.txt"))
+                val last = layout.lineCount - 1
+                check(textNode.positionInRoot.y + layout.getLineTop(last) >= textNode.boundsInRoot.top - 1f)
+                check(textNode.positionInRoot.y + layout.getLineBottom(last) <= textNode.boundsInRoot.bottom + 1f)
+            }
+            node(action).assertIsDisplayed().assertIsEnabled()
+        }
+
+        checkEnd(R.string.update_download_btn)
+        node(R.string.update_open_github).assertIsDisplayed().assertIsEnabled()
+        rule.runOnIdle { state.value = ready.copy(info = release) }
+        checkEnd(R.string.update_install_btn)
     }
 
     @Test

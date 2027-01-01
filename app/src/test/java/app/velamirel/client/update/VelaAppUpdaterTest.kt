@@ -22,6 +22,7 @@ class VelaAppUpdaterTest {
     fun fixReleasesOfferMatchingApkAndChecksumsToPreviousVersion() {
         assertFixUpgrade("1.1.1", "1.1.2")
         assertFixUpgrade("1.1.2", "1.1.3")
+        assertFixUpgrade("1.1.3", "1.1.4")
     }
 
     private fun assertFixUpgrade(installed: String, published: String) {

@@ -13,6 +13,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -79,7 +80,7 @@ fun AppUpdateSheet(
         onDismiss = onDismiss,
         title = stringResource(release?.kind?.titleRes() ?: R.string.update_sheet_title),
     ) {
-        val scroll = key(state::class, (state as? AppUpdateState.ReadyToInstall)?.verifying) {
+        val scroll = key(release?.tagName, state::class, (state as? AppUpdateState.ReadyToInstall)?.verifying) {
             rememberScrollState()
         }
         Column(
@@ -242,10 +243,12 @@ fun AppUpdateSheet(
                 }
             }
             if (state is AppUpdateState.Available || state is AppUpdateState.ReadyToInstall) {
-                val notes = release?.releaseNotes.orEmpty().trim()
+                val notes = remember(release?.releaseNotes) {
+                    releaseNotesForDisplay(release?.releaseNotes.orEmpty())
+                }
                 if (notes.isNotEmpty()) {
                     Text(
-                        text = if (notes.length > 2400) notes.take(2400) + "…" else notes,
+                        text = notes,
                         color = palette.textPrimary,
                         fontSize = 14.sp,
                         lineHeight = 20.sp,
