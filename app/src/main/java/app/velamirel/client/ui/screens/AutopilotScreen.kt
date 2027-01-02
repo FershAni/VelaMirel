@@ -1,5 +1,6 @@
 package app.velamirel.client.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -34,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -74,6 +76,7 @@ import app.velamirel.client.ui.mirrly.velaFocusBorder
 import app.velamirel.client.vpn.PhysicalNetworkTracker
 import app.velamirel.client.vpn.VelaVpnService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -115,6 +118,34 @@ private val AutopilotHealth.messageId: Int
         AutopilotHealth.MIXED -> R.string.ap_health_mixed
         AutopilotHealth.INSUFFICIENT -> R.string.ap_health_insufficient
     }
+
+@Composable
+internal fun VideoTcpEvidence(snapshot: AutopilotStatusSnapshot) {
+    val sample = snapshot.videoObservation
+    var expired by remember(sample) { mutableStateOf(false) }
+    val remaining = sample?.remainingMs(SystemClock.elapsedRealtime()) ?: 0L
+    if (sample != null && !expired && remaining > 0) {
+        LaunchedEffect(sample) {
+            delay(sample.remainingMs(SystemClock.elapsedRealtime()))
+            expired = true
+        }
+    }
+    val text = when {
+        !snapshot.videoTcpSeen -> stringResource(R.string.diag_video_pending)
+        sample == null || expired || remaining == 0L -> stringResource(R.string.diag_video_seen)
+        else -> {
+            val volume = when {
+                sample.bytes >= 1_048_576 -> stringResource(R.string.diag_video_mib, sample.bytes / 1_048_576.0)
+                sample.bytes >= 1024 -> stringResource(R.string.diag_video_kib, sample.bytes / 1024.0)
+                else -> stringResource(R.string.diag_video_bytes, sample.bytes)
+            }
+            val summary = stringResource(R.string.diag_video_window, volume, sample.activeSeconds, sample.ageMs)
+            val gap = if (sample.gapSeconds > 0) stringResource(R.string.diag_video_gap, sample.gapSeconds) else null
+            listOfNotNull(summary, gap, stringResource(R.string.diag_video_unverified)).joinToString("\n")
+        }
+    }
+    Text(text, color = LocalVelaPalette.current.textMuted, fontSize = 14.sp, lineHeight = 20.sp)
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -335,16 +366,7 @@ fun AutopilotScreen(
                             lineHeight = 20.sp,
                         )
                     }
-                    if (showVideo) {
-                        Text(
-                            text = stringResource(
-                                if (snap.videoTcpSeen) R.string.diag_video_seen else R.string.diag_video_pending,
-                            ),
-                            color = if (snap.videoTcpSeen) palette.primary else palette.textMuted,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
-                        )
-                    }
+                    if (showVideo) VideoTcpEvidence(snap)
                 }
                 if (!hasStrategy) {
                     if (blockReason == RescanBlockReason.MANUAL_STRATEGY) {

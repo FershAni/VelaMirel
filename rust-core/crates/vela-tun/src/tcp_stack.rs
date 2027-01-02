@@ -80,6 +80,8 @@ mod client_delivery;
 mod dpi_input;
 #[path = "video_trial.rs"]
 mod video_trial;
+#[path = "video_window.rs"]
+mod video_window;
 #[path = "quic_health.rs"]
 mod quic_health;
 #[path = "direct_quic.rs"]
@@ -473,6 +475,7 @@ pub struct TunSharedContext {
     pub dpi_telemetry: Arc<DpiTelemetry>,
     // At most one update per qualified flow, independent of packet count.
     verified_flows: Mutex<(u64, u64)>,
+    video_windows: video_window::Windows,
     pub tun_telemetry: Arc<TunTelemetry>,
     pub syn_tracker: Arc<Mutex<SynDeadIpTracker>>,
     custom_cascade_active: AtomicBool,
@@ -525,6 +528,7 @@ impl TunSharedContext {
             dns_resolver,
             dpi_telemetry: Arc::new(DpiTelemetry::default()),
             verified_flows: Mutex::new((0, 0)),
+            video_windows: video_window::Windows::default(),
             tun_telemetry: Arc::new(TunTelemetry::default()),
             syn_tracker: Arc::new(Mutex::new(SynDeadIpTracker::new())),
             custom_cascade_active: AtomicBool::new(false),
@@ -3381,6 +3385,9 @@ async fn run_upstream_flow_task(
         });
     }
     let initial_rx_len = established.initial_server_bytes.len();
+    if let Some(timing) = &mut media_timing {
+        ctx.observe_video_tcp(timing, dst_addr.port(), direct_epoch);
+    }
     if let (Some(timing), Some(delivery)) = (&mut media_timing, delivery)
         && timing.service == "youtube_video"
     {
@@ -3601,9 +3608,24 @@ impl FlowProof<'_> {
 }
 
 impl TunSharedContext {
-    fn sample_dpi_counters(&self) -> DpiCounterSample {
+    fn observe_video_tcp(&self, timing: &mut route_log::MediaFlowTiming, port: u16, epoch: u64) {
+        if timing.service == "youtube_video" && port == 443
+            && epoch == self.tun_telemetry.direct_quic.epoch()
+        {
+            timing.video_window = Some(self.video_windows.track(epoch, timing.started));
+        }
+    }
+
+    fn sample_dpi_counters(&self, video_active_since: Option<Instant>) -> DpiCounterSample {
         let link = self.direct_udp_gen.load(Ordering::Acquire);
         let mut sample = self.dpi_telemetry.sample_counters();
+        let epoch = self.tun_telemetry.direct_quic.epoch();
+        let video = self
+            .video_windows
+            .latest(epoch, Instant::now(), video_active_since);
+        if video.is_some() && self.tun_telemetry.direct_quic.epoch() == epoch {
+            sample.video_tcp = video;
+        }
         if self.is_dpi_only() {
             sample.dpi_link_generation = Some(link);
             let tally = self.verified_flows.lock();
@@ -3919,6 +3941,9 @@ async fn bridge_channels_and_tcp(
                 ));
             }
             if let Some(timing) = media_timing {
+                if let Some(window) = &timing.video_window {
+                    window.queued(previous_bytes, n, Instant::now());
+                }
                 if first_bridge_read {
                     timing.progress("first_relay_bytes", rx_total);
                     first_bridge_read = false;
@@ -4001,8 +4026,8 @@ impl TunEngineController {
         self.ctx.reapply_dpi_config();
     }
 
-    pub fn sample_dpi_counters(&self) -> DpiCounterSample {
-        self.ctx.sample_dpi_counters()
+    pub fn sample_dpi_counters(&self, video_active_since: Option<Instant>) -> DpiCounterSample {
+        self.ctx.sample_dpi_counters(video_active_since)
     }
 
     /// Only the currently running TUN can permit DPI-only screening.
@@ -4245,6 +4270,7 @@ impl TunEngineController {
             sess.runtime.shutdown_timeout(Duration::from_millis(250));
         }
         self.ctx.tun_telemetry.direct_quic.reset();
+        self.ctx.video_windows.clear();
     }
 }
 
@@ -4410,26 +4436,108 @@ mod tests {
         let epoch = ctx.tun_telemetry.direct_quic.epoch();
         let proof = || FlowProof { ctx: &ctx, epoch, config: &config };
         proof().confirm();
-        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((epoch, 1)));
-        let old_link = ctx.sample_dpi_counters().dpi_link_generation.unwrap();
+        assert_eq!(
+            ctx.sample_dpi_counters(None).verified_flows,
+            Some((epoch, 1))
+        );
+        let old_link = ctx.sample_dpi_counters(None).dpi_link_generation.unwrap();
         ctx.reset_direct_udp();
-        assert_ne!(ctx.sample_dpi_counters().dpi_link_generation, Some(old_link));
+        assert_ne!(
+            ctx.sample_dpi_counters(None).dpi_link_generation,
+            Some(old_link)
+        );
         proof().confirm();
         let next = ctx.tun_telemetry.direct_quic.epoch();
         assert_ne!(next, epoch);
-        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((next, 0)));
+        assert_eq!(
+            ctx.sample_dpi_counters(None).verified_flows,
+            Some((next, 0))
+        );
         *ctx.dpi_cfg.write() = Arc::new(DpiRuntimeConfig::new(config.preset, true));
-        FlowProof { ctx: &ctx, epoch: next, config: &config }.confirm();
-        assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((next, 0)));
+        FlowProof {
+            ctx: &ctx,
+            epoch: next,
+            config: &config,
+        }
+        .confirm();
+        assert_eq!(
+            ctx.sample_dpi_counters(None).verified_flows,
+            Some((next, 0))
+        );
         for mode in [TunWarpMode::SelectiveSplit, TunWarpMode::FullTunnel] {
             ctx.warp_mode.store(mode as u8, Ordering::Release);
-            assert_eq!(ctx.sample_dpi_counters().verified_flows, None);
-            assert_eq!(ctx.sample_dpi_counters().dpi_link_generation, None);
+            assert_eq!(ctx.sample_dpi_counters(None).verified_flows, None);
+            assert_eq!(ctx.sample_dpi_counters(None).dpi_link_generation, None);
         }
         // The hybrid tunnel can still be registering when its mode is disabled.
         ctx.warp_mode.store(TunWarpMode::Disabled as u8, Ordering::Release);
         ctx.reload(TunRouterConfig::default());
-        assert_eq!(ctx.sample_dpi_counters().verified_flows, None);
+        assert_eq!(ctx.sample_dpi_counters(None).verified_flows, None);
+    }
+
+    #[test]
+    fn video_observation_selects_the_latest_flow_started_after_activation() {
+        let tun = TunEngineController::new();
+        let epoch = tun.ctx.tun_telemetry.direct_quic.epoch();
+        let now = Instant::now();
+        let ago = |s| now - Duration::from_secs(s);
+        let since = ago(5);
+        let old = tun.ctx.video_windows.track(epoch, ago(6));
+        let current = tun.ctx.video_windows.track(epoch, ago(4));
+        let bytes = |cutoff| tun.sample_dpi_counters(cutoff).video_tcp.map(|v| v.bytes);
+        current.queued(0, 16384 + 300, ago(2));
+        assert_eq!(bytes(Some(since)), Some(300));
+        old.queued(0, 16384 + 50, ago(1));
+        assert_eq!(bytes(Some(since)), Some(300));
+        assert_eq!(bytes(None), Some(50));
+        assert_eq!(bytes(Some(ago(4))), None);
+        assert_eq!(bytes(Some(since)), Some(300));
+    }
+
+    #[tokio::test]
+    async fn video_observation_only_counts_queued_video_for_this_network() {
+        let ctx = TunSharedContext::new(TunRouterConfig { dpi_only: true, ..Default::default() });
+        let epoch = ctx.tun_telemetry.direct_quic.epoch();
+        let started = Instant::now() - Duration::from_secs(2);
+        let mut page = route_log::MediaFlowTiming::for_youtube(Some("www.youtube.com"), started).unwrap();
+        let mut video = route_log::MediaFlowTiming::for_youtube(Some("r.googlevideo.com"), started).unwrap();
+        ctx.observe_video_tcp(&mut page, 443, epoch);
+        ctx.observe_video_tcp(&mut video, 80, epoch);
+        assert!(page.video_window.is_none() && video.video_window.is_none());
+        ctx.observe_video_tcp(&mut video, 443, epoch);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (requests, mut up) = mpsc::channel(1);
+        let (down, mut responses) = mpsc::channel(2);
+        let wake = Arc::new(Notify::new());
+        let abort = Arc::new(AtomicBool::new(false));
+        let relay = bridge_channels_and_tcp(
+            &mut up, down, &mut socket, &ctx.dpi_telemetry, &wake, 1024,
+            TlsRecordFraming::new(), None, true, None, &abort, Some(&video),
+        );
+        let endpoints = async move {
+            peer.write_all(&[1; 32768]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut received = 0;
+            while let Some(data) = responses.recv().await {
+                received += data.len();
+            }
+            drop(requests);
+            assert_eq!(received, 32768);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(relay, endpoints)
+        }).await.unwrap();
+        result.unwrap();
+        assert_eq!(
+            ctx.sample_dpi_counters(None).video_tcp.unwrap().bytes,
+            32768 + 1024 - 16384
+        );
+        ctx.reset_direct_udp();
+        video.video_window.unwrap().queued(33792, 99999, Instant::now());
+        assert!(ctx.sample_dpi_counters(None).video_tcp.is_none());
+        assert_eq!(ctx.tun_telemetry.direct_quic.snapshot().fallback, 0);
     }
 
     #[tokio::test]
@@ -4473,7 +4581,10 @@ mod tests {
             }).await.unwrap();
             result.unwrap();
             assert_eq!(telemetry.sample_counters().rx_bytes, expected);
-            assert_eq!(ctx.sample_dpi_counters().verified_flows, Some((epoch, u64::from(expected > 0))));
+            assert_eq!(
+                ctx.sample_dpi_counters(None).verified_flows,
+                Some((epoch, u64::from(expected > 0)))
+            );
         }
         assert_eq!(telemetry.rx_bytes.load(Ordering::Relaxed), 3 * 65_536);
     }

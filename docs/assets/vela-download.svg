@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="496" height="116" viewBox="0 0 496 116">
+  <title>Скачать APK</title>
+  <desc>Открыть последний выпуск Vela Mirel на GitHub</desc>
+  <defs>
+    <linearGradient id="sun" x1="0" x2="1" y2=".6">
+      <stop stop-color="#fff0bc"/><stop offset=".54" stop-color="#ffce91"/><stop offset="1" stop-color="#ff9981"/>
+    </linearGradient>
+    <linearGradient id="night" x2=".6" y2="1">
+      <stop stop-color="#171539"/><stop offset="1" stop-color="#50315f"/>
+    </linearGradient>
+    <clipPath id="frame"><rect x="2" y="2" width="492" height="110" rx="55"/></clipPath>
+  </defs>
+  <rect x="2" y="5" width="492" height="110" rx="55" fill="#a14a55"/>
+  <g clip-path="url(#frame)">
+    <path d="M0 0h496v112H0z" fill="url(#sun)"/>
+    <path fill="#fff6d2" opacity=".56" d="m348 11 136 9 2-23zM372 99l129-22-9 30-114 9z"/>
+    <path fill="#cc535b" opacity=".38" d="M362 112 419 98l15 1 40-20 27-4v39Z"/>
+    <path fill="#fff7db" d="M439 22q1 10 11 11-10 1-11 11-1-10-11-11 10-1 11-11m-18 17q1 6 6 7-5 1-6 7-1-6-6-7 5-1 6-7"/>
+  </g>
+  <rect x="2" y="2" width="492" height="110" rx="55" fill="none" stroke="#ffd19e" stroke-width="3"/>
+  <circle cx="61" cy="57" r="42" fill="url(#night)"/>
+  <path fill="none" stroke="#ffdeab" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M61 33v31M47 51l14 14 14-14M40 69v8h42v-8"/>
+  <text x="260" y="72" font-size="46" font-weight="700" font-family="Segoe UI,Arial,sans-serif" fill="#251a3e" text-anchor="middle">Скачать APK</text>
+</svg>

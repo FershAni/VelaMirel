@@ -28,6 +28,7 @@ pub(super) struct MediaFlowTiming {
     pub service: &'static str,
     pub started: Instant,
     pub observation: super::video_trial::Observation,
+    pub(super) video_window: Option<std::sync::Arc<super::video_window::Flow>>,
     pub(super) video_peer: Option<super::direct_quic::VideoPeer>,
     pub(super) relay: Option<super::relay_timing::RelayTiming>,
 }
@@ -39,6 +40,7 @@ impl MediaFlowTiming {
             id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
             started,
             observation: Default::default(),
+            video_window: None,
             video_peer: None,
             relay: None,
         })

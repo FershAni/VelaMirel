@@ -2,11 +2,12 @@ package app.velamirel.client.core
 
 import app.velamirel.client.settings.VelaTuningSettings
 import app.velamirel.client.tg.VelaTelegramProxyController
+import app.velamirel.client.vpn.VelaVpnService
 import app.velamirel.client.warp.VelaWarpController
 import com.google.gson.JsonParser
 
 enum class MtState { OFF, UNKNOWN, LISTENING, CONNECTED, TRAFFIC }
-enum class CallRoute { OFF, EXCLUDED, SPLIT_OFF, WAITING, HYBRID, AWG, MASQUE, UDP_QUEUED }
+enum class CallRoute { OFF, EXCLUDED, SPLIT_OFF, WAITING, HYBRID, AWG, MASQUE, UDP_QUEUED, UDP_UNKNOWN }
 
 internal data class MtCounters(val active: Long, val down: Long, val up: Long) {
     companion object {
@@ -50,9 +51,14 @@ data class TelegramDiagnostics(
             val stats = if (proxy.running && port == proxy.listenPort && port in 1..65535) {
                 runCatching { MtCounters.parse(VelaNative.queryMirrlyJson(VelaNative.QUERY_STATS_JSON), port) }.getOrNull()
             } else null
+            val tun = when {
+                !session.usesAwg -> null
+                // A new physical address can retain the old key. Use the same handshake check as the VPN status.
+                session.mode == TunnelRoutingMode.FULL_WARP_AWG -> VelaVpnService.telegramAwgSnapshot(session)
+                else -> runCatching { VelaNative.getTunTelemetry() }.getOrNull()
+            }
             return TelegramSample(
-                proxy.running, port, stats,
-                if (session.usesAwg) runCatching { VelaNative.getTunTelemetry() }.getOrNull() else null,
+                proxy.running, port, stats, tun,
                 VelaWarpController.state.value.masqueStatus?.phase == "connected",
             )
         }
@@ -94,7 +100,9 @@ data class TelegramDiagnostics(
                 mode == TunnelRoutingMode.FULL_WARP_MASQUE ->
                     if (now.masqueConnected) CallRoute.MASQUE else CallRoute.WAITING
                 last == null || !matches(last) || !last.awgConnected -> CallRoute.WAITING
-                first != null && matches(first) && last.telegramWarpUdp > first.telegramWarpUdp -> CallRoute.UDP_QUEUED
+                first == null || !matches(first) || first.telegramWarpUdp < 0 ||
+                    last.telegramWarpUdp < first.telegramWarpUdp -> CallRoute.UDP_UNKNOWN
+                last.telegramWarpUdp > first.telegramWarpUdp -> CallRoute.UDP_QUEUED
                 hybrid -> CallRoute.HYBRID
                 else -> CallRoute.AWG
             }

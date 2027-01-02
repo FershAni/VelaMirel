@@ -379,7 +379,11 @@ internal class SubscriptionStore(
         }
     }
 
-    private fun save(catalog: SubscriptionCatalog, profilesChanged: Boolean = true) {
+    private fun save(
+        catalog: SubscriptionCatalog,
+        profilesChanged: Boolean = true,
+        explicitClear: Boolean = false,
+    ) {
         val remote = catalog.entries.any { it.enabled && it.source.isNotEmpty() }
         val scheduled = remote && ensure()
         try {
@@ -391,7 +395,16 @@ internal class SubscriptionStore(
         // A retry or a new timestamp alone must not revoke the active VPN's profile ticket.
         if (profilesChanged) revision.value++
         catalogRevision.value++
-        if (!remote) cancel() else adjustInterval(catalog.syncIntervalHours())
+        if (remote) {
+            adjustInterval(catalog.syncIntervalHours())
+        } else {
+            try {
+                cancel()
+            } catch (e: RuntimeException) {
+                // A surviving job rereads the empty catalog. Finish forgetting the manual choice.
+                if (!explicitClear) throw e
+            }
+        }
     }
 
     private fun <T> edit(background: Boolean = false, block: (Long) -> T): T {
@@ -413,7 +426,7 @@ internal class SubscriptionStore(
 
     fun clear() = edit { ticket ->
         // Also works when the old file cannot be decrypted.
-        updates.commit(ticket) { save(SubscriptionCatalog()) }
+        updates.commit(ticket) { save(SubscriptionCatalog(), explicitClear = true) }
     }
 
     fun remove(id: String) = edit { ticket ->

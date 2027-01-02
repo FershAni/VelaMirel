@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 ABIS = ("arm64-v8a", "armeabi-v7a", "universal")
+PUBLIC_ABIS = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64", "universal")
 ROOT = Path(__file__).resolve().parents[2]
 ROOT_FILES = {
     "xraylab/native/exports.map", "LICENSE", "THIRD_PARTY_LICENSES.txt", "xraylab/src/main/assets/xray-notices.txt",
@@ -31,7 +32,7 @@ def is_input(name):
         return False
     return (name.startswith(("app/src/main/", "xraylab/src/main/", "xraylab/native/", "rust-core/crates/"))
             and path.suffix in EXTENSIONS
-            and not re.search(r"^(secrets?|credentials?|tokens?|private[_-]?key)([._-]|$)", path.name, re.I))
+            and not re.search(r"^(secrets?|credentials?|tokens?|private[_-]?key)([._-]|$)", path.name, re.IGNORECASE))
 
 
 def sha256(path):
@@ -57,24 +58,33 @@ def source_inventory(root, paths):
 
 
 def packages(directory):
-    manifest = (directory / "SHA256SUMS.txt").read_bytes().decode("ascii")
+    sums = directory / "SHA256SUMS.txt"
+    if sums.is_symlink() or not sums.is_file():
+        raise ValueError("Missing or invalid checksum manifest")
+    manifest = sums.read_bytes().decode("ascii")
     found = {}
     prefix = None
+    abis = PUBLIC_ABIS
     for line in manifest.splitlines(keepends=True):
-        match = re.fullmatch(r"([0-9a-f]{64})  (Vela-Mirel-\d+\.\d+\.\d+-CHG-\d+)-([a-z0-9-]+)\.apk\n", line)
+        match = re.fullmatch(
+            r"([0-9a-f]{64})  (Vela-Mirel-\d+\.\d+\.\d+(?:-CHG-\d+)?)-([a-z0-9_-]+)\.apk\n", line
+        )
         if not match:
             raise ValueError("Expected lowercase SHA256SUMS with LF")
         expected, build, abi = match.groups()
-        if abi not in ABIS or abi in found or prefix not in (None, build):
+        if prefix is None:
+            prefix = build
+            abis = ABIS if "-CHG-" in build else PUBLIC_ABIS
+        if abi not in abis or abi in found or prefix != build:
             raise ValueError("Unexpected APK set")
-        prefix = build
         apk = directory / f"{build}-{abi}.apk"
-        if apk.is_symlink() or sha256(apk) != expected:
+        if apk.is_symlink() or not apk.is_file() or sha256(apk) != expected:
             raise ValueError("APK checksum mismatch")
         found[abi] = {"name": apk.name, "sha256": expected, "size": apk.stat().st_size}
-    if set(found) != set(ABIS) or {p.name for p in directory.glob("*.apk")} != {x["name"] for x in found.values()}:
-        raise ValueError("Expected exactly three release APKs")
-    return [found[key] for key in ABIS]
+    expected_names = {sums.name} | {item["name"] for item in found.values()}
+    if set(found) != set(abis) or {p.name for p in directory.iterdir()} != expected_names:
+        raise ValueError("Expected only the checksum manifest and the complete APK set")
+    return [found[key] for key in abis]
 
 
 def git(*args):

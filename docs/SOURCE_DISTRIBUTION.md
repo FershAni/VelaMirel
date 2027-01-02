@@ -1,8 +1,8 @@
 # Исходники Vela Mirel к APK
 
-Vela Mirel 1.1.4 (versionCode 16) распространяется по GNU GPL версии 3 (GPL-3.0-only). Исходники этой сборки закреплены [тегом v1.1.4](https://github.com/FershAni/VelaMirel/tree/v1.1.4). Сохраните [LICENSE](../LICENSE), [уведомления](../THIRD_PARTY_LICENSES.txt) и исходные лицензии зависимостей. Сведения о происхождении приложите к каждому комплекту сборок.
+Vela Mirel 1.1.5 (versionCode 17) распространяется по GNU GPL версии 3 (GPL-3.0-only). Исходники этой сборки закреплены [тегом v1.1.5](https://github.com/FershAni/VelaMirel/tree/v1.1.5). Сохраните [LICENSE](../LICENSE), [уведомления](../THIRD_PARTY_LICENSES.txt) и исходные лицензии зависимостей. Сведения о происхождении приложите к каждому комплекту сборок.
 
-По сравнению с 1.1.3 изменены окно обновлений и экран «Что нового». Нативные библиотеки остались прежними. В [выпуске 1.1.4](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.4) доступны сборки для arm64-v8a, armeabi-v7a, x86, x86_64, универсальный APK и файл SHA256SUMS.txt.
+По сравнению с 1.1.4 изменены приложение Android, модуль Xray и ядро Rust. Готовые библиотеки Mirrly и MASQUE не менялись. В [выпуске 1.1.5](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.5) доступны сборки для arm64-v8a, armeabi-v7a, x86, x86_64, универсальный APK и файл SHA256SUMS.txt.
 
 ## Состав комплекта
 

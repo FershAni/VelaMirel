@@ -13,17 +13,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+internal fun shouldStartVpnOnBroadcast(
+    bootCompleted: Boolean,
+    autostartOnBoot: Boolean,
+    desired: Boolean,
+): Boolean = desired || (bootCompleted && autostartOnBoot)
+
 class VelaBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED &&
-            action != Intent.ACTION_MY_PACKAGE_REPLACED
-        ) {
-            return
-        }
+        val bootCompleted = action == Intent.ACTION_BOOT_COMPLETED
+        if (!bootCompleted && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val appCtx = context.applicationContext
         VelaNative.initLogFile(appCtx)
-        val source = if (action == Intent.ACTION_BOOT_COMPLETED) "boot" else "package_updated"
+        val source = if (bootCompleted) "boot" else "package_updated"
         val tuning = VelaSettingsStore.load(appCtx)
         if (tuning.vpnMode == "proxy") {
             if (!VelaVpnService.isRunning.value && VelaVpnService.wasDesiredRunning(appCtx)) {
@@ -38,7 +41,12 @@ class VelaBootReceiver : BroadcastReceiver() {
             startProxies(appCtx, source, startup.startSocks, startup.startTelegram)
             return
         }
-        if (tuning.autostartOnBoot || VelaVpnService.wasDesiredRunning(appCtx)) {
+        val vpnRequested = shouldStartVpnOnBroadcast(
+            bootCompleted = bootCompleted,
+            autostartOnBoot = tuning.autostartOnBoot,
+            desired = VelaVpnService.wasDesiredRunning(appCtx),
+        )
+        if (vpnRequested) {
             if (VpnService.prepare(appCtx) == null) {
                 val startIntent = Intent(appCtx, VelaVpnService::class.java)
                     .setAction(VelaVpnService.ACTION_START)

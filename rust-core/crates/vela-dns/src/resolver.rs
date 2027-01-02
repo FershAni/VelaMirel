@@ -45,7 +45,7 @@ static LAST_AI_PROXY_DEAD_LOG_MS: AtomicU64 = AtomicU64::new(0);
 const AI_PROXY_HEALTH_TTL_SECS: u64 = 300;
 const AI_PROXY_PROBE_TIMEOUT_MS: u64 = 1_200;
 const DEGRADED_MEDIA_IP_TTL_SECS: u64 = 180;
-const HOST_BOOTSTRAP_TTL_SECS: u64 = 600;
+const MAX_HOST_BOOTSTRAP_TTL_SECS: u32 = 600;
 const MAX_HOST_BOOTSTRAP_CACHE: usize = 32;
 const GAME_DOH_FALLBACK_STAGGER_MS: u64 = 150;
 
@@ -379,6 +379,19 @@ struct CachedWireEntry {
     ai_from_smart_dns: bool,
 }
 
+struct CachedHostBootstrap {
+    ips: Vec<Ipv4Addr>,
+    stored_at: WireCacheTime,
+    lifetime: Duration,
+}
+
+impl CachedHostBootstrap {
+    fn remaining(&self, now: WireCacheTime) -> Duration {
+        self.lifetime
+            .saturating_sub(now.elapsed_since(self.stored_at))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WireCacheTime {
     mono: Instant,
@@ -445,7 +458,7 @@ pub struct SmartDnsResolver {
     dead_upstreams: Mutex<HashMap<SocketAddr, Instant>>,
     // Only the resolver address, never the queried name or an answer.
     youtube_doh_winner: Mutex<Option<(u64, SocketAddr, Instant)>>,
-    host_bootstrap_cache: Mutex<HashMap<String, (Vec<Ipv4Addr>, Instant)>>,
+    host_bootstrap_cache: Mutex<HashMap<String, CachedHostBootstrap>>,
     ai_proxy_health: Mutex<HashMap<Ipv4Addr, (bool, Instant)>>,
     degraded_media_ips: Mutex<HashMap<Ipv4Addr, Instant>>,
     ru_gfe_range_degraded_until: Mutex<Option<Instant>>,
@@ -1850,43 +1863,71 @@ impl SmartDnsResolver {
             };
         }
         let cache_key = clean_sni.trim().to_ascii_lowercase();
-        if !cache_key.is_empty() {
-            let now = Instant::now();
-            let mut guard = self.host_bootstrap_cache.lock();
-            if let Some((ips, exp)) = guard.get(&cache_key) {
-                if *exp > now && !ips.is_empty() {
-                    return ips.clone();
-                }
-                guard.remove(&cache_key);
-            }
+        if let Some(ips) = self.cached_host_bootstrap_at(&cache_key, WireCacheTime::now()) {
+            return ips;
         }
-        let mut bootstrap = Vec::new();
-        if let Some(wire) = self.encrypted_bootstrap(generation, clean_sni, DNS_QTYPE_A, is_mobile).await {
-            bootstrap.extend(extract_ipv4_answers(&wire).into_iter().filter(|ip| is_usable_public_ipv4(*ip)).take(4));
-        }
-        self.store_host_bootstrap(generation, cache_key, &bootstrap);
-        bootstrap
+        let Some(wire) = self
+            .encrypted_bootstrap(generation, clean_sni, DNS_QTYPE_A, is_mobile)
+            .await
+        else {
+            return Vec::new();
+        };
+        self.accept_host_bootstrap(generation, cache_key, &wire)
     }
 
-    fn store_host_bootstrap(&self, generation: u64, cache_key: String, bootstrap: &[Ipv4Addr]) {
-        let current = self.wire_generation.lock();
-        if *current != generation || bootstrap.is_empty() || cache_key.is_empty() {
-            return;
+    fn cached_host_bootstrap_at(&self, key: &str, now: WireCacheTime) -> Option<Vec<Ipv4Addr>> {
+        let mut guard = self.host_bootstrap_cache.lock();
+        let entry = guard.get(key)?;
+        if entry.remaining(now).is_zero() {
+            guard.remove(key);
+            return None;
         }
-        let now = Instant::now();
+        Some(entry.ips.clone())
+    }
+
+    fn accept_host_bootstrap(
+        &self,
+        generation: u64,
+        cache_key: String,
+        wire: &[u8],
+    ) -> Vec<Ipv4Addr> {
+        let now = WireCacheTime::now();
+        let ips: Vec<_> = extract_ipv4_answers(wire)
+            .into_iter()
+            .filter(|ip| is_usable_public_ipv4(*ip))
+            .take(4)
+            .collect();
+        // Bound the entire address list by the shortest TTL, including CNAMEs.
+        // Zero-TTL and other non-cacheable answers still serve this request.
+        let Some((_, ttls)) = inspect_dns_reply_for_cache(wire, MAX_HOST_BOOTSTRAP_TTL_SECS) else {
+            return ips;
+        };
+        let current = self.wire_generation.lock();
+        if *current != generation || ips.is_empty() || cache_key.is_empty() {
+            return ips;
+        }
         let mut guard = self.host_bootstrap_cache.lock();
         if guard.len() >= MAX_HOST_BOOTSTRAP_CACHE && !guard.contains_key(&cache_key) {
-            guard.retain(|_, (_, exp)| *exp > now);
+            guard.retain(|_, entry| !entry.remaining(now).is_zero());
             if guard.len() >= MAX_HOST_BOOTSTRAP_CACHE
                 && let Some(oldest) = guard
                     .iter()
-                    .min_by_key(|(_, (_, exp))| *exp)
+                    .min_by_key(|(_, entry)| entry.remaining(now))
                     .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
             }
         }
-        guard.insert(cache_key, (bootstrap.to_vec(), now + Duration::from_secs(HOST_BOOTSTRAP_TTL_SECS)));
+        let lifetime = Duration::from_secs(u64::from(ttls.lifetime_secs));
+        guard.insert(
+            cache_key,
+            CachedHostBootstrap {
+                ips: ips.clone(),
+                stored_at: now,
+                lifetime,
+            },
+        );
+        ips
     }
 
     async fn query_game_smart_dns(
@@ -3882,23 +3923,86 @@ mod pack_v29_tests {
     }
 
     #[test]
+    fn host_bootstrap_ttl_bounds_a_and_cname_without_dropping_live_answers() {
+        let resolver = SmartDnsResolver::new(SmartDnsConfig::default());
+        let (generation, _) = resolver.wire_config_snapshot();
+        let host = "example.com";
+        let ip = Ipv4Addr::new(93, 184, 216, 34);
+        for (a_ttl, alias_ttl, expected_secs) in [
+            (0, None, 0u64),
+            (2, None, 2),
+            (900, None, 600),
+            (90, Some(0u32), 0),
+            (90, Some(3), 3),
+            (2, Some(90), 2),
+        ] {
+            let mut wire = make_dns_wire_reply(0, a_ttl);
+            if let Some(ttl) = alias_ttl {
+                let mut a = wire.split_off(wire.len() - 16);
+                wire[7] = 2;
+                wire.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1]); // example.com IN CNAME
+                wire.extend_from_slice(&ttl.to_be_bytes());
+                wire.extend_from_slice(&[0, 5]);
+                a[1] = wire.len() as u8; // A owner points to ns.example.com
+                wire.extend_from_slice(&[2, b'n', b's', 0xc0, 12]);
+                wire.extend_from_slice(&a);
+            }
+            assert_eq!(
+                resolver.accept_host_bootstrap(generation, host.to_owned(), &wire),
+                [ip]
+            );
+            if expected_secs == 0 {
+                assert!(resolver.host_bootstrap_cache.lock().is_empty());
+                continue;
+            }
+            let start = resolver.host_bootstrap_cache.lock()[host].stored_at;
+            let expiry = start.wall_ms + expected_secs * 1_000;
+            // Exercise wall-only expiry during deep sleep and monotonic expiry after a clock rollback.
+            let before = WireCacheTime {
+                wall_ms: expiry - 1,
+                ..start
+            };
+            let expired = if alias_ttl.is_some() {
+                WireCacheTime {
+                    wall_ms: expiry,
+                    ..start
+                }
+            } else {
+                WireCacheTime {
+                    mono: start.mono + Duration::from_secs(expected_secs),
+                    ..start
+                }
+            };
+            assert_eq!(
+                resolver.cached_host_bootstrap_at(host, before),
+                Some(vec![ip])
+            );
+            assert!(resolver.cached_host_bootstrap_at(host, expired).is_none());
+            assert!(resolver.host_bootstrap_cache.lock().is_empty());
+        }
+    }
+
+    #[test]
     fn late_bootstrap_cannot_refill_or_replace_cache_after_reset() {
         let resolver = SmartDnsResolver::new(SmartDnsConfig::default());
         let host = "resolver.example";
-        let old = [Ipv4Addr::new(198, 51, 100, 1)];
-        let new = [Ipv4Addr::new(198, 51, 100, 2)];
+        let query = build_dns_query(0x4149, host, DNS_QTYPE_A).unwrap();
+        let parsed = parse_dns_query(&query).unwrap();
+        let new_ip = Ipv4Addr::new(198, 51, 100, 2);
+        let old = synthesize_ipv4_a_reply(&query, &parsed, Ipv4Addr::new(198, 51, 100, 1), 60);
+        let new = synthesize_ipv4_a_reply(&query, &parsed, new_ip, 60);
         let (stale, _) = resolver.wire_config_snapshot();
         resolver.clear_cache();
-        resolver.store_host_bootstrap(stale, host.to_owned(), &old);
+        resolver.accept_host_bootstrap(stale, host.to_owned(), &old);
         assert!(resolver.host_bootstrap_cache.lock().is_empty());
         let (current, _) = resolver.wire_config_snapshot();
-        resolver.store_host_bootstrap(current, host.to_owned(), &new);
-        resolver.store_host_bootstrap(stale, host.to_owned(), &old);
-        assert_eq!(resolver.host_bootstrap_cache.lock()[host].0, new);
+        resolver.accept_host_bootstrap(current, host.to_owned(), &new);
+        resolver.accept_host_bootstrap(stale, host.to_owned(), &old);
+        assert_eq!(resolver.host_bootstrap_cache.lock()[host].ips, [new_ip]);
 
         resolver.clear_dns_wire_cache();
-        resolver.store_host_bootstrap(current, host.to_owned(), &old);
-        assert_eq!(resolver.host_bootstrap_cache.lock()[host].0, new);
+        resolver.accept_host_bootstrap(current, host.to_owned(), &old);
+        assert_eq!(resolver.host_bootstrap_cache.lock()[host].ips, [new_ip]);
     }
 
     #[test]
@@ -3909,14 +4013,11 @@ mod pack_v29_tests {
             .build()
             .unwrap();
         let ip = Ipv4Addr::new(198, 51, 100, 42);
-        {
-            let mut guard = resolver.host_bootstrap_cache.lock();
-            guard.insert(
-                "dns.nullsproxy.com".to_owned(),
-                (vec![ip], Instant::now() + Duration::from_secs(600)),
-            );
-        }
         let (generation, _) = resolver.wire_config_snapshot();
+        let host = "dns.nullsproxy.com";
+        let query = build_dns_query(0x4149, host, DNS_QTYPE_A).unwrap();
+        let wire = synthesize_ipv4_a_reply(&query, &parse_dns_query(&query).unwrap(), ip, 600);
+        resolver.accept_host_bootstrap(generation, host.to_owned(), &wire);
         let cached = rt.block_on(resolver.resolve_host_bootstrap_v4(
             generation,
             "DNS.NullsProxy.com",

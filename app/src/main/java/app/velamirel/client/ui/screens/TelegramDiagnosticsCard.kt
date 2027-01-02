@@ -36,6 +36,7 @@ internal fun TelegramDiagnosticsCard(report: TelegramDiagnostics) {
         CallRoute.HYBRID -> R.string.tg_call_hybrid
         CallRoute.AWG -> R.string.tg_call_awg
         CallRoute.UDP_QUEUED -> R.string.tg_call_udp
+        CallRoute.UDP_UNKNOWN -> R.string.tg_call_udp_unknown
     }
     MirrlyGroupCard {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
@@ -48,7 +49,7 @@ internal fun TelegramDiagnosticsCard(report: TelegramDiagnostics) {
             Text(stringResource(R.string.tg_call_title), color = colors.textPrimary,
                 fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             Text(stringResource(calls), color = when (report.callRoute) {
-                CallRoute.EXCLUDED, CallRoute.WAITING, CallRoute.SPLIT_OFF -> colors.warning
+                CallRoute.EXCLUDED, CallRoute.WAITING, CallRoute.SPLIT_OFF, CallRoute.UDP_UNKNOWN -> colors.warning
                 else -> colors.textMuted
             }, fontSize = 13.sp, lineHeight = 18.sp)
         }

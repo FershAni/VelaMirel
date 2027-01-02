@@ -1539,16 +1539,20 @@ pub unsafe extern "system" fn Java_app_velamirel_client_core_VelaNative_nativeTi
     auto_enabled: jboolean,
 ) -> jbyteArray {
     catch_unwind(AssertUnwindSafe(|| unsafe {
+        let controller = autopilot_controller();
         let sample = if use_tun_counters != 0 {
+            // Read the cutoff before taking TUN locks. The controller rechecks
+            // the active strategy at publication if it changed during sampling.
+            let since = controller.video_active_since();
             TUN_CONTROLLER
                 .get()
-                .map_or_else(Default::default, |t| t.sample_dpi_counters())
+                .map_or_else(Default::default, |t| t.sample_dpi_counters(since))
         } else {
             DPI_CONTROLLER
                 .get()
                 .map_or_else(Default::default, |d| d.sample_counters())
         };
-        let json = autopilot_controller().tick_and_snapshot_json(sample, auto_enabled != 0);
+        let json = controller.tick_and_snapshot_json(sample, auto_enabled != 0);
         new_byte_array(env, json.as_bytes())
     }))
     .unwrap_or(std::ptr::null_mut())

@@ -53,7 +53,9 @@ import app.velamirel.client.dpi.BatchStrategyTestState
 import app.velamirel.client.dpi.BatchTestStatus
 import app.velamirel.client.dpi.DpiSnippetCategory
 import app.velamirel.client.dpi.DpiStrategyCatalog
-import app.velamirel.client.dpi.RemoteCatalogSnapshot
+import app.velamirel.client.dpi.CatalogSaveException
+import app.velamirel.client.dpi.CatalogStore
+import app.velamirel.client.dpi.SavedCatalog
 import app.velamirel.client.dpi.RemoteStrategyCatalog
 import app.velamirel.client.dpi.SavedDpiStrategy
 import app.velamirel.client.dpi.StrategyProbeProfile
@@ -238,11 +240,12 @@ fun DpiStrategyStudioSheet(
     var editorDetailsExpanded by remember(visible, probeKey) { mutableStateOf(false) }
     var expandedCatalogIds by remember(visible, probeKey) { mutableStateOf<Set<String>>(emptySet()) }
 
-    var customCatalogUrl by remember { mutableStateOf("") }
+    var customCatalogUrl by remember(visible) { mutableStateOf("") }
     var catalogSourceReady by remember(visible) { mutableStateOf(false) }
-    var catalogSnapshot by remember { mutableStateOf<RemoteCatalogSnapshot?>(null) }
+    var catalog by remember(visible) { mutableStateOf(SavedCatalog("")) }
+    var refreshJob by remember(visible) { mutableStateOf<Job?>(null) }
     var catalogLoading by remember(visible) { mutableStateOf(false) }
-    var catalogError by remember(visible) { mutableStateOf<String?>(null) }
+    var catalogError by remember(visible) { mutableStateOf<Int?>(null) }
     var batchResults by remember(visible, probeKey) { mutableStateOf<Map<String, BatchStrategyTestState>>(emptyMap()) }
     var batchRunning by remember(visible, probeKey) { mutableStateOf(false) }
     var batchJob by remember { mutableStateOf<Job?>(null) }
@@ -263,7 +266,7 @@ fun DpiStrategyStudioSheet(
         singleTestJob = null
     }
 
-    val catalogEntries = catalogSnapshot?.entries.orEmpty()
+    val catalogEntries = catalog.snapshot?.entries.orEmpty()
     val sortedBatchItems = remember(catalogEntries, batchResults) {
         RemoteStrategyCatalog.sortBatchResults(
             catalogEntries.map { entry ->
@@ -286,25 +289,29 @@ fun DpiStrategyStudioSheet(
         batchRunning = false
     }
 
-    fun launchCatalogRefresh(saveSource: Boolean) {
+    fun launchCatalogRefresh() {
         if (!catalogSourceReady || catalogLoading) return
         stopBatchTest()
         val targetUrl = customCatalogUrl.trim()
         catalogLoading = true
         catalogError = null
-        scope.launch {
-            if (saveSource) withContext(Dispatchers.IO) {
-                RemoteStrategyCatalog.saveSourceUrl(context, targetUrl)
+        refreshJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                CatalogStore(context.filesDir).refresh(targetUrl)
             }
-            val result = RemoteStrategyCatalog.fetchFromUrlOrMirrors(customUrl = targetUrl)
-            result.onSuccess { snap ->
-                withContext(Dispatchers.IO) {
-                    RemoteStrategyCatalog.saveCached(context, snap)
+            result.onSuccess { saved ->
+                catalog = saved
+                customCatalogUrl = saved.selectedUrl
+                expandedCatalogIds = emptySet()
+                batchResults = saved.snapshot?.entries.orEmpty().associate {
+                    it.id to BatchStrategyTestState(entry = it)
                 }
-                catalogSnapshot = snap
-                batchResults = snap.entries.associate { it.id to BatchStrategyTestState(entry = it) }
             }.onFailure { err ->
-                catalogError = err.message?.takeIf { it.isNotBlank() } ?: "error"
+                catalogError = if (err is CatalogSaveException) {
+                    R.string.studio_catalog_save_error
+                } else {
+                    R.string.studio_catalog_fetch_error
+                }
             }
             catalogLoading = false
         }
@@ -397,26 +404,18 @@ fun DpiStrategyStudioSheet(
 
     LaunchedEffect(visible) {
         if (!visible) return@LaunchedEffect
-        val (savedUrl, savedDomains, cached) = withContext(Dispatchers.IO) {
-            Triple(
-                RemoteStrategyCatalog.loadSavedSourceUrl(context),
-                RemoteStrategyCatalog.loadCustomProbeDomains(context),
-                RemoteStrategyCatalog.loadCached(context),
-            )
+        val (saved, savedDomains) = withContext(Dispatchers.IO) {
+            CatalogStore(context.filesDir).load(RemoteStrategyCatalog.loadSavedSourceUrl(context)) to
+                RemoteStrategyCatalog.loadCustomProbeDomains(context)
         }
-        if (customCatalogUrl.isEmpty() && savedUrl.isNotEmpty()) {
-            customCatalogUrl = savedUrl
-        }
+        catalog = saved
+        customCatalogUrl = saved.selectedUrl
         if (!domainsEdited && savedDomains.isNotBlank() && savedDomains != customDomainsText) {
             if (probeProfile == StrategyProbeProfile.CUSTOM) resetEditorProbe()
             customDomainsText = savedDomains
         }
-        if (catalogSnapshot == null && cached != null) {
-            catalogSnapshot = cached
-        }
-        val activeEntries = (catalogSnapshot ?: cached)?.entries.orEmpty()
-        if (batchResults.isEmpty() && activeEntries.isNotEmpty()) {
-            batchResults = activeEntries.associate { it.id to BatchStrategyTestState(entry = it) }
+        batchResults = saved.snapshot?.entries.orEmpty().associate {
+            it.id to BatchStrategyTestState(entry = it)
         }
         catalogSourceReady = true
     }
@@ -424,12 +423,17 @@ fun DpiStrategyStudioSheet(
     LaunchedEffect(visible, studioTab, catalogSourceReady) {
         if (visible && catalogSourceReady &&
             studioTab == StudioModeTab.CATALOG &&
-            catalogSnapshot == null &&
+            (catalog.snapshot == null || !catalog.matches(catalog.selectedUrl)) &&
+            customCatalogUrl == catalog.selectedUrl &&
             !catalogLoading &&
             catalogError == null
         ) {
-            launchCatalogRefresh(saveSource = false)
+            launchCatalogRefresh()
         }
+    }
+
+    DisposableEffect(visible) {
+        onDispose { refreshJob?.cancel() }
     }
 
     DisposableEffect(visible, singleProbe) {
@@ -1097,8 +1101,11 @@ fun DpiStrategyStudioSheet(
 
                 OutlinedTextField(
                     value = customCatalogUrl,
-                    enabled = catalogSourceReady,
-                    onValueChange = { customCatalogUrl = it.take(300) },
+                    enabled = catalogSourceReady && !catalogLoading,
+                    onValueChange = {
+                        customCatalogUrl = it.take(300)
+                        catalogError = null
+                    },
                     singleLine = true,
                     placeholder = {
                         Text(
@@ -1146,7 +1153,7 @@ fun DpiStrategyStudioSheet(
                         ),
                         active = catalogLoading,
                         enabled = catalogSourceReady && !catalogLoading,
-                        onClick = { launchCatalogRefresh(saveSource = true) },
+                        onClick = { launchCatalogRefresh() },
                     )
                     if (onTestStrategy != null) {
                         MirrlyOutlinePill(
@@ -1174,7 +1181,7 @@ fun DpiStrategyStudioSheet(
                 if (onTestStrategy != null && observedLink == null) {
                     Text(stringResource(R.string.net_offline), color = palette.textMuted, fontSize = 12.sp)
                 }
-                catalogSnapshot?.let { snap ->
+                catalog.snapshot?.let { snap ->
                     Text(
                         text = stringResource(
                             R.string.studio_catalog_meta,
@@ -1184,11 +1191,25 @@ fun DpiStrategyStudioSheet(
                         color = palette.textMuted,
                         fontSize = 11.5.sp,
                     )
+                    if (catalog.recovered) {
+                        Text(
+                            text = stringResource(R.string.studio_catalog_recovered),
+                            color = palette.textMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    if (!catalog.matches(customCatalogUrl)) {
+                        Text(
+                            text = stringResource(R.string.studio_catalog_different),
+                            color = palette.textMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
 
                 catalogError?.let { err ->
                     Text(
-                        text = stringResource(R.string.studio_catalog_fetch_error, err),
+                        text = stringResource(err),
                         color = palette.danger,
                         fontSize = 11.5.sp,
                         lineHeight = 15.sp,

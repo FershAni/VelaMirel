@@ -1,6 +1,7 @@
 package app.velamirel.client.core
 
 import app.velamirel.client.settings.VelaTuningSettings
+import app.velamirel.client.vpn.awgStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -67,7 +68,45 @@ class TelegramDiagnosticsTest {
         assertEquals(CallRoute.WAITING, report(sample.copy(tun = tun.copy(awgConnected = false))).callRoute)
         val awg = hybrid.copy(mode = TunnelRoutingMode.FULL_WARP_AWG)
         assertEquals(CallRoute.WAITING, report(activity, awg).callRoute)
-        assertEquals(CallRoute.AWG, report(sample.copy(tun = tun.copy(warpMode = "full_tunnel")), awg).callRoute)
+        val full = sample.copy(tun = tun.copy(warpMode = "full_tunnel"))
+        assertEquals(CallRoute.UDP_UNKNOWN, report(full, awg).callRoute)
+        assertEquals(CallRoute.AWG, TelegramDiagnostics.compare(full, full, awg, wifi, settings).callRoute)
+    }
+
+    @Test fun missingOrResetCounterCannotProveInactivityOrTraffic() {
+        for (session in listOf(hybrid, hybrid.copy(mode = TunnelRoutingMode.FULL_WARP_AWG))) {
+            val current = if (session == hybrid) tun else tun.copy(warpMode = "full_tunnel")
+            val now = sample.copy(tun = current)
+            for (baseline in listOf(
+                null, current.copy(running = false), current.copy(awgSampleNetwork = "wifi_19"),
+                current.copy(telegramWarpUdp = -1), current.copy(telegramWarpUdp = 6),
+            )) {
+                val result = TelegramDiagnostics.compare(sample.copy(tun = baseline), now, session, wifi, settings)
+                assertEquals(CallRoute.UDP_UNKNOWN, result.callRoute)
+                assertEquals(MtState.CONNECTED, result.mtState)
+                assertTrue(result.logSummary(ProbeTransport.WIFI).contains("call_quality=not_tested"))
+            }
+            val before = now.copy(tun = current.copy(telegramWarpUdp = 4))
+            assertEquals(CallRoute.UDP_QUEUED, TelegramDiagnostics.compare(before, now, session, wifi, settings).callRoute)
+        }
+    }
+
+    @Test fun sameNetworkHandleRequiresFreshFullAwgHandshakeBeforeReportingTelegramUdp() {
+        val awg = hybrid.copy(mode = TunnelRoutingMode.FULL_WARP_AWG)
+        fun afterHandover(handshakes: Long, udp: Long): TelegramSample {
+            val live = tun.copy(warpMode = "full_tunnel", awgHandshakes = handshakes, telegramWarpUdp = udp)
+            val status = awgStatus(wifi, wifi.generation, awg, live, previousHandshakes = 3)
+            return sample.copy(tun = live.takeIf { status.connected })
+        }
+        fun route(before: TelegramSample, now: TelegramSample) =
+            TelegramDiagnostics.compare(before, now, awg, wifi, settings).callRoute
+
+        val pending = afterHandover(3, 5)
+        val ready = afterHandover(4, 6)
+        assertEquals(CallRoute.WAITING, route(pending, afterHandover(3, 6)))
+        assertEquals(CallRoute.UDP_UNKNOWN, route(pending, ready))
+        assertEquals(CallRoute.AWG, route(ready, ready))
+        assertEquals(CallRoute.UDP_QUEUED, route(ready, afterHandover(4, 7)))
     }
 
     @Test fun masqueAndApplicationFilterAreExplicit() {

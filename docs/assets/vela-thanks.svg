@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="216" viewBox="0 0 1080 216">
+  <title>Сказать спасибо</title>
+  <desc>Парусник возвращается к маяку на закате. Добровольные чаевые автору через CloudTips.</desc>
+  <defs>
+    <linearGradient id="evening" x2="0" y2="1">
+      <stop stop-color="#090e36"/><stop offset=".42" stop-color="#433576"/>
+      <stop offset=".63" stop-color="#b35588"/><stop offset=".75" stop-color="#ff9867"/>
+      <stop offset="1" stop-color="#392965"/>
+    </linearGradient>
+    <radialGradient id="sunset">
+      <stop stop-color="#fff0a5"/><stop offset=".3" stop-color="#ff9761" stop-opacity=".87"/>
+      <stop offset="1" stop-color="#ff6596" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sea" x2="0" y2="1">
+      <stop stop-color="#9364af"/><stop offset=".18" stop-color="#4f438c"/>
+      <stop offset="1" stop-color="#151943"/>
+    </linearGradient>
+    <linearGradient id="sail" x2=".8" y2="1">
+      <stop stop-color="#ffe599"/><stop offset=".47" stop-color="#ff9047"/><stop offset="1" stop-color="#ec4356"/>
+    </linearGradient>
+    <linearGradient id="peach" x1="0" x2="1" y2=".35">
+      <stop stop-color="#ffe7b0"/><stop offset="1" stop-color="#ffab87"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" x2="1" y2="0">
+      <stop stop-color="#fff4b7" stop-opacity="0"/><stop offset="1" stop-color="#fff4b7" stop-opacity=".7"/>
+    </linearGradient>
+    <clipPath id="panel"><rect width="1080" height="216" rx="26"/></clipPath>
+    <path id="star" d="M0-10Q1-1 9 0 1 1 0 10-1 1-9 0-1-1 0-10" fill="#ffebb4"/>
+  </defs>
+  <g clip-path="url(#panel)">
+    <path fill="url(#evening)" d="M0 0h1080v216H0z"/>
+    <ellipse cx="192" cy="148" rx="278" ry="134" fill="url(#sunset)"/>
+    <circle cx="192" cy="143" r="46" fill="#ffdfa0"/>
+    <g fill="#fff1d2">
+      <circle cx="52" cy="74" r="2"/><circle cx="126" cy="28" r="1.6"/><circle cx="152" cy="58" r="1"/>
+      <circle cx="200" cy="29" r="1.3"/><circle cx="240" cy="55" r="2"/><circle cx="320" cy="34" r="1.5"/>
+      <circle cx="458" cy="16" r="1.4"/><circle cx="538" cy="34" r="1.6"/><circle cx="670" cy="24" r="1"/>
+      <circle cx="790" cy="48" r="1.5"/><circle cx="814" cy="20" r="1"/><circle cx="922" cy="43" r="1.8"/>
+      <circle cx="980" cy="23" r="1.6"/><circle cx="1051" cy="57" r="2"/>
+    </g>
+    <use href="#star" x="85" y="46"/><use href="#star" x="264" y="34"/><use href="#star" x="860" y="56"/>
+    <path fill="#ffc795" opacity=".62" d="m22 107 126 2-71 3zm208-9 82-6-38 6zm526 30 115-9-56 8z"/>
+    <path fill="#855185" d="m0 112 102 27 35-5 74 25 167-38 204 31 148-24 64 12 70-25 43 12 173-35v80H0z"/>
+    <path fill="#493669" d="m0 113 34 9 53 24 31-4 60 19 126-17 109 15 378-2 58-19 39 5 103-35 89 7v57H0z"/>
+    <path fill="#202051" d="m0 127 120 33 73 6-193 7zm1080-54-68 24-37 33-56 7-75 27 236 6z"/>
+    <path fill="url(#sea)" d="M0 161h1080v55H0z"/>
+    <path fill="#ffbe92" d="m85 162 188 1-117 4zm62 12 134-4-78 7zm26 9 77-1-60 3zm-38 9 85-2-52 4zm9 10 70-4-26 5z"/>
+    <path fill="#c199da" d="m6 180 81-3-47 4zm274-11 149 1-82 2zm500 4 175-3-92 5zm-92 25 229-10-113 8zm-385 2 157-7-70 5zm194-22 236 1-105 3z"/>
+    <g transform="translate(126 160)">
+      <path d="M-46 0Q-5-27 4-105Q19-48 2-6Z" fill="url(#sail)"/>
+      <path d="M10-76Q40-47 46-10L10-6Q21-33 10-76" fill="#fff1c7"/>
+      <path d="m-51 4 113-12-29 17h-68z" fill="#13163a"/>
+      <path d="m-38 13 74-1-24 5zm15 11 42-3-29 6z" fill="#ef796a"/>
+    </g>
+    <g transform="translate(972 66)">
+      <path fill="url(#beam)" d="m-208-36 208 32v10l-208 12z"/>
+      <path fill="#201a47" d="M-15 3h30v6h-30zM0-19l15 11h-30zM-9-8H9V5H-9z"/>
+      <path fill="#fff1ab" d="M-7-6H6v9H-7z"/>
+      <path fill="#ffdaa3" d="M-7 9H8l8 65H-15z"/>
+      <path fill="#e05959" d="m-9 25 19-5 2 15-23 6zm-4 29 27-6 2 12-30 8z"/>
+      <path fill="#352454" opacity=".55" d="M3 9h5l8 65H1z"/>
+      <path fill="#131538" d="m-80 104 21-21 34-8 12-8 33 4 31-16 67-8v112h-228l52-19 43-16-49-5 82-8z"/>
+    </g>
+    <rect x="280" y="54" width="520" height="112" rx="56" fill="#121538" opacity=".55"/>
+    <rect x="280" y="47" width="520" height="112" rx="56" fill="url(#peach)" stroke="#fff1c2" stroke-width="3"/>
+    <path fill="#a33946" d="M356 126c-8-7-27-19-27-34 0-14 18-21 27-7 9-14 27-7 27 7 0 15-19 27-27 34z"/>
+    <text x="577" y="117" text-anchor="middle" fill="#271c3c" font-family="Segoe UI,Arial,sans-serif" font-weight="700" font-size="44">Сказать спасибо</text>
+  </g>
+</svg>

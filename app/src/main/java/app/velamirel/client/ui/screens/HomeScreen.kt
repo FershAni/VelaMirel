@@ -688,8 +688,6 @@ internal fun HomeScreen(
                                 color = palette.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                             val tgSubtitle = when {
                                 tgState.running && tgState.httpPort80 ->
@@ -705,8 +703,6 @@ internal fun HomeScreen(
                                 text = tgSubtitle,
                                 color = palette.textMuted,
                                 fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Spacer(Modifier.width(8.dp))

@@ -39,30 +39,31 @@ class WhatsNew223Test {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun upgradeFrom113ShowsNewsOnceWhenEnabled() {
+    fun upgradeFrom114ShowsNewsOnceWhenEnabled() {
         val current = BuildConfig.VERSION_CODE
-        assertEquals(16, current)
+        assertEquals(17, current)
         assertTrue(updateIsDue(baseline = 15, lastSeen = 15, current = current, enabled = true))
-        assertFalse(updateIsDue(baseline = 15, lastSeen = 15, current = current, enabled = false))
-        assertFalse(updateIsDue(baseline = 15, lastSeen = current, current = current, enabled = true))
+        assertTrue(updateIsDue(baseline = 16, lastSeen = 16, current = current, enabled = true))
+        assertFalse(updateIsDue(baseline = 16, lastSeen = 16, current = current, enabled = false))
+        assertFalse(updateIsDue(baseline = 16, lastSeen = current, current = current, enabled = true))
         assertFalse(updateIsDue(baseline = current, lastSeen = 0, current = current, enabled = true))
     }
 
     @Test
     @Config(qualifiers = "ru-rRU-w320dp-h720dp-port-xhdpi")
-    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_235_ru")
+    fun russianDarkSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_249_ru")
 
     @Test
     @Config(qualifiers = "en-rUS-w320dp-h720dp-port-xhdpi")
-    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close, "news_235_en")
+    fun englishLightSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.action_close, "news_249_en")
 
     @Test
     @Config(qualifiers = "ru-rRU-w640dp-h300dp-land-mdpi")
-    fun compactLandscapeSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_235_landscape")
+    fun compactLandscapeSheet() = checkSheet(SurfaceTheme.OCEAN, R.string.whats_new_got_it, "news_249_landscape")
 
     @Test
     @Config(qualifiers = "en-rUS-sw600dp-w960dp-h600dp-land-mdpi")
-    fun tabletSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.whats_new_got_it, "news_235_tablet")
+    fun tabletSheet() = checkSheet(SurfaceTheme.DAYLIGHT, R.string.whats_new_got_it, "news_249_tablet")
 
     private fun checkSheet(theme: SurfaceTheme, closeLabel: Int, captureName: String) {
         val visible = mutableStateOf(true)
@@ -82,11 +83,11 @@ class WhatsNew223Test {
 
         fun label(id: Int) = rule.activity.getString(id)
         val title = rule.activity.getString(R.string.whats_new_title, BuildConfig.VERSION_NAME)
-        assertEquals("1.1.4", BuildConfig.VERSION_NAME.removeSuffix("-debug"))
+        assertEquals("1.1.5", BuildConfig.VERSION_NAME.removeSuffix("-debug"))
         assertTrue(title.contains(BuildConfig.VERSION_NAME))
         rule.onNodeWithText(title).assertIsDisplayed()
         val subtitle = label(R.string.whats_new_subtitle)
-        assertTrue(subtitle.contains("1.1.3"))
+        assertTrue(subtitle.contains("1.1.4"))
         val hybrid = label(R.string.whats_new_hybrid_desc)
         val russian = rule.activity.resources.configuration.locales[0].language == "ru"
         assertTrue(hybrid.contains(if (russian) "с Wi-Fi на LTE" else "from Wi-Fi to LTE"))
@@ -95,7 +96,10 @@ class WhatsNew223Test {
         val toggle = label(R.string.tuning_show_whats_new)
         val expected = listOf(
             subtitle,
-            label(R.string.whats_new_release_title), label(R.string.whats_new_release_desc),
+            label(R.string.whats_new_video_title), label(R.string.whats_new_video_desc),
+            label(R.string.whats_new_restore_title), label(R.string.whats_new_restore_desc),
+            label(R.string.whats_new_status_title), label(R.string.whats_new_status_desc),
+            label(R.string.whats_new_vpn_title), label(R.string.whats_new_vpn_desc),
             label(R.string.whats_new_details_title), label(R.string.whats_new_details_desc), about,
             label(R.string.whats_new_hybrid_title), hybrid,
             toggle,

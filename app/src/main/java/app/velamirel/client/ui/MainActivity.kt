@@ -96,11 +96,11 @@ internal fun hasCustomAwgProfileChange(
 // A rotation may keep the pending choice, but never serialize the backup into the activity bundle.
 internal class BackupReview : ViewModel() {
     var pending by mutableStateOf<Pair<ParsedBackupConfig, BackupImportSummary>?>(null)
+    var notice by mutableStateOf<String?>(null)
 }
 
 class MainActivity : AppCompatActivity() {
 
-    private var backupNoticeState by mutableStateOf<String?>(null)
     private val backupReview by lazy { ViewModelProvider(this)[BackupReview::class.java] }
     private val awgEditor by lazy { ViewModelProvider(this)[AwgConfigDraft::class.java] }
     private var pendingLogReport: String? = null
@@ -333,7 +333,7 @@ class MainActivity : AppCompatActivity() {
                     } else if (VelaVpnService.isRunning.value) stopVelaVpnService()
                 },
                 autostartReviewed = autostartReviewed,
-                backupNotice = backupNoticeState,
+                backupNotice = backupReview.notice,
                 backupReview = backupReview.pending?.second,
                 onResolveBackup = { throughWarp ->
                     val pending = backupReview.pending
@@ -1188,30 +1188,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyBackup(confirmed: ConfirmedSiteRoutes? = null, read: () -> ParsedBackupConfig) {
         val appCtx = applicationContext
-        backupNoticeState = null
-        lifecycleScope.launch(Dispatchers.IO) {
+        // A restored language can recreate this activity before the import finishes.
+        val review = backupReview
+        review.notice = null
+        review.viewModelScope.launch {
             val (parsed, outcome) = runCatching {
-                val parsed = read()
-                parsed to VelaBackupManager.applyParsedBackup(appCtx, parsed, confirmed)
-            }.getOrElse { err ->
-                withContext(Dispatchers.Main) {
-                    backupNoticeState = getString(R.string.backup_io_error, err.message ?: "IO")
+                withContext(Dispatchers.IO) {
+                    val parsed = read()
+                    parsed to VelaBackupManager.applyParsedBackup(appCtx, parsed, confirmed)
                 }
+            }.getOrElse { err ->
+                review.notice = appCtx.getString(R.string.backup_io_error, err.message ?: "IO")
                 return@launch
             }
-            if (outcome.ok) {
-                VelaSettingsStore.load(appCtx)
-            }
-            withContext(Dispatchers.Main) {
-                when {
-                    outcome.needsAwgFile || outcome.conflictingSites.isNotEmpty() || outcome.blockedBy != null -> {
-                        backupReview.pending = parsed to outcome
-                    }
-                    outcome.ok -> backupNoticeState = getString(
-                        R.string.backup_import_ok, outcome.importedKeys, outcome.sourceFormat,
-                    )
-                    else -> backupNoticeState = getString(R.string.backup_io_error, outcome.error ?: "invalid")
+            when {
+                outcome.needsAwgFile || outcome.conflictingSites.isNotEmpty() || outcome.blockedBy != null -> {
+                    review.pending = parsed to outcome
                 }
+                outcome.ok -> review.notice = appCtx.getString(
+                    R.string.backup_import_ok, outcome.importedKeys, outcome.sourceFormat,
+                )
+                else -> review.notice = outcome.error ?: appCtx.getString(R.string.backup_io_error, "invalid")
             }
         }
     }
@@ -1228,9 +1225,9 @@ class MainActivity : AppCompatActivity() {
             }
             withContext(Dispatchers.Main) {
                 res.onSuccess {
-                    backupNoticeState = getString(R.string.backup_export_ok)
+                    backupReview.notice = getString(R.string.backup_export_ok)
                 }.onFailure { err ->
-                    backupNoticeState = getString(R.string.backup_io_error, err.message ?: "IO")
+                    backupReview.notice = getString(R.string.backup_io_error, err.message ?: "IO")
                 }
             }
         }

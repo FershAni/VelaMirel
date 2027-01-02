@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+  <title>Обновления</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#131139"/><stop offset=".62" stop-color="#493477"/>
+      <stop offset=".8" stop-color="#ff9875"/><stop offset="1" stop-color="#2c1f60"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#fff5c8"/><stop offset="1" stop-color="#ffb26c"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="96" height="96" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0h96v96H0z"/>
+    <path fill="#655098" d="M0 59 19 68 27 65 56 77 84 60 96 64V96H0z"/>
+    <path fill="#201b4c" d="M0 65 30 73 46 77 70 72 96 59V96H0z"/>
+    <path fill="#ffb380" d="m18 78 46-1 14 2H36zm15 6 33-1-12 3z"/>
+  </g>
+  <rect x="1" y="1" width="94" height="94" rx="23" fill="none" stroke="#af93df" stroke-opacity=".46" stroke-width="2"/>
+  <path fill="none" stroke="url(#ink)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M72 38a25 25 0 0 0-46-8m-2-13 1 15 15-1m-16 17a25 25 0 0 0 46 8m2 13-1-15-15 1"/>
+</svg>

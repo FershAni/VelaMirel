@@ -1,6 +1,7 @@
 package app.velamirel.client.core
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonObject
@@ -227,6 +228,22 @@ internal enum class AutopilotHealth(val code: String) {
 
 private val historyNetworkKey = Regex("(wifi|cell)_[1-9][0-9]*_b[0-9]+_(vpn|standalone)")
 
+// One video-server TCP relay. These counters do not describe the player's buffer or frames.
+data class VideoTcpObservation(
+    val bytes: Long,
+    val activeSeconds: Int,
+    val gapSeconds: Int,
+    val ageMs: Long,
+    val sampledAtMs: Long? = null,
+) {
+    internal fun remainingMs(nowMs: Long): Long {
+        val sampled = sampledAtMs ?: return 0L
+        if (nowMs < sampled) return 0L
+        // Expire after three missed VPN monitor ticks, or sooner if the last data ages out.
+        return (minOf(6_000L, 30_000L - ageMs) - (nowMs - sampled)).coerceAtLeast(0L)
+    }
+}
+
 data class AutopilotStatusSnapshot(
     @SerializedName("state") val state: String = "idle",
     @SerializedName("diagnosis") val diagnosis: String = "idle",
@@ -252,6 +269,7 @@ data class AutopilotStatusSnapshot(
     @SerializedName("historySamples") val historySamples: Int = 0,
     @SerializedName("historyFailures") val historyFailures: Int = -1,
     @SerializedName("historyRating") val historyRating: Int = -1,
+    @Transient val videoObservation: VideoTcpObservation? = null,
 ) {
     // Unknown combinations are not evidence of an action. Health is independent.
     internal val decision: AutopilotDecision?
@@ -882,10 +900,26 @@ object VelaNative {
         return String(bytes, Charsets.UTF_8)
     }
 
+    private fun JsonObject.videoObservation(): VideoTcpObservation? {
+        // Check the optional group independently. Gson's numeric coercion can truncate a
+        // fraction, overflow a counter or reject the entire status on a malformed field.
+        fun number(key: String): Long? = get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+            ?.asString?.toLongOrNull()
+        val bytes = number("videoTcpBytes") ?: return null
+        val active = number("videoTcpActiveSeconds") ?: return null
+        val gap = number("videoTcpGapSeconds") ?: return null
+        val age = number("videoTcpAgeMs") ?: return null
+        if (active !in 1L..30L || bytes < active || gap !in 0L..28L || gap + active > 30 ||
+            (active == 1L && gap != 0L) || age !in 0L..29_999L
+        ) return null
+        return VideoTcpObservation(bytes, active.toInt(), gap.toInt(), age)
+    }
+
     fun parseAutopilotStatusJson(json: String?): AutopilotStatusSnapshot? {
         if (json.isNullOrBlank()) return null
         return runCatching {
-            val parsed = gson.fromJson(json, AutopilotStatusSnapshot::class.java) ?: return@runCatching null
+            val fields = JsonParser.parseString(json).asJsonObject
+            val parsed = gson.fromJson(fields, AutopilotStatusSnapshot::class.java) ?: return@runCatching null
             val safeState = (parsed.state as Any? as? String)?.ifBlank { "idle" } ?: "idle"
             val safeDiag = (parsed.diagnosis as Any? as? String)?.ifBlank { "idle" } ?: "idle"
             val safeSynth = (parsed.synthesizedArgs as Any? as? String).orEmpty()
@@ -907,6 +941,7 @@ object VelaNative {
                 historySamples = if (hasHistory) parsed.historySamples else 0,
                 historyFailures = if (hasHistory) parsed.historyFailures else -1,
                 historyRating = if (hasHistory) parsed.historyRating else -1,
+                videoObservation = if (safeState == "active" && parsed.videoTcpSeen) fields.videoObservation() else null,
             )
         }.getOrNull()
     }
@@ -1085,8 +1120,11 @@ object VelaNative {
         autoEnabled: Boolean,
     ): AutopilotStatusSnapshot? {
         if (!isLoaded) return null
+        val started = SystemClock.elapsedRealtime()
         val bytes = nativeTickAutopilotUtf8(useTunCounters, autoEnabled) ?: return null
-        return parseAutopilotStatusJson(String(bytes, Charsets.UTF_8))
+        val status = parseAutopilotStatusJson(String(bytes, Charsets.UTF_8)) ?: return null
+        val video = status.videoObservation ?: return status
+        return status.copy(videoObservation = if (useTunCounters && autoEnabled) video.copy(sampledAtMs = started) else null)
     }
 
     fun cancelAutopilotProbe() {

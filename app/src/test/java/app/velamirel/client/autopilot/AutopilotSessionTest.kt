@@ -49,6 +49,8 @@ class AutopilotSessionTest {
     fun strategyDetailsRequireCurrentAutomaticSession() {
         assertTrue(previous.hasCurrentStrategy(null))
         assertTrue(previous.copy(state = "probing").hasCurrentStrategy(null))
+        assertFalse(previous.copy(activeLabel = " ").hasCurrentStrategy(null))
+        assertFalse(previous.copy(state = "probing", activeLabel = "").hasCurrentStrategy(null))
         assertFalse(previous.copy(state = "probing", fromCache = false).hasCurrentStrategy(null))
         for (blocked in RescanBlockReason.entries) {
             assertFalse(previous.hasCurrentStrategy(blocked))

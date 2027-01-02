@@ -253,25 +253,45 @@ object VelaWarpController {
         return updated
     }
 
+    internal fun restoreManualModeSelection(
+        before: VelaTuningSettings,
+        selected: VelaTuningSettings,
+        current: VelaTuningSettings,
+    ): VelaTuningSettings {
+        // Keep unrelated edits and network slots changed independently while the engine was starting.
+        fun restore(old: String, written: String, now: String) = if (old != written && now == written) old else now
+        return current.copy(
+            engineOperatingMode = restore(before.engineOperatingMode, selected.engineOperatingMode, current.engineOperatingMode),
+            wifiRoutingMode = restore(before.wifiRoutingMode, selected.wifiRoutingMode, current.wifiRoutingMode),
+            mobileRoutingMode = restore(before.mobileRoutingMode, selected.mobileRoutingMode, current.mobileRoutingMode),
+        )
+    }
+
     fun setMode(context: Context, mode: TunnelRoutingMode) {
         val appCtx = context.applicationContext
-        val cur = VelaSettingsStore.load(appCtx)
-        val isMobile = if (VelaVpnService.isRunning.value) {
-            VelaVpnService.currentNetworkContext().first
-        } else {
-            PhysicalNetworkTracker.detectActivePhysicalLinkFlags(appCtx).first
+        var rollback: (() -> Unit)? = null
+        VelaVpnService.onLiveRoutingModeChanged(appCtx, mode, undoSelection = { rollback?.invoke() }) {
+            val cur = VelaSettingsStore.load(appCtx)
+            val previousMode = _state.value.mode
+            val isMobile = if (VelaVpnService.isRunning.value) {
+                // The callback may still be waiting for tunnelMutex to update the cached context.
+                VelaVpnService.autopilotSnapshot()?.takeIf { it.network != null }?.isMobile
+                    ?: VelaVpnService.currentNetworkContext().first
+            } else {
+                PhysicalNetworkTracker.detectActivePhysicalLinkFlags(appCtx).first
+            }
+            val updated = syncTuningForManualModeSelection(cur, mode, isMobile)
+            if (updated != cur) {
+                VelaSettingsStore.save(appCtx, updated)
+            }
+            rollback = {
+                val latest = VelaSettingsStore.load(appCtx)
+                val restored = restoreManualModeSelection(cur, updated, latest)
+                if (restored != latest) VelaSettingsStore.save(appCtx, restored)
+                syncSavedModeOnly(appCtx, previousMode)
+            }
+            syncSavedModeOnly(appCtx, mode)
         }
-        val updated = syncTuningForManualModeSelection(cur, mode, isMobile)
-        if (updated != cur) {
-            VelaSettingsStore.save(appCtx, updated)
-        }
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_ROUTING_MODE, mode.key)
-            .apply()
-        _state.update { it.copy(mode = mode, lastError = null) }
-        // The service assigns the generation before dispatching I/O. Preserve selection order.
-        VelaVpnService.onLiveRoutingModeChanged(appCtx, mode)
     }
 
     fun refreshIdentity(context: Context) {

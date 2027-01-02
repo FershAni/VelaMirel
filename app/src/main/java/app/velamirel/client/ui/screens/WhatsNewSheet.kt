@@ -50,9 +50,24 @@ internal fun WhatsNewSheet(
     val palette = LocalVelaPalette.current
     val items = listOf(
         WhatsNewEntry(
-            iconRes = R.drawable.ic_vela_notification,
-            titleRes = R.string.whats_new_release_title,
-            descRes = R.string.whats_new_release_desc,
+            iconRes = R.drawable.ic_vela_autopilot,
+            titleRes = R.string.whats_new_video_title,
+            descRes = R.string.whats_new_video_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_settings,
+            titleRes = R.string.whats_new_restore_title,
+            descRes = R.string.whats_new_restore_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_telegram,
+            titleRes = R.string.whats_new_status_title,
+            descRes = R.string.whats_new_status_desc,
+        ),
+        WhatsNewEntry(
+            iconRes = R.drawable.ic_vela_warp,
+            titleRes = R.string.whats_new_vpn_title,
+            descRes = R.string.whats_new_vpn_desc,
         ),
         WhatsNewEntry(
             iconRes = R.drawable.ic_tide_sail,

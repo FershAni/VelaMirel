@@ -38,6 +38,8 @@ data class BackupImportSummary(
 
 internal data class ConfirmedSiteRoutes(val sites: List<String>, val throughWarp: Boolean)
 
+internal enum class BackupApplyResult { APPLIED, PARTIAL, LIVE_FAILED, UNVERIFIED }
+
 internal data class ParsedBackupConfig(
     val ok: Boolean,
     val sourceFormat: String,
@@ -342,7 +344,15 @@ object VelaBackupManager {
                 blockedBy = plan.blockedBy,
             )
         }
-        if (!applyPlan(appCtx, parsed, current, plan, vpnRunning, vpnNetKey, isMobile)) {
+        val tuning = plan.tuning
+        if ((parsed.appListType != null || parsed.excludedPackages != null) &&
+            tuning.appListType.trim().equals("whitelist", ignoreCase = true) &&
+            appCtx.countInstalledVpnApps(tuning.excludedPackages) == 0
+        ) {
+            VelaNative.appendHostLog(
+                "app_filter",
+                "whitelist rejected stage=backup requested=${tuning.excludedPackages.size} accepted=0",
+            )
             return BackupImportSummary(
                 ok = false,
                 sourceFormat = parsed.sourceFormat,
@@ -350,10 +360,21 @@ object VelaBackupManager {
                 error = context.getString(R.string.app_filter_whitelist_empty),
             )
         }
+        val result = applyPlan(appCtx, parsed, current, plan, vpnRunning, vpnNetKey, isMobile)
+        val message = when (result) {
+            BackupApplyResult.APPLIED -> null
+            BackupApplyResult.PARTIAL -> R.string.backup_partial_apply
+            BackupApplyResult.LIVE_FAILED -> R.string.backup_live_apply_failed
+            BackupApplyResult.UNVERIFIED -> R.string.backup_review_failed
+        }
         return BackupImportSummary(
-            ok = true,
+            ok = result == BackupApplyResult.APPLIED,
             sourceFormat = parsed.sourceFormat,
-            importedKeys = parsed.importedKeys,
+            importedKeys = when (result) {
+                BackupApplyResult.APPLIED, BackupApplyResult.LIVE_FAILED -> parsed.importedKeys
+                BackupApplyResult.PARTIAL, BackupApplyResult.UNVERIFIED -> 0
+            },
+            error = message?.let { context.getString(it) },
         )
     }
 
@@ -386,6 +407,10 @@ object VelaBackupManager {
                 error = "Missing settings object in backup",
             )
 
+        val app = root.get("app")
+        if (app != null && !app.isJsonNull && (!app.isJsonPrimitive || !app.asJsonPrimitive.isString)) {
+            return invalidNativeField("app")
+        }
         val appTag = root.optStr("app").trim().lowercase(Locale.US)
         val schemaVersion = root.optInt("schemaVersion", 0)
         return when {
@@ -393,8 +418,8 @@ object VelaBackupManager {
                 parseLegacyByeByeDpiBackup(root, settings)
             appTag == FORMAT_VELA_MIREL || (appTag.isBlank() && schemaVersion >= 1) ->
                 parseVelaNativeBackup(settings)
-            schemaVersion >= 1 -> invalidNativeField("app")
-            else -> parseLegacyByeByeDpiBackup(root, settings)
+            appTag.isBlank() -> parseLegacyByeByeDpiBackup(root, settings)
+            else -> invalidNativeField("app")
         }
     }
 
@@ -809,6 +834,9 @@ object VelaBackupManager {
 
     private fun parseLegacyByeByeDpiBackup(root: JsonObject, settings: JsonObject): ParsedBackupConfig {
         var count = 0
+        fun invalid(field: String) = ParsedBackupConfig(
+            ok = false, sourceFormat = FORMAT_LEGACY_BYEDPI, importedKeys = 0, invalidField = field,
+        )
 
         val routingMode = when (settings.optStr("warp_routing_mode").trim().lowercase(Locale.US)) {
             "off" -> {
@@ -853,25 +881,39 @@ object VelaBackupManager {
             }
         } else null
 
-        val rawCustomDomains = buildString {
-            append(settings.optStr("target_custom_domains"))
-            root.optArr("domainLists")?.forEach { dlEl ->
-                if (!dlEl.isJsonObject) return@forEach
-                val dl = dlEl.asJsonObject
-                val id = dl.optStr("id").lowercase(Locale.US)
-                val builtIn = dl.optBool("isBuiltIn", false)
-                if (!builtIn || id == "custom") {
-                    dl.optArr("domains")?.forEach { dom ->
-                        if (dom.isJsonPrimitive) {
-                            append('\n').append(dom.asString)
-                        }
+        // A container of built-in lists is not an instruction to clear the user's sites.
+        val domains = linkedSetOf<String>()
+        var hasCustomSites = settings.hasNonNull("target_custom_domains")
+        if (hasCustomSites) {
+            val raw = settings.get("target_custom_domains")
+            if (!raw.isJsonPrimitive || !raw.asJsonPrimitive.isString) return invalid("target_custom_domains")
+            domains += SiteFilterRules.parseListOrNull(raw.asString) ?: return invalid("target_custom_domains")
+        }
+        if (root.hasNonNull("domainLists")) {
+            val lists = root.optArr("domainLists") ?: return invalid("domainLists")
+            for (item in lists) {
+                if (!item.isJsonObject) return invalid("domainLists")
+                val list = item.asJsonObject
+                val isCustom = list.optStr("id").trim().equals("custom", ignoreCase = true)
+                val builtIn = if (list.hasNonNull("isBuiltIn")) {
+                    list.optStr("isBuiltIn").lowercase(Locale.ROOT).toBooleanStrictOrNull()
+                        ?: return invalid("domainLists")
+                } else false
+                if ((builtIn && !isCustom) || !list.hasNonNull("domains")) continue
+                val entries = list.optArr("domains") ?: return invalid("domainLists")
+                if (isCustom || entries.size() > 0) hasCustomSites = true
+                for (entry in entries) {
+                    if (!entry.isJsonPrimitive || !entry.asJsonPrimitive.isString || entry.asString.isBlank()) {
+                        return invalid("domainLists")
                     }
+                    domains += SiteFilterRules.parseListOrNull(entry.asString) ?: return invalid("domainLists")
+                    if (domains.size > SiteFilterRules.MAX_SITES) return invalid("domainLists")
                 }
             }
         }
-        val customSplitDomains = if (settings.hasNonNull("target_custom_domains") || root.hasNonNull("domainLists")) {
+        val customSplitDomains = if (hasCustomSites) {
             count++
-            VelaSettingsStore.sanitizeDomainsCsv(rawCustomDomains)
+            VelaSettingsStore.formatDomainList(domains.toList())
         } else null
 
         val epCustom = settings.optStr("warp_manual_endpoint_custom")
@@ -1033,10 +1075,12 @@ object VelaBackupManager {
             ?.also { count++ }
             ?.let { VelaSettingsStore.sanitizeIpv4OrDefault(it, "1.1.1.1") }
         val bypassRuApps = if (settings.hasNonNull("bypass_ru_apps")) { count++; settings.optBool("bypass_ru_apps", true) } else null
-        val appListType = settings.optStr("applist_type")
-            .takeIf { it.isNotBlank() }
-            ?.also { count++ }
-            ?.let { VelaSettingsStore.sanitizeEnumKey(it, VelaSettingsStore.APP_LIST_TYPE_KEYS, VelaSettingsStore.DEFAULT_APP_LIST_TYPE) }
+        val appListType = if (settings.hasNonNull("applist_type")) {
+            val mode = settings.optStr("applist_type").trim().lowercase(Locale.ROOT)
+            if (mode !in VelaSettingsStore.APP_LIST_TYPE_KEYS) return invalid("applist_type")
+            count++
+            mode
+        } else null
         val tvRemoteMode = if (settings.hasNonNull("tv_remote_mode")) { count++; settings.optBool("tv_remote_mode", false) } else null
         val appLanguage = settings.optStr("language")
             .takeIf { it.isNotBlank() }
@@ -1045,17 +1089,20 @@ object VelaBackupManager {
         val autoConnect = if (settings.hasNonNull("auto_connect")) { count++; settings.optBool("auto_connect", false) } else null
         val autostartOnBoot = if (settings.hasNonNull("autostart")) { count++; settings.optBool("autostart", false) } else null
 
-        val excludedPackages = root.optArr("apps")?.let { arr ->
+        val excludedPackages = if (root.hasNonNull("apps")) {
+            val arr = root.optArr("apps") ?: return invalid("apps")
             count++
-            val pkgs = ArrayList<String>(arr.size())
+            val pkgs = linkedSetOf<String>()
             for (el in arr) {
-                if (el.isJsonPrimitive) {
-                    val pkg = el.asString
-                    if (pkg.isNotBlank()) pkgs.add(pkg)
-                }
+                if (!el.isJsonPrimitive || !el.asJsonPrimitive.isString) return invalid("apps")
+                pkgs += el.asString.trim()
             }
-            VelaSettingsStore.sanitizePackageList(pkgs)
-        }
+            val clean = VelaSettingsStore.sanitizePackageList(pkgs)
+            // Legacy exports can include stray names alongside valid packages.
+            // Only an explicit empty array may clear the saved list.
+            if (pkgs.isNotEmpty() && clean.isEmpty()) return invalid("apps")
+            clean
+        } else null
 
         if (count == 0) {
             return ParsedBackupConfig(
@@ -1274,49 +1321,88 @@ object VelaBackupManager {
         vpnRunning: Boolean,
         vpnNetKey: String,
         isMobile: Boolean,
-    ): Boolean {
+    ): BackupApplyResult {
         check(plan.ready)
         val (tuning, targetMode) = plan
-        if ((parsed.appListType != null || parsed.excludedPackages != null) &&
-            tuning.appListType.trim().equals("whitelist", ignoreCase = true) &&
-            appCtx.countInstalledVpnApps(tuning.excludedPackages) == 0
-        ) {
-            VelaNative.appendHostLog(
-                "app_filter",
-                "whitelist rejected stage=backup requested=${tuning.excludedPackages.size} accepted=0",
-            )
-            return false
+        return runRestoreSteps(
+            saveTuning = { VelaSettingsStore.save(appCtx, tuning) },
+            savePreset = { parsed.dpiPreset?.let { VelaDpiProxyController.setPreset(appCtx, it) } },
+            saveMode = { if (targetMode != null) VelaWarpController.syncSavedModeOnly(appCtx, targetMode) },
+            saveAutopilot = {
+                parsed.autopilotEnabled?.let { apEnabled ->
+                    val standaloneRunning = VelaDpiProxyController.state.value.running
+                    val curMode = VelaWarpController.state.value.mode
+                    val effectiveVpnForAutopilot = vpnRunning &&
+                        curMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
+                        curMode != TunnelRoutingMode.FULL_WARP_AWG
+                    VelaAutopilotController.setEnabled(
+                        context = appCtx,
+                        enabled = apEnabled,
+                        vpnRunning = effectiveVpnForAutopilot,
+                        standaloneRunning = standaloneRunning,
+                        isMobile = isMobile,
+                        netKey = if (vpnRunning) vpnNetKey else if (isMobile) "standalone_cell" else "standalone_wifi",
+                        preferredPreset = VelaDpiProxyController.state.value.preset,
+                    )
+                }
+            },
+            refreshVpn = { saved, modeSaved ->
+                if (!modeSaved || targetMode == null || plan.resolveNetworkAtApply) {
+                    // Resolve the live mode under the service lock. Never force a mode whose save failed.
+                    VelaVpnService.onLiveTuningChanged(appCtx)
+                } else {
+                    // A same-mode import may still change app filters, site lists or DNS.
+                    VelaVpnService.onLiveRoutingModeChanged(appCtx, targetMode, forceRestart = saved != currentTuning)
+                }
+            },
+            refreshOthers = listOf(
+                { VelaDpiProxyController.onLiveTuningChanged(appCtx) },
+                { VelaTelegramProxyController.onLiveTuningChanged(appCtx) },
+                { VelaQuickTileService.requestSync(appCtx) },
+            ),
+            reload = { VelaSettingsStore.load(appCtx) },
+        )
+    }
+
+    // SharedPreferences.apply publishes in memory. A later exception cannot safely be
+    // undone by writing an old snapshot over intervening edits. Reconcile from the store
+    // and report only synchronous completion, never disk durability or service readiness.
+    internal fun runRestoreSteps(
+        saveTuning: () -> VelaTuningSettings,
+        savePreset: () -> Unit,
+        saveMode: () -> Unit,
+        saveAutopilot: () -> Unit,
+        refreshVpn: (VelaTuningSettings, Boolean) -> Unit,
+        refreshOthers: List<() -> Unit>,
+        reload: () -> Unit,
+    ): BackupApplyResult {
+        fun attempt(action: () -> Unit): Boolean = try {
+            action()
+            true
+        } catch (_: Exception) {
+            false
         }
-        val saved = VelaSettingsStore.save(appCtx, tuning)
-        parsed.dpiPreset?.let { VelaDpiProxyController.setPreset(appCtx, it) }
-        if (targetMode != null) VelaWarpController.syncSavedModeOnly(appCtx, targetMode)
-        parsed.autopilotEnabled?.let { apEnabled ->
-            val standaloneRunning = VelaDpiProxyController.state.value.running
-            val curMode = VelaWarpController.state.value.mode
-            val effectiveVpnForAutopilot = vpnRunning &&
-                curMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
-                curMode != TunnelRoutingMode.FULL_WARP_AWG
-            VelaAutopilotController.setEnabled(
-                context = appCtx,
-                enabled = apEnabled,
-                vpnRunning = effectiveVpnForAutopilot,
-                standaloneRunning = standaloneRunning,
-                isMobile = isMobile,
-                netKey = if (vpnRunning) vpnNetKey else if (isMobile) "standalone_cell" else "standalone_wifi",
-                preferredPreset = VelaDpiProxyController.state.value.preset,
-            )
+
+        val saved = try {
+            saveTuning()
+        } catch (_: Exception) {
+            attempt(reload)
+            return BackupApplyResult.UNVERIFIED
         }
-        if (targetMode == null || plan.resolveNetworkAtApply) {
-            // Re-evaluate the physical network under the service lock if it changed during import.
-            VelaVpnService.onLiveTuningChanged(appCtx)
-        } else {
-            // A same-mode import may still change app filters, site lists or DNS.
-            VelaVpnService.onLiveRoutingModeChanged(appCtx, targetMode, forceRestart = saved != currentTuning)
+        val presetSaved = attempt(savePreset)
+        val modeSaved = attempt(saveMode)
+        val autopilotSaved = attempt(saveAutopilot)
+        var liveUpdated = attempt { refreshVpn(saved, modeSaved) }
+        for (refresh in refreshOthers) {
+            if (!attempt(refresh)) liveUpdated = false
         }
-        VelaDpiProxyController.onLiveTuningChanged(appCtx)
-        VelaTelegramProxyController.onLiveTuningChanged(appCtx)
-        VelaQuickTileService.requestSync(appCtx)
-        return true
+        val reloaded = attempt(reload)
+        return when {
+            !presetSaved || !modeSaved || !autopilotSaved -> BackupApplyResult.PARTIAL
+            !liveUpdated -> BackupApplyResult.LIVE_FAILED
+            !reloaded -> BackupApplyResult.UNVERIFIED
+            else -> BackupApplyResult.APPLIED
+        }
     }
 
     private fun JsonObject.hasNonNull(key: String): Boolean {

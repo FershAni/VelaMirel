@@ -70,10 +70,138 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
+
+internal data class VpnRequest(val session: Long, val mode: Long)
+
+/** Admits requests synchronously. Slow native work stays under tunnelMutex, outside this monitor. */
+internal class VpnTransitions {
+    @Volatile var current = VpnRequest(0L, 0L)
+        private set
+    @Volatile var applied = 0L
+        private set
+
+    @Volatile var restartRequired = false
+        private set
+    private val settled = MutableStateFlow(current)
+    private data class PendingSelection(val request: VpnRequest, val undo: () -> Unit)
+    private val pendingSelections = ArrayDeque<PendingSelection>()
+
+    @Synchronized
+    fun newSession(): VpnRequest {
+        pendingSelections.clear()
+        restartRequired = false
+        current = current.copy(session = current.session + 1)
+        settled.value = current
+        return current
+    }
+
+    @Synchronized
+    fun newMode(): VpnRequest {
+        current = current.copy(mode = current.mode + 1)
+        return current
+    }
+
+    /** A manual selection owns its generation before publishing any preferences or UI state. */
+    @Synchronized
+    fun select(
+        running: () -> Boolean, undo: (() -> Unit)? = null, forceRestart: Boolean = false, save: () -> Unit,
+    ): VpnRequest? {
+        val request = if (running()) newMode() else null
+        if (request != null) {
+            if (forceRestart) restartRequired = true
+            if (undo == null) pendingSelections.clear() else pendingSelections.addLast(PendingSelection(request, undo))
+        }
+        save()
+        return request
+    }
+
+    // A newer selection cancels automatic mode changes, not delivery to the still-running engine.
+    fun currentHandover(
+        session: Long, snapshot: PhysicalNetworkSnapshot, latest: PhysicalNetworkSnapshot?,
+    ): Boolean = session == current.session && !VelaVpnService.hasPhysicalNetworkChanged(snapshot, latest)
+
+    @Synchronized
+    fun commit(request: VpnRequest, valid: () -> Boolean = { true }, action: () -> Unit): Boolean {
+        if (request != current || !valid()) return false
+        action()
+        return true
+    }
+
+    fun commitNetwork(
+        request: VpnRequest, snapshot: PhysicalNetworkSnapshot?, latest: () -> PhysicalNetworkSnapshot?, save: () -> Unit,
+    ): Boolean = commit(request, { !VelaVpnService.hasPhysicalNetworkChanged(snapshot, latest()) }, save)
+
+    @Synchronized
+    fun markApplied(request: VpnRequest, engineApplied: Boolean = true): Boolean {
+        if (request.session != current.session) return false
+        if (request != current) {
+            // A newer choice owns publication, but an installed engine becomes the rollback baseline.
+            if (engineApplied) {
+                while (pendingSelections.isNotEmpty() && pendingSelections.first().request.mode <= request.mode) {
+                    pendingSelections.removeFirst()
+                }
+            }
+            return false
+        }
+        if (engineApplied) restartRequired = false
+        pendingSelections.clear()
+        applied = request.mode
+        settled.value = request
+        return true
+    }
+
+    // Refresh belongs to the session, even when a later mode selection is a no-op.
+    // Wait outside tunnelMutex. A changed network or superseded request needs a fresh read.
+    suspend fun refresh(session: Long, apply: suspend (VpnRequest) -> Boolean) {
+        while (true) {
+            val request = settled.first { current.session != session || it == current }
+            if (request.session != session || current.session != session || apply(request)) return
+            yield()
+        }
+    }
+
+    // Rejecting a request must never mark its generation as installed.
+    @Synchronized
+    fun reject(request: VpnRequest, retained: Boolean, stop: () -> Unit, keep: () -> Unit) {
+        commit(request) {
+            // A -> B -> C may still have A installed when C is refused.
+            while (pendingSelections.isNotEmpty()) pendingSelections.removeLast().undo()
+            if (retained) {
+                markApplied(newMode(), engineApplied = false)
+                keep()
+            } else {
+                stop()
+            }
+        }
+    }
+}
+
+/** The pending worker belongs to the installed hybrid engine, not to the last UI request. */
+internal class HybridEnrollment {
+    @Volatile var worker: Job? = null
+
+    fun cancel() {
+        val old = worker
+        worker = null
+        old?.cancel()
+    }
+
+    fun owns(job: Job?, started: VpnRequest, current: VpnRequest): Boolean =
+        job != null && job === worker && job.isActive && started.session == current.session
+
+    fun runtime(mode: TunnelRoutingMode): TunnelRoutingMode =
+        if (mode == TunnelRoutingMode.HYBRID_WARP_SPLIT && worker != null) TunnelRoutingMode.DPI_ONLY else mode
+
+    fun reusable(mode: TunnelRoutingMode, runtime: TunnelRoutingMode?): Boolean =
+        runtime == mode || (mode == TunnelRoutingMode.HYBRID_WARP_SPLIT &&
+            runtime == TunnelRoutingMode.DPI_ONLY && worker?.isActive == true)
+}
 
 internal fun usesAwgProfileInMode(
     mode: TunnelRoutingMode, targetWarpSplitEnabled: Boolean, telegramWebViaAwg: Boolean = false,
@@ -216,8 +344,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
 
     private fun reconcileTvWake(pm: PowerManager, before: PhysicalNetworkSnapshot) {
         val tracker = networkTracker ?: return
-        val token = sessionToken.get()
-        fun current() = activeServiceRef === this && _isRunning.value && token == sessionToken.get() &&
+        val token = transitions.current.session
+        fun current() = activeServiceRef === this && _isRunning.value && token == transitions.current.session &&
             networkTracker === tracker && pm.isInteractive &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !pm.isDeviceIdleMode)
         tvWake.start(ioScope, ::current) { window ->
@@ -282,19 +410,26 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         super.onCreate()
         ownsVpnSlot = XrayEngine.claimPrimaryVpn()
         if (!ownsVpnSlot) return
-        activeServiceRef = this
+        synchronized(transitions) {
+            activeServiceRef = this
+            VelaNative.socketProtector = myProtector
+        }
         VelaNative.initLogFile(this)
         ioScope.launch { VelaLifecycleLog.recordPreviousExit(applicationContext) }
         VelaNative.ensureLoaded()
-        VelaNative.socketProtector = myProtector
         refreshStrictPrivateDns(this)
         networkTracker = PhysicalNetworkTracker(
             context = this,
             onHandover = { snap ->
+                val handoverSession = transitions.current.session
                 refreshPhysicalAvailability()
                 ioScope.launch {
                     tunnelMutex.withLock {
-                        if (!isPhysicalSnapshotCurrent(snap)) return@withLock
+                        val request = transitions.current
+                        fun fresh() = activeServiceRef === this@VelaVpnService &&
+                            transitions.currentHandover(handoverSession, snap, networkTracker?.currentSnapshot)
+                        fun canSwitch() = request == transitions.current && request.mode == transitions.applied && fresh()
+                        if (!fresh()) return@withLock
                         invalidateWarpStatusLocked()
                         VelaNative.appendHostLog("vpn", "physical handover")
                         refreshStrictPrivateDns(this@VelaVpnService)
@@ -314,14 +449,13 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                         )
                         if (_isRunning.value) {
                             val tuning = VelaSettingsStore.load(applicationContext)
-                            val resumeMasqueStart = deferredMasqueStart == (sessionToken.get() to modeSwitchGen.get())
-                            deferredMasqueStart = null
+                            val resumeMasqueStart = deferredMasqueStart == (request.session to request.mode)
                             val desiredMode = VelaWarpController.resolveModeForNetwork(
                                 tuning = tuning,
                                 isMobile = snap.isMobile,
                                 fallback = if (resumeMasqueStart) TunnelRoutingMode.FULL_WARP_MASQUE else activeRoutingMode,
                             )
-                            if ((tuning.modeSplitByNetwork || resumeMasqueStart) &&
+                            if (canSwitch() && (tuning.modeSplitByNetwork || resumeMasqueStart) &&
                                 (desiredMode != activeRoutingMode ||
                                     (resumeMasqueStart && desiredMode == TunnelRoutingMode.FULL_WARP_MASQUE && !masqueSessionActive))
                             ) {
@@ -329,8 +463,12 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                     "vpn",
                                     "auto-mode handover (${if (snap.isMobile) "mobile" else "wifi"}): ${activeRoutingMode.key} -> ${desiredMode.key}",
                                 )
-                                VelaWarpController.syncSavedModeOnly(applicationContext, desiredMode)
-                                applyRoutingModeLocked(
+                                val accepted = transitions.commitNetwork(request, snap, { networkTracker?.currentSnapshot }) {
+                                    deferredMasqueStart = null
+                                    VelaWarpController.syncSavedModeOnly(applicationContext, desiredMode)
+                                }
+                                val switched = accepted && canSwitch() && applyRoutingModeLocked(
+                                    request = request,
                                     appCtx = applicationContext,
                                     mode = desiredMode,
                                     isMobile = snap.isMobile,
@@ -341,9 +479,10 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                     powerSave = powerSave,
                                     forceH2Transport = false,
                                 )
-                                return@withLock
+                                if (switched) return@withLock
                             }
                         }
+                        if (!fresh()) return@withLock
                         if (_isRunning.value && activeTunEngineStarted) {
                             val savedPreset = VelaDpiProxyController.loadSavedPreset(applicationContext)
                             val tuning = VelaSettingsStore.load(applicationContext)
@@ -352,6 +491,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                 activeRoutingMode != TunnelRoutingMode.FULL_WARP_MASQUE &&
                                 activeRoutingMode != TunnelRoutingMode.FULL_WARP_AWG &&
                                 VelaAutopilotController.isEnabled(applicationContext)
+                            if (!fresh()) return@withLock
                             VelaDpiProxyController.syncDpiUserOverrides(tuning, autopilotEnabled = apActive, isMobile = snap.isMobile)
                             val preset = VelaDpiProxyController.resolveEffectivePreset(savedPreset, tuning, autopilotEnabled = apActive, isMobile = snap.isMobile)
                             lastPreset = preset
@@ -371,6 +511,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                             val personalHint = PersonalWarp.currentHint(
                                 applicationContext, tuning, activeRoutingMode, snap.networkKey, snap.ipv6Only,
                             )
+                            if (!fresh()) return@withLock
                             if (activeRoutingMode == TunnelRoutingMode.FULL_WARP_AWG) {
                                 previousAwgHandshakes = VelaNative.getTunTelemetry()?.awgHandshakes
                                 awgNetworkGeneration = snap.generation
@@ -415,13 +556,14 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                             val tuningNow = VelaSettingsStore.load(applicationContext)
                             val nextSni = selectedMasqueSni(tuningNow, snap)
                             val changeSni = nextSni != activeMasqueSni
-                            val switchH2 = tuningNow.masqueTransport == "auto" && masqueActiveTransport != "http2" &&
-                                isMasqueH3BlackholedForNetwork(snap.networkKey, sni = nextSni, endpoint = tuningNow.masqueEndpoint)
-                            if (_isRunning.value && activeRoutingMode == TunnelRoutingMode.FULL_WARP_MASQUE &&
-                                (changeSni || switchH2)
+                            val switchH2 = preferMasqueH2(tuningNow, snap, nextSni)
+                            if (!fresh()) return@withLock
+                            val restarted = if (_isRunning.value && activeRoutingMode == TunnelRoutingMode.FULL_WARP_MASQUE &&
+                                canSwitch() && (changeSni || switchH2)
                             ) {
                                 VelaNative.appendHostLog("masque", "handover sni_changed=$changeSni prefer_h2=$switchH2")
                                 applyRoutingModeLocked(
+                                    request = request,
                                     appCtx = applicationContext,
                                     mode = TunnelRoutingMode.FULL_WARP_MASQUE,
                                     isMobile = snap.isMobile,
@@ -433,7 +575,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                     forceH2Transport = switchH2 && !changeSni,
                                     allowAwgFallback = true,
                                 )
-                            } else {
+                            } else false
+                            if (!restarted && fresh() && masqueSessionActive) {
                                 if (masqueActiveTransport == "http3") {
                                     masqueForcedH2WatchdogTriggered = false
                                 }
@@ -587,20 +730,21 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             VelaLifecycleLog.recovery("vpn", source, "already_running_or_starting")
             return
         }
-        VelaNative.socketProtector = myProtector
         refreshStrictPrivateDns(applicationContext)
-        val startToken = sessionToken.incrementAndGet()
-        VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
-        _physicalAvailable.value = networkTracker?.currentSnapshot?.let { it.network != null }
-        _isRunning.value = true
+        val start = synchronized(transitions) {
+            VelaNative.socketProtector = myProtector
+            val request = transitions.newSession()
+            VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
+            _physicalAvailable.value = networkTracker?.currentSnapshot?.let { it.network != null }
+            _isRunning.value = true
+            request
+        }
         VelaProxyForegroundService.sync(applicationContext)
 
         val appCtx = applicationContext
         ioScope.launch {
             val startedOk = tunnelMutex.withLock {
-                if (!_isRunning.value || sessionToken.get() != startToken) {
-                    return@withLock false
-                }
+                if (!_isRunning.value || transitions.current != start) return@withLock false
                 VelaAutopilotController.cancelIfOwned(vpn = false)
                 if (!VelaNative.checkDynamicBindings()) {
                     VelaNative.appendHostLog("vpn", "optional MASQUE bindings incomplete")
@@ -614,9 +758,11 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                 val savedMode = VelaWarpController.loadSavedState(appCtx)
                 val mode = VelaWarpController.resolveModeForNetwork(tuning, isMobile, savedMode)
                 if (mode != savedMode) {
-                    VelaWarpController.syncSavedModeOnly(appCtx, mode)
+                    transitions.commitNetwork(start, snap, { networkTracker?.currentSnapshot }) {
+                        VelaWarpController.syncSavedModeOnly(appCtx, mode)
+                    }
                 }
-                val startedOk = applyRoutingModeLocked(
+                applyRoutingModeLocked(
                     appCtx = appCtx,
                     mode = mode,
                     isMobile = isMobile,
@@ -627,29 +773,20 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     powerSave = powerSave,
                     forceH2Transport = false,
                     notifyMtprotoRouteTransition = true,
-                    expectedSessionToken = startToken,
+                    request = start,
                 )
-                if (sessionToken.get() == startToken) appliedModeGen.set(modeSwitchGen.get())
-                startedOk
             }
 
-            if (sessionToken.get() != startToken) {
-                VelaLifecycleLog.recovery("vpn", source, "superseded")
-                return@launch
+            synchronized(transitions) {
+                if (!_isRunning.value || transitions.current.session != start.session) return@launch
+                // A manual switch can supersede startup while native work is still in progress.
+                // Its successful replacement still needs a monitor.
+                startMonitorLoop(appCtx)
             }
             if (startedOk) {
                 VelaLifecycleLog.recovery("vpn", source, "tunnel_started")
                 VelaQuickTileService.requestSync(appCtx)
-                startMonitorLoop(appCtx)
                 networkTracker?.currentSnapshot?.let { logProtocolHistory(it, "start") }
-            } else {
-                VelaLifecycleLog.recovery("vpn", source, "tunnel_start_failed")
-                if (sessionToken.get() == startToken && _isRunning.value) {
-                    setDesiredRunning(appCtx, false)
-                    VelaKeepAliveReceiver.cancelVpnRevive(appCtx)
-                    VelaNative.appendHostLog("vpn", "VPN startup failed; clearing desired flag to avoid restart loop")
-                }
-                requestAsyncTeardown(stopServiceAfter = true)
             }
         }
     }
@@ -875,6 +1012,19 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         return NetworkModeProbe.effectiveSni(applicationContext, tuning, transport)
     }
 
+    private fun preferMasqueH2(tuning: VelaTuningSettings, snapshot: PhysicalNetworkSnapshot, sni: String) =
+        tuning.masqueTransport == "auto" && masqueActiveTransport != "http2" &&
+            isMasqueH3BlackholedForNetwork(snapshot.networkKey, sni = sni, endpoint = tuning.masqueEndpoint)
+
+    private fun canReuseMasqueLocked(snapshot: PhysicalNetworkSnapshot?): Boolean {
+        if (!masqueSessionActive) return false
+        if (snapshot?.network == null) return true
+        // A pending manual selection can supersede the restart requested by a handover.
+        val tuning = VelaSettingsStore.load(applicationContext)
+        val sni = selectedMasqueSni(tuning, snapshot)
+        return sni == activeMasqueSni && !preferMasqueH2(tuning, snapshot, sni)
+    }
+
     private fun stopMasqueLocked() {
         masqueSessionActive = false
         masqueHandoverStatus.clear()
@@ -955,18 +1105,34 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         return null
     }
 
-    private fun rejectAwgStart(reason: String, token: Long): Boolean {
-        if (!_isRunning.value || token != sessionToken.get()) return false
+    /** Under tunnelMutex, before releasing the request to another engine. */
+    private fun rejectModeStart(request: VpnRequest, awgReason: String? = null, beforeReplacement: Boolean = false): Boolean {
+        val retained = beforeReplacement && VelaWarpController.state.value.runtimeMode == hybridEnrollment.runtime(activeRoutingMode) &&
+            if (activeRoutingMode == TunnelRoutingMode.FULL_WARP_MASQUE) masqueSessionActive else activeTunEngineStarted
         val context = applicationContext
-        VelaNative.appendHostLog("awg", "start rejected reason=$reason fallback=none")
-        VelaLifecycleLog.recovery("vpn", "awg", reason)
-        val message = warpStartFailureLabel(reason, VelaWarpController.state.value.lastError)
-        VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
-        setDesiredRunning(context, false)
-        VelaKeepAliveReceiver.cancelVpnRevive(context)
-        requestAsyncTeardown(stopServiceAfter = true)
-        ioScope.launch(Dispatchers.Main) {
-            if (!_isRunning.value) android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+        var message = 0
+        var owner = request
+        transitions.reject(request, retained, stop = {
+            message = if (awgReason != null) {
+                warpStartFailureLabel(awgReason, VelaWarpController.state.value.lastError)
+            } else R.string.vpn_mode_failed_stopped
+            VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
+            setDesiredRunning(context, false)
+            VelaKeepAliveReceiver.cancelVpnRevive(context)
+            requestAsyncTeardown(stopServiceAfter = true)
+            owner = transitions.current
+        }, keep = {
+            owner = transitions.current
+            VelaWarpController.syncSavedModeOnly(context, activeRoutingMode)
+            message = R.string.vpn_mode_failed_kept
+        })
+        if (message != 0) {
+            VelaLifecycleLog.recovery("vpn", if (awgReason != null) "awg" else "mode", awgReason ?: "mode_start_failed")
+            ioScope.launch(Dispatchers.Main) {
+                if (transitions.current == owner) {
+                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
         }
         return false
     }
@@ -982,13 +1148,14 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         powerSave: Boolean,
         forceH2Transport: Boolean,
         allowAwgFallback: Boolean = !forceH2Transport,
-        expectedModeGen: Long? = null,
+        request: VpnRequest,
         notifyMtprotoRouteTransition: Boolean = false,
         retryMasqueOnNetworkChange: Boolean = true,
-        expectedSessionToken: Long = sessionToken.get(),
         bypassMasqueBridge: Boolean = false,
         automaticMasqueRestart: Boolean = false,
     ): Boolean {
+        fun canceled() = !_isRunning.value || transitions.current != request || activeServiceRef !== this
+        if (canceled()) return false
         val savedPreset = VelaDpiProxyController.loadSavedPreset(appCtx)
         val tuning = VelaSettingsStore.load(appCtx)
         if (tuning.appListType == "whitelist") {
@@ -998,7 +1165,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     "app_filter",
                     "whitelist rejected stage=preflight requested=${tuning.excludedPackages.size} accepted=0",
                 )
-                return false
+                return rejectModeStart(request, beforeReplacement = true)
             }
         }
         val manualCustomPre = VelaDpiProxyController.isManualCustomStrategyActive(tuning, isMobile)
@@ -1019,16 +1186,9 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         var requestedMode = mode
         if (requestedMode == TunnelRoutingMode.FULL_WARP_MASQUE) {
             val startupSnapshot = networkTracker?.currentSnapshot
-            val startupModeGeneration = expectedModeGen ?: modeSwitchGen.get()
             fun startupNetworkInvalid(): Boolean =
                 startupSnapshot?.network == null || startupSnapshot.generation != netGen ||
                     hasPhysicalNetworkChanged(startupSnapshot, networkTracker?.currentSnapshot)
-            fun startupCanceled(): Boolean =
-                !_isRunning.value || expectedSessionToken != sessionToken.get() ||
-                    (expectedModeGen != null && expectedModeGen != modeSwitchGen.get())
-
-            hybridEnrollJob?.cancel()
-            hybridEnrollJob = null
             val masqueIdentity = if (startupNetworkInvalid()) null else VelaWarpController.ensureMasqueIdentityJson(appCtx)
             val masqueLibOk = masqueIdentity != null && MasqueNativeEngine.ensureLoaded()
             if (masqueIdentity != null && masqueLibOk) {
@@ -1087,8 +1247,9 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     appListType = tuning.appListType,
                     bypassRuApps = tuning.bypassRuApps,
                     excluded = tuning.excludedPackages,
-                ) ?: return false
+                ) ?: return rejectModeStart(request, beforeReplacement = true)
 
+                hybridEnrollment.cancel()
                 vpnSocks.stop()
                 if (masqueSessionActive && MasqueNativeEngine.isLoaded) {
                     stopMasqueLocked()
@@ -1101,19 +1262,19 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     (startupSnapshot.familyMask and MasqueServiceCallback.FAMILY_MASK_IPV4) != 0
                 val selector = MasqueEndpointSelector.forSni(selectedSni)
                 transportLoop@ for (attemptTx in transportsToTry) {
-                    if (startupCanceled()) return false
+                    if (canceled()) return false
                     if (startupNetworkInvalid()) break
                     val attempts = masqueEndpointPlan(
                         netKey, attemptTx, automatic, hasV4, selector = selector,
                         allowColdProbe = screenOn && !powerSave && !forceForName,
                     ) { host ->
                         val network = startupSnapshot?.network
-                        network != null && !startupCanceled() && !startupNetworkInvalid() &&
+                        network != null && !canceled() && !startupNetworkInvalid() &&
                             NetworkModeProbe.reachableMasqueHost(host, attemptTx, network)
                     }
                     var mSnap: MasqueStatusSnapshot? = null
                     for (attempt in attempts) {
-                        if (startupCanceled()) return false
+                        if (canceled()) return false
                         if (startupNetworkInvalid()) break@transportLoop
                         val host = attempt.host
                         if (host != null && selector.epoch != attempt.epoch) continue
@@ -1134,11 +1295,11 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                             masqueIdentity, cfgJson, attemptTx, currentPfd.fd, bypassMasqueBridge,
                             preferred = host != null,
                             onTransportFailure = { transportFailed = true },
-                        ) { startupCanceled() || startupNetworkInvalid() }
+                        ) { canceled() || startupNetworkInvalid() }
                         mSnap = started
-                        if (startupCanceled() || startupNetworkInvalid()) {
+                        if (canceled() || startupNetworkInvalid()) {
                             if (mSnap?.phase == "connected") stopMasqueLocked()
-                            if (startupCanceled()) return false
+                            if (canceled()) return false
                             break@transportLoop
                         }
                         if (started?.phase == "connected") {
@@ -1160,7 +1321,6 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     if (mSnap?.phase == "connected") {
                         deferredMasqueStart = null
                         val isH2 = attemptTx == "http2" || mSnap.transport == "http2"
-                        val isLatest = expectedModeGen == null || expectedModeGen == modeSwitchGen.get()
                         masqueConnectedAtElapsedMs = SystemClock.elapsedRealtime()
                         masqueHandoverStatus.clear()
                         masqueNetworkGeneration = netGen
@@ -1175,9 +1335,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                         activeMasqueTransportAuto = tuning.masqueTransport == "auto"
                         masqueSessionActive = true
                         activeRoutingMode = TunnelRoutingMode.FULL_WARP_MASQUE
-                        if (expectedModeGen != null && isLatest) {
-                            appliedModeGen.set(expectedModeGen)
-                        }
+                        val isLatest = transitions.markApplied(request)
                         publishMasqueStatusLocked(mSnap, preset, isLatest, isH2)
                         VelaQuickTileService.requestSync(appCtx)
                         updateForegroundNotification()
@@ -1188,12 +1346,16 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     }
                 }
             }
-            if (startupCanceled()) return false
+            if (canceled()) return false
             if (startupNetworkInvalid()) {
                 val latest = networkTracker?.currentSnapshot
                 if (retryMasqueOnNetworkChange && latest?.network != null) {
                     val retryMode = VelaWarpController.resolveModeForNetwork(tuning, latest.isMobile, mode)
-                    if (retryMode != mode) VelaWarpController.syncSavedModeOnly(appCtx, retryMode)
+                    if (retryMode != mode) {
+                        transitions.commitNetwork(request, latest, { networkTracker?.currentSnapshot }) {
+                            VelaWarpController.syncSavedModeOnly(appCtx, retryMode)
+                        }
+                    }
                     VelaNative.appendHostLog("masque", "startup network changed; retry mode=${retryMode.key}")
                     return applyRoutingModeLocked(
                         appCtx = appCtx,
@@ -1206,14 +1368,13 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                         powerSave = powerSave,
                         forceH2Transport = false,
                         allowAwgFallback = allowAwgFallback,
-                        expectedModeGen = expectedModeGen,
+                        request = request,
                         notifyMtprotoRouteTransition = notifyMtprotoRouteTransition,
                         retryMasqueOnNetworkChange = false,
-                        expectedSessionToken = expectedSessionToken,
                         bypassMasqueBridge = bypassMasqueBridge,
                     )
                 }
-                deferredMasqueStart = expectedSessionToken to startupModeGeneration
+                deferredMasqueStart = request.session to request.mode
                 VelaNative.appendHostLog("masque", "startup network unavailable or changed again; deferring retry until handover")
             } else {
                 deferredMasqueStart = null
@@ -1246,21 +1407,17 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             requestedMode, tuning.targetWarpSplitEnabled, tuning.customAwgConfigEnabled,
             activeCustomAwg != null, cachedAwg != null, telegramWebViaAwg = tuning.telegramWebViaAwg,
         )
-        if (plan == AwgStartup.MISSING_PROFILE) return rejectAwgStart("missing_profile", expectedSessionToken)
+        if (plan == AwgStartup.MISSING_PROFILE) return rejectModeStart(request, "missing_profile")
         val awgIdentity = if (plan == AwgStartup.ENROLL_FULL) {
             VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
             VelaNative.appendHostLog("awg", "full tunnel awaiting registration")
             val enrolled = VelaWarpController.ensureAwgIdentity(appCtx)
-            if (!_isRunning.value || expectedSessionToken != sessionToken.get() ||
-                (expectedModeGen != null && expectedModeGen != modeSwitchGen.get())
-            ) return false
-            enrolled ?: return rejectAwgStart("registration_failed", expectedSessionToken)
+            if (canceled()) return false
+            enrolled ?: return rejectModeStart(request, "registration_failed")
         } else cachedAwg
 
         // The Telegram web exception stays in DPI and shares the same TUN and AWG lifecycle.
-        if (tuning.appListType != "whitelist") activeRoutingMode = requestedMode
-        hybridEnrollJob?.cancel()
-        hybridEnrollJob = null
+        if (canceled()) return false
         if (tuning.appListType != "whitelist" && masqueSessionActive && MasqueNativeEngine.isLoaded) {
             stopMasqueLocked()
         }
@@ -1282,7 +1439,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             appListType = tuning.appListType,
             bypassRuApps = tuning.bypassRuApps,
             excluded = tuning.excludedPackages,
-        ) ?: return false
+        ) ?: return rejectModeStart(request, beforeReplacement = true)
+        hybridEnrollment.cancel()
         activeRoutingMode = requestedMode
 
         // Never carry an automatic dual-stack decision into another mode or a pending enrolment.
@@ -1324,13 +1482,14 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             AwgStartup.DIRECT, AwgStartup.TELEGRAM_WEB -> TunnelRoutingMode.DPI_ONLY
             AwgStartup.WAIT_FOR_SPLIT -> {
                 // Only a hybrid route may use direct DPI while the built-in profile is being registered.
-                hybridEnrollJob = ioScope.launch {
+                hybridEnrollment.worker = ioScope.launch {
                     val enrolled = VelaWarpController.ensureAwgIdentity(appCtx) ?: return@launch
                     if (_isRunning.value && activeRoutingMode == requestedMode) {
                         tunnelMutex.withLock {
                             if (_isRunning.value && activeTunEngineStarted && activeRoutingMode == requestedMode) {
                                 val tNow = VelaSettingsStore.load(appCtx)
-                                if (expectedSessionToken != sessionToken.get() ||
+                                val owner = transitions.current
+                                if (!hybridEnrollment.owns(currentCoroutineContext()[Job], request, owner) ||
                                     tNow.customAwgConfigEnabled || !tNow.targetWarpSplitEnabled
                                 ) return@withLock
                                 val currentScope = ProtocolHistory.awgScope(tNow)
@@ -1361,7 +1520,15 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                     currentScope,
                                     AwgStartup.SPLIT,
                                 )
-                                if (!applied) rejectAwgStart("split_config_failed", expectedSessionToken)
+                                if (applied) {
+                                    hybridEnrollment.worker = null
+                                    publishTunStatusLocked(
+                                        requestedMode, VelaNative.getTunTelemetry(),
+                                        owner == transitions.current && owner.mode == transitions.applied,
+                                    )
+                                } else if (owner.mode == transitions.applied) {
+                                    rejectModeStart(owner, "split_config_failed")
+                                }
                             }
                         }
                     }
@@ -1369,7 +1536,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                 TunnelRoutingMode.DPI_ONLY
             }
             AwgStartup.FULL, AwgStartup.ENROLL_FULL, AwgStartup.SPLIT -> requestedMode
-            AwgStartup.MISSING_PROFILE -> return rejectAwgStart("missing_profile", expectedSessionToken)
+            AwgStartup.MISSING_PROFILE -> return rejectModeStart(request, "missing_profile")
         }
         val warpPayload = VelaWarpController.buildTunWarpPayload(
             mode = effectiveMode,
@@ -1390,7 +1557,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         // The native controller keeps its selected mode across stop/start. Set the route
         // before its reader consumes the first packet, including on a reused TUN.
         if (!configureAwgStackLocked(tuning, warpPayload, diagnosticScope, plan)) {
-            return rejectAwgStart("config_failed", expectedSessionToken)
+            return rejectModeStart(request, "config_failed")
         }
         val (effectiveDohProvider, effectiveCustomDoh) = resolveTunDohPair(tuning, autoAwgV6Active)
         if (!activeTunEngineStarted || startedTunFd != currentPfd.fd) {
@@ -1409,7 +1576,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             )
             if (tunRc != 0) {
                 VelaNative.appendHostLog("tun", "startTunEngine failed rc=$tunRc")
-                return false
+                return rejectModeStart(request)
             }
             activeTunEngineStarted = true
             startedTunFd = currentPfd.fd
@@ -1440,10 +1607,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             )
         }
         val snap = VelaNative.getTunTelemetry()
-        val isLatest = expectedModeGen == null || expectedModeGen == modeSwitchGen.get()
-        if (expectedModeGen != null && isLatest) {
-            appliedModeGen.set(expectedModeGen)
-        }
+        val isLatest = transitions.markApplied(request)
         awgNetworkGeneration = netGen
         previousAwgHandshakes = null
         publishTunStatusLocked(activeRoutingMode, snap, isLatest)
@@ -1558,22 +1722,26 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         VelaWarpController.updateRuntimeTelemetry(runtimeMode = mode, warpPhase = 0, awgConnected = false)
     }
 
+    private fun readAwgStatusLocked(session: DiagnosticSession, snap: TunTelemetrySnapshot?): AwgStatus {
+        val physical = networkTracker?.currentSnapshot
+        val link = physical?.network?.let {
+            // The tracker deliberately uses the Wi-Fi key for Ethernet as well.
+            val type = if (physical.isMobile) ProbeTransport.MOBILE else ProbeTransport.WIFI
+            ProbeLink(it.networkHandle, physical.generation, type)
+        }
+        return awgStatus(link, awgNetworkGeneration, session, snap, previousAwgHandshakes)
+    }
+
     private fun publishTunStatusLocked(mode: TunnelRoutingMode, snap: TunTelemetrySnapshot?, latest: Boolean) {
         val status = if (mode == TunnelRoutingMode.FULL_WARP_AWG) {
-            val physical = networkTracker?.currentSnapshot
-            val link = physical?.network?.let {
-                // The tracker deliberately uses the Wi-Fi key for Ethernet as well.
-                val type = if (physical.isMobile) ProbeTransport.MOBILE else ProbeTransport.WIFI
-                ProbeLink(it.networkHandle, physical.generation, type)
-            }
-            awgStatus(link, awgNetworkGeneration, diagnosticSession().copy(mode = mode), snap, previousAwgHandshakes)
+            readAwgStatusLocked(diagnosticSession().copy(mode = mode), snap)
                 .also { previousAwgHandshakes = it.pendingHandshakes }
         } else AwgStatus(snap?.awgConnected == true)
         _tunTelemetry.value = if (snap?.awgConnected == true && !status.connected) {
             snap.copy(awgConnected = false, awgSampleNetwork = "")
         } else snap
         VelaWarpController.updateRuntimeTelemetry(
-            runtimeMode = mode,
+            runtimeMode = hybridEnrollment.runtime(mode),
             warpPhase = snap?.warpPhase ?: 0,
             awgConnected = status.connected,
             awgTraffic = status.traffic,
@@ -1597,8 +1765,9 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
     }
 
     private fun pollTelemetryLocked() {
-        val modeGeneration = modeSwitchGen.get()
-        val switchInFlight = shouldSuppressModeOverride(modeGeneration, appliedModeGen.get())
+        val request = transitions.current
+        val modeGeneration = request.mode
+        val switchInFlight = shouldSuppressModeOverride(modeGeneration, transitions.applied)
         if (masqueSessionActive && MasqueNativeEngine.isLoaded) {
             val netSnap = networkTracker?.currentSnapshot
             val connectedAt = masqueConnectedAtElapsedMs
@@ -1675,6 +1844,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                         "H3 QUIC $reason detected (rx=${mSnap.rxBytes}B tx=${mSnap.txBytes}B dns=${mSnap.dnsLatencyMs}ms net=$blackholeKey) -> switching to HTTP/2 (cached 30m)",
                                     )
                                     applyRoutingModeLocked(
+                                        request = request,
                                         appCtx = applicationContext,
                                         mode = TunnelRoutingMode.FULL_WARP_MASQUE,
                                         isMobile = netSnap.isMobile,
@@ -1737,6 +1907,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                         "H3 QUIC fatal error (${MasqueSni.safeErrorCode(mSnap?.errorCode).ifEmpty { "error" }}) (rx=${mSnap?.rxBytes ?: 0L}B tx=${mSnap?.txBytes ?: 0L}B net=$blackholeKey) -> switching to HTTP/2 (cached 30m)",
                                     )
                                     applyRoutingModeLocked(
+                                        request = request,
                                         appCtx = applicationContext,
                                         mode = TunnelRoutingMode.FULL_WARP_MASQUE,
                                         isMobile = netSnap.isMobile,
@@ -1784,6 +1955,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                         else "MASQUE ${mSnap?.transport ?: masqueActiveTransport} stuck in error (${MasqueSni.safeErrorCode(mSnap?.errorCode).ifEmpty { "error" }}) -> restarting session (forceH2=$effectiveForceH2)",
                                     )
                                     applyRoutingModeLocked(
+                                        request = request,
                                         appCtx = applicationContext,
                                         mode = TunnelRoutingMode.FULL_WARP_MASQUE,
                                         isMobile = netSnap.isMobile,
@@ -1817,7 +1989,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         val runtimeMode = VelaWarpController.state.value.runtimeMode
             ?.takeUnless { it == TunnelRoutingMode.FULL_WARP_MASQUE } ?: return
         val snap = VelaNative.getTunTelemetry() ?: return
-        publishTunStatusLocked(runtimeMode, snap, !switchInFlight)
+        val selected = if (hybridEnrollment.worker != null) activeRoutingMode else runtimeMode
+        publishTunStatusLocked(selected, snap, !switchInFlight)
         if (activeRoutingMode != TunnelRoutingMode.FULL_WARP_AWG) {
             VelaAutopilotController.tickFromMonitor(useTunCounters = true)
         }
@@ -1826,20 +1999,20 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
     private fun canRecoverMasqueOn(snapshot: PhysicalNetworkSnapshot, modeGeneration: Long, connectedAt: Long): Boolean =
         _isRunning.value && masqueSessionActive &&
             activeRoutingMode == TunnelRoutingMode.FULL_WARP_MASQUE &&
-            modeGeneration == modeSwitchGen.get() &&
+            modeGeneration == transitions.current.mode &&
             connectedAt == masqueConnectedAtElapsedMs &&
             snapshot.generation == masqueNetworkGeneration &&
             isPhysicalSnapshotCurrent(snapshot)
 
     private fun requestAsyncTeardown(stopServiceAfter: Boolean) {
-        val stopToken = sessionToken.incrementAndGet()
+        val stop = synchronized(transitions) {
+            _isRunning.value = false
+            transitions.newSession()
+        }
         tvWake.cancel()
-        appliedModeGen.set(modeSwitchGen.get())
-        _isRunning.value = false
         _physicalAvailable.value = null
         VelaQuickTileService.requestSync(applicationContext)
-        hybridEnrollJob?.cancel()
-        hybridEnrollJob = null
+        hybridEnrollment.cancel()
         monitorJob?.cancel()
         monitorJob = null
         masqueConnectedAtElapsedMs = 0L
@@ -1853,7 +2026,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             var shouldStopSelf = false
             tunnelMutex.withLock {
                 // Only tear down shared native engine/TUN descriptors if no newer start superseded this stop.
-                if (!_isRunning.value && sessionToken.get() == stopToken) {
+                if (!_isRunning.value && transitions.current == stop) {
                     awgNetworkGeneration = 0L
                     previousAwgHandshakes = null
                     masqueTrafficWindow = MasqueTrafficWindow()
@@ -1883,11 +2056,12 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     }
                     _tunTelemetry.value = null
                     VelaWarpController.updateRuntimeTelemetry(runtimeMode = null, warpPhase = 0, awgConnected = false)
-                    if (VelaNative.socketProtector === myProtector) {
+                    transitions.commit(stop, { !_isRunning.value && VelaNative.socketProtector === myProtector }) {
                         VelaNative.socketProtector = null
                     }
                     runCatching { capturedPrev?.close() }
                     runCatching { capturedTun?.close() }
+                    if (_isRunning.value || transitions.current != stop) return@withLock
                     val (isMobileNow, ipv6OnlyNow) = PhysicalNetworkTracker.detectActivePhysicalLinkFlags(applicationContext)
                     val pmNow = getSystemService(Context.POWER_SERVICE) as? PowerManager
                     notifyStandaloneMtprotoHandover(
@@ -1900,10 +2074,14 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                     shouldStopSelf = stopServiceAfter
                 }
             }
-            if (shouldStopSelf && !_isRunning.value && sessionToken.get() == stopToken) {
-                stopSelf()
-                VelaProxyForegroundService.sync(applicationContext)
-                VelaQuickTileService.requestSync(applicationContext)
+            if (shouldStopSelf) {
+                ioScope.launch(Dispatchers.Main) {
+                    if (!_isRunning.value && transitions.current == stop) {
+                        stopSelf()
+                        VelaProxyForegroundService.sync(applicationContext)
+                        VelaQuickTileService.requestSync(applicationContext)
+                    }
+                }
             }
         }
     }
@@ -2265,8 +2443,7 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         @Volatile
         private var activeExcludedPackages: Set<String> = emptySet()
 
-        @Volatile
-        private var hybridEnrollJob: Job? = null
+        private val hybridEnrollment = HybridEnrollment()
 
         private val vpnSocks = VpnSocksListener()
 
@@ -2282,16 +2459,33 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
         @Volatile
         private var activeRoutingMode: TunnelRoutingMode = TunnelRoutingMode.HYBRID_WARP_SPLIT
 
-        private val sessionToken = AtomicLong(0L)
-        private val modeSwitchGen = AtomicLong(0L)
-        private val appliedModeGen = AtomicLong(0L)
+        private val transitions = VpnTransitions()
 
         @Volatile private var appliedAwgDiagnostic: AppliedAwgDiagnostic? = null
 
-        internal fun diagnosticSession() = DiagnosticSession(
-            _isRunning.value, sessionToken.get(), modeSwitchGen.get(), appliedModeGen.get(),
-            VelaWarpController.state.value.runtimeMode, appliedAwgDiagnostic,
-        )
+        internal fun diagnosticSession(): DiagnosticSession {
+            val request = transitions.current
+            return DiagnosticSession(
+                _isRunning.value, request.session, request.mode, transitions.applied,
+                VelaWarpController.state.value.runtimeMode, appliedAwgDiagnostic,
+            )
+        }
+
+        internal fun telegramAwgSnapshot(session: DiagnosticSession): TunTelemetrySnapshot? {
+            if (!session.usesAwg || session.mode != TunnelRoutingMode.FULL_WARP_AWG || !tunnelMutex.tryLock()) return null
+            try {
+                val svc = activeServiceRef ?: return null
+                if (!activeTunEngineStarted || session != diagnosticSession()) return null
+                val network = svc.networkTracker?.currentSnapshot ?: return null
+                val snap = runCatching { VelaNative.getTunTelemetry() }.getOrNull() ?: return null
+                return snap.takeIf {
+                    svc.readAwgStatusLocked(session, snap).connected &&
+                        session == diagnosticSession() && svc.isPhysicalSnapshotCurrent(network)
+                }
+            } finally {
+                tunnelMutex.unlock()
+            }
+        }
 
         internal fun shouldSuppressModeOverride(requestedGen: Long, appliedGen: Long): Boolean =
             requestedGen != appliedGen
@@ -2616,25 +2810,28 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             masqueProfileOnly: Boolean = false,
         ) {
             val appCtx = context.applicationContext
+            val session = transitions.current.session
             ioScope.launch {
-                tunnelMutex.withLock {
-                    val svc = activeServiceRef ?: return@withLock
-                    if (_isRunning.value) {
+                transitions.refresh(session) { request ->
+                    tunnelMutex.withLock {
+                        val svc = activeServiceRef ?: return@withLock true
+                        if (!_isRunning.value) return@withLock true
+                        if (request != transitions.current) return@withLock false
                         val snap = svc.networkTracker?.currentSnapshot
                         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
                         val liveTuning = VelaSettingsStore.load(appCtx)
                         val isMobileNow = snap?.isMobile ?: lastMobileFlag
                         val targetMode = if (masqueProfileOnly) {
-                            if (activeRoutingMode != TunnelRoutingMode.FULL_WARP_MASQUE) return@withLock
+                            if (activeRoutingMode != TunnelRoutingMode.FULL_WARP_MASQUE) return@withLock true
                             activeRoutingMode
                         } else if (masqueSniOnly) {
                             if (activeRoutingMode != TunnelRoutingMode.FULL_WARP_MASQUE ||
                                 (svc.masqueSessionActive && svc.activeMasqueSni == svc.selectedMasqueSni(liveTuning, snap))
-                            ) return@withLock
+                            ) return@withLock true
                             activeRoutingMode
                         } else if (awgProfileOnly) {
                             if (!usesAwgProfileInMode(activeRoutingMode, liveTuning.targetWarpSplitEnabled, liveTuning.telegramWebViaAwg)) {
-                                return@withLock
+                                return@withLock true
                             }
                             // Keep the actual tunnel when this network's saved mode has fallen back to AWG.
                             VelaNative.appendHostLog("awg_profile", "live update mode=${activeRoutingMode.key}")
@@ -2646,9 +2843,12 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                 fallback = activeRoutingMode,
                             )
                         }
-                        if (!awgProfileOnly && liveTuning.modeSplitByNetwork && targetMode != activeRoutingMode) {
-                            VelaWarpController.syncSavedModeOnly(appCtx, targetMode)
+                        val accepted = transitions.commitNetwork(request, snap, { svc.networkTracker?.currentSnapshot }) {
+                            if (!awgProfileOnly && liveTuning.modeSplitByNetwork && targetMode != activeRoutingMode) {
+                                VelaWarpController.syncSavedModeOnly(appCtx, targetMode)
+                            }
                         }
+                        if (!accepted) return@withLock false
                         if (activeTunEngineStarted) {
                             VelaNative.configureTunWarp(
                                 TunWarpConfigPayload(
@@ -2657,7 +2857,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                                 )
                             )
                         }
-                        svc.applyRoutingModeLocked(
+                        val applied = svc.applyRoutingModeLocked(
+                            request = request,
                             appCtx = appCtx,
                             mode = targetMode,
                             isMobile = isMobileNow,
@@ -2668,6 +2869,8 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
                             powerSave = pm?.isPowerSaveMode ?: false,
                             forceH2Transport = false,
                         )
+                        // A retained-engine refusal is final. A newer pending selection still needs this refresh.
+                        applied || transitions.current.mode == transitions.applied
                     }
                 }
             }
@@ -2678,47 +2881,43 @@ class VelaVpnService : VpnService(), MasqueServiceCallback {
             context: Context,
             nextMode: TunnelRoutingMode,
             forceRestart: Boolean = false,
+            undoSelection: (() -> Unit)? = null,
+            saveSelection: () -> Unit = {},
         ) {
             val appCtx = context.applicationContext
-            val reqGen = modeSwitchGen.incrementAndGet()
+            val request = transitions.select({ _isRunning.value }, undoSelection, forceRestart, saveSelection) ?: return
             ioScope.launch {
                 tunnelMutex.withLock {
                     val svc = activeServiceRef ?: return@withLock
-                    if (reqGen != modeSwitchGen.get() || !_isRunning.value) {
+                    if (request != transitions.current || !_isRunning.value) {
                         return@withLock
                     }
                     val snap = svc.networkTracker?.currentSnapshot
                     val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                    val alreadyInTargetMode = !forceRestart &&
+                    val alreadyInTargetMode = !transitions.restartRequired &&
                         activeRoutingMode == nextMode &&
-                        VelaWarpController.state.value.runtimeMode == nextMode &&
+                        hybridEnrollment.reusable(nextMode, VelaWarpController.state.value.runtimeMode) &&
                         if (nextMode == TunnelRoutingMode.FULL_WARP_MASQUE) {
-                            svc.masqueSessionActive
+                            svc.canReuseMasqueLocked(snap)
                         } else {
                             activeTunEngineStarted
                         }
                     if (alreadyInTargetMode) {
-                        appliedModeGen.set(reqGen)
+                        transitions.markApplied(request, engineApplied = false)
                         return@withLock
                     }
-                    try {
-                        svc.applyRoutingModeLocked(
-                            appCtx = appCtx,
-                            mode = nextMode,
-                            isMobile = snap?.isMobile ?: lastMobileFlag,
-                            ipv6Only = snap?.ipv6Only ?: false,
-                            netGen = snap?.generation ?: 1L,
-                            netKey = snap?.networkKey ?: lastNetworkKey,
-                            screenOn = pm?.isInteractive ?: true,
-                            powerSave = pm?.isPowerSaveMode ?: false,
-                            forceH2Transport = false,
-                            expectedModeGen = reqGen,
-                        )
-                    } finally {
-                        if (reqGen == modeSwitchGen.get()) {
-                            appliedModeGen.set(reqGen)
-                        }
-                    }
+                    svc.applyRoutingModeLocked(
+                        request = request,
+                        appCtx = appCtx,
+                        mode = nextMode,
+                        isMobile = snap?.isMobile ?: lastMobileFlag,
+                        ipv6Only = snap?.ipv6Only ?: false,
+                        netGen = snap?.generation ?: 1L,
+                        netKey = snap?.networkKey ?: lastNetworkKey,
+                        screenOn = pm?.isInteractive ?: true,
+                        powerSave = pm?.isPowerSaveMode ?: false,
+                        forceH2Transport = false,
+                    )
                 }
             }
         }

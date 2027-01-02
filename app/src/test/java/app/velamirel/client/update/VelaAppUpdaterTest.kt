@@ -23,6 +23,7 @@ class VelaAppUpdaterTest {
         assertFixUpgrade("1.1.1", "1.1.2")
         assertFixUpgrade("1.1.2", "1.1.3")
         assertFixUpgrade("1.1.3", "1.1.4")
+        assertFixUpgrade("1.1.4", "1.1.5")
     }
 
     private fun assertFixUpgrade(installed: String, published: String) {

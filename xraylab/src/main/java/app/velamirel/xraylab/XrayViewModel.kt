@@ -76,6 +76,20 @@ internal fun SubscriptionOverview.expiredSinceRead(now: Long): Boolean = nextExp
 internal fun List<SourceRow>.activeFilter(id: String?): String? =
     id?.takeIf { target -> any { it.id == target && it.enabled && it.count > 0 } }
 
+private const val MANUAL_KEY = "manual_key"
+
+internal fun SubscriptionStore.clearHomeCatalog(
+    readPreference: (String) -> String?,
+    removePreference: (String) -> Unit,
+) {
+    val previous = readPreference(MANUAL_KEY)
+    clear()
+    // Both activities share the store. Serialize only preference changes, never catalog I/O.
+    synchronized(this) {
+        if (previous != null && previous == readPreference(MANUAL_KEY)) removePreference(MANUAL_KEY)
+    }
+}
+
 internal class XrayViewModel(
     app: Application,
     private val store: SubscriptionStore,
@@ -372,7 +386,7 @@ internal class XrayViewModel(
                     } catch (_: Exception) {
                         null
                     }
-                    val savedKey = if (!homeAutomatic) homePrefs.getString("manual_key", null) else null
+                    val savedKey = if (!homeAutomatic) homePrefs.getString(MANUAL_KEY, null) else null
                     val remembered = if (savedKey == null) null else withContext(Dispatchers.Default) {
                         data?.profiles?.firstOrNull { it.catalogKey() == savedKey }
                     }
@@ -381,7 +395,7 @@ internal class XrayViewModel(
                     snapshot = data ?: SubscriptionOverview(SubscriptionCatalog())
                     manualRowKeys = manualKeys.replace(snapshot.profiles)
                     if (!homeAutomatic && manualServer == null && remembered != null &&
-                        homePrefs.getString("manual_key", null) == savedKey
+                        homePrefs.getString(MANUAL_KEY, null) == savedKey
                     ) {
                         manualServer = remembered
                         selected = remembered
@@ -418,11 +432,15 @@ internal class XrayViewModel(
 
     fun chooseHomeServer(profile: Profile?) {
         if (busy || awaitingConsent || (profile != null && profile !in profiles)) return
+        val key = profile?.catalogKey()
+        synchronized(store) {
+            if (profile != null && revision != store.changes.value) return
+            homePrefs.edit().putBoolean("automatic", false).putString(MANUAL_KEY, key).apply()
+        }
         clearStartFailure()
         if (profile != null) select(profile) else invalidate()
         manualServer = profile
         homeAutomatic = false
-        homePrefs.edit().putBoolean("automatic", false).putString("manual_key", profile?.catalogKey()).apply()
     }
 
     fun enableHomeAuto() {
@@ -431,7 +449,7 @@ internal class XrayViewModel(
         invalidate()
         manualServer = null
         homeAutomatic = true
-        homePrefs.edit().putBoolean("automatic", true).remove("manual_key").apply()
+        homePrefs.edit().putBoolean("automatic", true).remove(MANUAL_KEY).apply()
     }
 
     fun clearHubNotice() {
@@ -580,7 +598,11 @@ internal class XrayViewModel(
     }
 
     fun clear() = runTask(R.string.xr_clear_error) {
-        withContext(Dispatchers.IO) { store.clear() }
+        withContext(Dispatchers.IO) {
+            store.clearHomeCatalog({ homePrefs.getString(it, null) }) { homePrefs.edit().remove(it).apply() }
+        }
+        manualServer = null
+        selected = null
         draft = ImportDraft()
         pendingDocument = null
     }

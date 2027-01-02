@@ -13,7 +13,7 @@ internal enum class RescanBlockReason(val logValue: String) {
 
 // A cached strategy may already be applied while the coordinator rechecks it.
 internal fun AutopilotStatusSnapshot.hasCurrentStrategy(block: RescanBlockReason?): Boolean =
-    block == null && (state == "active" || (state == "probing" && fromCache))
+    block == null && activeLabel.isNotBlank() && (state == "active" || (state == "probing" && fromCache))
 
 internal fun rescanBlockReason(
     vpnActive: Boolean,

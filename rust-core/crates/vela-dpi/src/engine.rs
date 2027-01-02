@@ -850,8 +850,19 @@ impl DpiRuntimeConfig {
     }
 }
 
+/// A single TUN video connection. Only the status serializer consumes this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoTcpSample {
+    pub started: Instant,
+    pub last: Instant,
+    pub bytes: u64,
+    pub active_seconds: u8,
+    pub gap_seconds: u8,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DpiCounterSample {
+    pub video_tcp: Option<VideoTcpSample>,
     pub total_connections: u64,
     /// Pure TUN DPI only: (direct routing epoch, distinct responses queued
     /// through 64 KiB). Other transports retain their original evidence.
@@ -913,6 +924,7 @@ impl DpiTelemetry {
 
     pub fn sample_counters(&self) -> DpiCounterSample {
         DpiCounterSample {
+            video_tcp: None,
             total_connections: self.total_connections.load(Ordering::Relaxed),
             verified_flows: None,
             dpi_link_generation: None,
