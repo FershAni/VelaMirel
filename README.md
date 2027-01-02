@@ -127,10 +127,10 @@ SHA-256 сертификата официальной сборки
 <details>
 <summary><strong>Что изменилось в серии 1.1</strong></summary>
 
+- **[1.1.5](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.5)** · Исправили переключение VPN и импорт списков сайтов. В «Автопилоте» видны перерывы в передаче данных YouTube по TCP.
 - **[1.1.4](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.4)** · В окне обновления проще читать длинные описания и выбирать APK. Из «Что нового» можно перейти к проверке обновлений.
 - **[1.1.3](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.3)** · Исправили одну из причин зависания звонков Telegram. [Ограничение гибрида](#calls) остаётся.
 - **[1.1.2](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.2)** · В альбомной ориентации кнопка подключения остаётся на виду при прокрутке модулей. Обновили навигацию на планшетах и Android TV.
-- **[1.1.1](https://github.com/FershAni/VelaMirel/releases/tag/v1.1.1)** · Добавили проверку подписи APK перед установкой. Классическое оформление и значок можно выбрать отдельно.
 
 </details>
 
